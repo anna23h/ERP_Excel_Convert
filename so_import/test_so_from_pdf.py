@@ -246,3 +246,57 @@ def test_template_missing_head_stops(tmp_path):
     _template(tpl, head=(None, "S00001", "Kunde GmbH"))
     with pytest.raises(S.StopError):
         S.read_template(tpl)
+
+
+# ---- Bestellung 号 → Customer Reference（2026-11-28 `[SO 导入] G`）----
+
+def test_order_no_parsed_and_bga_ignored():
+    p1 = "Bestellung\nNummer: 10194763\nBGA-Nummer:\nDatum: 12.10.2026"
+    p2 = "Nummer: 10194763\nso erklärt der Lieferant, daß die zur BGA-Nummer:"
+    assert S.parse_order_no([p1, p2]) == "10194763"
+
+
+@pytest.mark.parametrize("pages", [
+    ["kein Kopf", "BGA-Nummer: 123456"],           # 没有号
+    ["Nummer: 10194763", "Nummer: 10195753"],      # 各页不一致
+])
+def test_order_no_missing_or_ambiguous_stops(pages):
+    with pytest.raises(S.StopError, match="Bestellung 号"):
+        S.parse_order_no(pages)
+
+
+@pytest.mark.parametrize("own", ["", "10194763", "BE10194763", "BE Nummer: 10194763"])
+def test_check_ref_own_empty_or_same_passes(own):
+    assert S.check_ref("10194763", own, []) == []
+
+
+def test_check_ref_own_other_number_stops():
+    with pytest.raises(S.StopError, match="10195753"):
+        S.check_ref("10194763", "10195753", [])
+
+
+def test_check_ref_duplicate_on_other_so_stops_unless_allowed():
+    others = [("S04094", "10194763", "sale"), ("S04090", "10194763", "cancel"), ("S04001", "101947631", "sale")]
+    with pytest.raises(S.StopError, match="S04094") as e:
+        S.check_ref("10194763", "", others)
+    assert "S04090" not in str(e.value) and "S04001" not in str(e.value)   # 已取消 / 只是子串，不算
+    assert [d[0] for d in S.check_ref("10194763", "", others, allow_dup=True)] == ["S04094"]
+
+
+@pytest.mark.parametrize("with_col", [False, True])
+def test_build_writes_customer_reference(tmp_path, with_col):
+    tpl, out = tmp_path / "t.xlsx", tmp_path / "o.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    cols = COLS + ([S.COL_CREF] if with_col else [])
+    ws.append(cols)
+    ws.append(["__export__.sale_order_1_x", "S00001", "Kunde GmbH", False, None, None, None] + ([None] if with_col else []))
+    wb.save(tpl)
+    lines = _lines()
+    for i, l in enumerate(lines):
+        l["xmlid"], l["rate"] = f"__export__.p_{i}", Decimal("19")
+    wb, cols, head = S.read_template(tpl)
+    S.build(wb, cols, head, lines, out, "10194763")
+    rows = list(load_workbook(out).active.iter_rows(values_only=True))
+    assert rows[0][-1] == S.COL_CREF and rows[0].count(S.COL_CREF) == 1
+    assert rows[1][-1] == "10194763" and rows[2][-1] is None and rows[3][-1] is None

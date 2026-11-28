@@ -34,13 +34,19 @@ python3 -m so_import.so_from_pdf <Bestellung.pdf> <sale.order 模板.xlsx>
 | 模板缺列、第 2 行头信息不全 | 让用户重新从 Odoo 导出模板（表头是 `partner_id`、`order_line/...` 这类字段代码 = 勾了「导入兼容导出」，让用户取消勾选再导） |
 | 按 `Order Reference` 找不到唯一 SO | 模板是不是这张 SO 导出的？SO 是否已建好？ |
 | 产品销项税拿不准（0 个 / 多个税、不含税口径、被财政位置替换） | 原样转告原因，请用户在 Odoo 里核对产品税或 SO 财政位置后重跑；**不要自己按 19% 补算** |
+| PDF 读不到唯一的 Bestellung 号（`Nummer:`） | 版式变了？如实说，不要手填号 |
+| 本 SO 的 Customer Reference 已是别的号 | 这张 SO 是不是合并了多张 Bestellung？号怎么写由用户定（2026-11-28 `[SO 导入] G`） |
+| 这个 Bestellung 号已挂在别的 SO 上（stderr 列出 SO 号 / 状态） | **很可能同一张单建了两张 SO**（11 月 S04094 / S04153 就重复开过票）。请用户确认：是拆单就带 `--allow-dup-ref` 重跑；不是就别导这张，先查清那张 SO |
 
 把异常行原样列给用户（PZN / PDF 名称 / 数量 / 各命中的外部 ID 与品名），**附上你的看法可以**
 （比如「看名称应是单品」），**但决定必须等用户说**。拿到答复后带参数重跑：
 
 ```bash
 python3 -m so_import.so_from_pdf B.pdf T.xlsx --exclude <PZN…> --pick <PZN=外部ID…>
+python3 -m so_import.so_from_pdf B.pdf T.xlsx --allow-dup-ref     # 只在用户确认是拆单后
 ```
+
+`--allow-dup-ref` 也只能来自用户的答复，不要因为「看起来像拆单」自己加。
 
 查不到的 PZN，可以用 API 按 `pzn` 前缀或品名**查一下作诊断**（「系统里确实没有」还是「另有近似品」），
 但查到的东西**只用于向用户报告，绝不写进表**。
@@ -49,7 +55,8 @@ python3 -m so_import.so_from_pdf B.pdf T.xlsx --exclude <PZN…> --pick <PZN=外
 
 报这几样，脚本 stdout 里都有：
 
-1. 产出路径（用户若要放到别处，复制过去，不要改脚本默认值）
+1. 产出路径（用户若要放到别处，复制过去，不要改脚本默认值）+ 写进的 `Customer Reference`（Bestellung 号，
+   导入后 SO 上可按号搜，开票时带到发票上）
 2. **核对表**——PZN / PDF 名称 / 数量 / 净价 / 税率 / 含税价 / ERP 品名 / 可销售，整张贴给用户肉眼扫；
    有 `⚠非19%` 的行单独点出来（税率取自 Odoo 产品销项税，如 7% 的品按 × 1.07 算）
 3. 剔除了哪些行（若有），提醒建档后要手补进这张 SO

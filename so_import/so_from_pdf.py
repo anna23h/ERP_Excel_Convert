@@ -5,6 +5,7 @@
     python3 -m so_import.so_from_pdf B.pdf T.xlsx --exclude <PZN> <PZN>
     python3 -m so_import.so_from_pdf B.pdf T.xlsx --pick <PZN>=__export__.product_product_<…>
     python3 -m so_import.so_from_pdf B.pdf T.xlsx -o /tmp/x      # 输出目录（默认 output/YYYYMMDD）
+    python3 -m so_import.so_from_pdf B.pdf T.xlsx --allow-dup-ref  # 号已挂在别的 SO、用户确认是拆单时
 
 **PZN 是唯一连接键，绝不按品名兜底**（2026-10-13 用户定）。PDF 的 PZN 补足 8 位，
 与 Odoo `product.product.pzn` 精确比对（含已归档品），取该产品的 `__export__` 外部 ID。
@@ -38,6 +39,13 @@ PDF 版式**只支持一家**（明细行 `PZN 名称 Netto € Anz. Nettosumme 
 
 收件公司护栏（2026-11-19 `[SO 导入] F`）：第 1 页没有 `IHTCT` 就停——同一客户也给同地址的另一家公司下单，
 版式完全一样，不看收件公司会做错账套。无跳过开关。
+
+Bestellung 号 → SO 的 `Customer Reference`（client_order_ref，2026-11-28 `[SO 导入] G`）：
+读 PDF 的 `Nummer: 10194763`（各页必须一致），只写数字，写进导入表第一行；模板没有这一列就追加在表头末尾。
+Odoo 由 SO 开票时会把它带进发票 `ref`（发票显示为 `INV/… (10194763)`），内部按号查 SO、客户按号归档。
+两道只读护栏（防同一张 Bestellung 建两张 SO，11-28 的 S04094 / S04153 就是这样）：
+    本 SO 已有 ref 且不含这个号 → 停（一张 SO 合并多张单时，号怎么写由用户定）；
+    别的 SO（不算已取消的）已挂着这个号 → 停并列出；确认是拆单才带 `--allow-dup-ref` 重跑。
 """
 import argparse
 import datetime as dt
@@ -62,10 +70,13 @@ COL_PID = "Order Lines/Product/ID"
 COL_IREF = "Order Lines/Product/Internal Reference"
 COL_QTY = "Order Lines/Quantity"
 COL_PRICE = "Order Lines/Unit Price"
+COL_CREF = "Customer Reference"   # sale.order.client_order_ref 的字段标签（模板是非「导入兼容」导出）
 
 #: 明细行：PZN 名称 净价(三位小数) € 数量 行净额 €；行尾常粘着页面右栏的联系方式，不锚行尾。
 ROW_RE = re.compile(r"^(\d{6,8}) (.+?) (\d{1,3}(?:\.\d{3})*,\d{2,4}) € (\d+) (\d{1,3}(?:\.\d{3})*,\d{2}) €")
 SUM_RE = re.compile(r"^Summe (\d{1,3}(?:\.\d{3})*,\d{2}) €")
+#: 抬头的 Bestellung 号（独占一行；同页还有 `BGA-Nummer:`，所以锚行首）
+ORDER_NO_RE = re.compile(r"^Nummer:\s*(\d{6,10})\s*$")
 
 
 class StopError(Exception):
@@ -101,6 +112,47 @@ def check_recipient(page_texts):
                  "未识别")
     raise StopError(f"这张 Bestellung 的收件公司不是 {OWN_COMPANY}（识别到：{found}），不出表。"
                     f"请确认这张单是否该进 {OWN_COMPANY} 的 Odoo。")
+
+
+def parse_order_no(page_texts):
+    """Bestellung 号（`Nummer: 10194763`）。没有或各页不一致 → 停（2026-11-28 `[SO 导入] G`）。"""
+    found = {m[1] for text in page_texts for ln in (text or "").splitlines()
+             if (m := ORDER_NO_RE.match(ln.strip()))}
+    if len(found) != 1:
+        raise StopError(f"PDF 抬头的 Bestellung 号（`Nummer:`）识别到 {sorted(found) or '0 个'}，"
+                        "没法确定写进 Customer Reference 的号，不出表。")
+    return found.pop()
+
+
+def ref_numbers(ref):
+    """client_order_ref 里的号（数字串）：`BE10191504` / `BE Nummer: 10191797` / `10192383, 10192384` 都认。"""
+    return set(re.findall(r"\d{6,10}", ref or ""))
+
+
+def check_ref(order_no, own_ref, others, allow_dup=False):
+    """own_ref：本 SO 现有的 client_order_ref；others：[(SO号, ref, state)] 其他挂着这个号的 SO。"""
+    own = ref_numbers(own_ref)
+    if own and order_no not in own:
+        raise StopError(f"这张 SO 的 Customer Reference 已是「{own_ref}」，和这张 Bestellung 的号 {order_no} 不同"
+                        "（一张 SO 合并了多张 Bestellung？）。号怎么写请用户定，不出表。")
+    dup = [o for o in others if order_no in ref_numbers(o[1]) and o[2] != "cancel"]
+    if dup and not allow_dup:
+        raise StopError(f"Bestellung {order_no} 已挂在别的 SO 上：" + "；".join(f"{n}（{s}，ref「{r}」）" for n, r, s in dup)
+                        + "。同一张 Bestellung 可能建了两张 SO——确认是拆单再带 --allow-dup-ref 重跑。")
+    return dup
+
+
+def odoo_ref_info(order_ref, order_no):
+    """Odoo 只读：→ (本 SO 的 client_order_ref, [(其他 SO 号, ref, state)] 其 ref 含这个号)。"""
+    from odoo_api.odoo_client import Odoo
+    od = Odoo.connect(verbose=False)
+    own = od.execute("sale.order", "search_read", [[["name", "=", order_ref]]], {"fields": ["client_order_ref"]})
+    if len(own) != 1:
+        raise StopError(f"Odoo 里按 Order Reference「{order_ref}」找到 {len(own)} 张 SO。")
+    others = od.execute("sale.order", "search_read",
+                        [[["client_order_ref", "ilike", order_no], ["name", "!=", order_ref]]],
+                        {"fields": ["name", "client_order_ref", "state"]})
+    return own[0]["client_order_ref"] or "", [(o["name"], o["client_order_ref"], o["state"]) for o in others]
 
 
 def parse_text(page_texts):
@@ -328,15 +380,20 @@ def read_template(template):
     return wb, cols, head
 
 
-def build(wb, cols, head, lines, out_path):
-    """按模板列名列序写导入表：第一行带头信息，其余行只填明细列。"""
+def build(wb, cols, head, lines, out_path, order_no=None):
+    """按模板列名列序写导入表：第一行带头信息（+ Customer Reference），其余行只填明细列。"""
     ws = wb.active
     ws.delete_rows(2, ws.max_row)
+    if order_no and COL_CREF not in cols:
+        ws.cell(1, len(cols) + 1, COL_CREF)
+        cols = cols + [COL_CREF]
     for k, l in enumerate(lines):
         l["price"] = l["netto"] * (1 + l["rate"] / 100)
         vals = {COL_PID: l["xmlid"], COL_IREF: None, COL_QTY: l["qty"], COL_PRICE: float(l["price"])}
         if k == 0:
             vals.update(head)
+            if order_no:
+                vals[COL_CREF] = order_no
         ws.append([vals.get(c) for c in cols])
     wb.save(out_path)
 
@@ -377,12 +434,14 @@ def report(lines, dropped, summe):
 
 
 def run(pdf, template, outdir=None, exclude=(), pick=None, candidates_fn=odoo_candidates,
-        tax_fn=odoo_tax_info):
+        tax_fn=odoo_tax_info, ref_fn=odoo_ref_info, allow_dup_ref=False):
     wb, cols, head = read_template(template)
     texts = read_pdf(pdf)
     check_recipient(texts)   # 先于解析、先于连 Odoo
     lines, summe = parse_text(texts)
-    print(f"PDF 明细 {len(lines)} 行（页 {sorted({l['page'] for l in lines})}），Summe {summe}")
+    order_no = parse_order_no(texts)
+    print(f"PDF Bestellung {order_no}：明细 {len(lines)} 行（页 {sorted({l['page'] for l in lines})}），Summe {summe}")
+    dup = check_ref(order_no, *ref_fn(head["Order Reference"], order_no), allow_dup=allow_dup_ref)
     lines, dropped = apply_exclude(lines, exclude)
     problems = match(lines, candidates_fn({l["pzn"] for l in lines}), pick or {})
     if problems:
@@ -400,8 +459,10 @@ def run(pdf, template, outdir=None, exclude=(), pick=None, candidates_fn=odoo_ca
     os.makedirs(outdir, exist_ok=True)
     stem = os.path.splitext(os.path.basename(pdf))[0]
     out = unique_path(os.path.join(outdir, f"{head['Order Reference']}_import_{stem}.xlsx"))
-    build(wb, cols, head, lines, out)
-    print(f"写出 {out}（{len(lines)} 行）；头信息 {head}")
+    build(wb, cols, head, lines, out, order_no)
+    print(f"写出 {out}（{len(lines)} 行）；头信息 {head}；Customer Reference: {order_no}")
+    if dup:
+        print(f"⚠ --allow-dup-ref：Bestellung {order_no} 另挂在 {', '.join(n for n, _, _ in dup)}（用户已确认是拆单）")
     report(lines, dropped, summe)
     return out
 
@@ -414,6 +475,8 @@ def main():
     ap.add_argument("--exclude", nargs="+", default=[], metavar="PZN", help="剔除这些 PZN 的行（用户裁决后用）")
     ap.add_argument("--pick", nargs="+", default=[], metavar="PZN=外部ID",
                     help="一个 PZN 命中多个产品时指定用哪个（用户裁决后用）")
+    ap.add_argument("--allow-dup-ref", action="store_true",
+                    help="这张 Bestellung 号已挂在别的 SO 上、用户确认是拆单时才用")
     a = ap.parse_args()
     pick = {}
     for kv in a.pick:
@@ -422,7 +485,7 @@ def main():
         k, v = kv.split("=", 1)
         pick[k.strip()] = v.strip()
     try:
-        run(a.pdf, a.template, a.outdir, a.exclude, pick)
+        run(a.pdf, a.template, a.outdir, a.exclude, pick, allow_dup_ref=a.allow_dup_ref)
     except StopError as e:
         print(f"\n✗ {e}", file=sys.stderr)
         sys.exit(2)
