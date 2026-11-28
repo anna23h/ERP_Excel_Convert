@@ -32,7 +32,7 @@
 | `procure/price_check.py` | **发票比价核对**（客户发票 / 销售单 → 逐行 SO 净价 × 开票净价 × 发票日前最近一张 PO 价 → 单件毛利与毛利率；**两边一律比去税净价**，首列 PZN；开票价 ≠ SO 价、税码不一致、毛利 ≤ 0 标 ⚠） | `python3 -m procure.price_check INV/2026/11/0069 S04094`（无 GUI，需 Odoo 凭据）；有 skill | [下方章节](#发票比价核对售价-vs-采购价) + 脚本 docstring | 在用（2026-11-06 起） |
 | `procure/invoice_reprice.py` | **草稿发票批量改价**（Odoo 导出的单张草稿客户发票 + 一张价格表 → 可直接导入的改价表（3 列）+ 核对表 + 改前快照；按完整产品编码匹配、取发票日有效价；导入后 `verify` 比对改前 / 改后导出，只允许单价与由它重算的金额变化；**纯文件进出，不连 Odoo**） | `python3 -m procure.invoice_reprice build <发票导出> <价格表导出>` → Odoo 导入 → `verify <改前> <改后> --expect <导入表>`；有 skill | [下方章节](#草稿发票批量改价按价格表) + 脚本 docstring | 在用（2026-11-17 起） |
 | `shared_skills/` | **共享版 skill 打包**（给同事的英文 skill：仓库源 SKILL.md + 原样复制的脚本 → 仓库外的 skill 文件夹 + zip + 中英使用说明 + 合成样例；校验 frontmatter、拒绝连 Odoo / 绝对路径，冒烟跑通才出 zip）。目前只有 `invoice-reprice` | `python3 shared_skills/build.py [-o <仓库外目录>]` | [启动说明/运行指令.md](启动说明/运行指令.md) 二十一 + 脚本 docstring | 在用（2026-11-18 起） |
-| `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
+| `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill。一次性：`python3 -m so_import.backfill_ref <PDF 文件夹>` 给旧 SO 回填 Bestellung 号 | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
 | `po_import/` | **PO 导入表**（批发商 Rechnung/Lieferschein PDF → 填进 Odoo 导出的空 purchase.order 模板 → 可直接导入的 PO 表；认三家批发商版式 + dm 小票扫描件（OCR + 品名对照表）；单价 AEP 净价、税按税码分 7%/19%，PZN 经 Odoo API 精确匹配，**匹配异常 / 合计对不上 / 单号已录过 整表不出**） | `python3 -m po_import.po_from_pdf <PDF> <purchase.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill | [下方章节](#po-导入表批发商-rechnunglieferschein-pdf--odoo-采购单) + 脚本 docstring | 建设中（2026-10-20 起，待首张真模板导入验证） |
 | `sad_export/` | **JD 问题包裹 SAD 归类**（荷兰出口申报单批次 → 挑出没有出境确认的问题包裹 + 每单一份 Exit Confirmed 正常件 + 填好的 POE 用 Export statement；源文件夹只读，**任一异常整批不出**） | `python3 -m sad_export.sad_batch verify …` → `run <源文件夹> <输出目录>`（无 GUI，需系统 `pdftotext`）；有 skill | [下方章节](#jd-问题包裹-sad-归类荷兰出口申报单--poe-声明) + 脚本 docstring | 在用（2026-10-16 起） |
 | `common/` | 跨流水线共享层（Excel 排版 / 供应商简称 / 采购画像 / Supply Remark 分段） | 不单独运行 | — | — |
@@ -644,7 +644,16 @@ Claude 侧流程见 `.claude/skills/SO导入表/SKILL.md`。
   Odoo 由 SO 开票时会把它带进发票 `ref`（发票显示为 `INV/… (10194763)`），内部按号查 SO、客户按号归档。
   导入前只读查 Odoo 两道护栏（退出码 2）：本 SO 已有 ref 且不含这个号（一张 SO 合并多张单，号怎么写由人定）；
   别的 SO（不算已取消）已挂着这个号——防同一张 Bestellung 建两张 SO（2026-11 的 S04094 / S04153），
-  确认是拆单才加 `--allow-dup-ref` 重跑。此前建的 SO 多半没有 ref，这道护栏只对填过号的 SO 起作用。
+  确认是拆单才加 `--allow-dup-ref` 重跑。此前建的 SO 多半没有 ref，这道护栏只对填过号的 SO 起作用——旧 SO 用下面的回填工具补。
+- **旧 SO 回填号**（一次性工具，`so_import/backfill_ref.py`，2026-11-28 `[SO 导入] H`，不建 skill）：
+  `python3 -m so_import.backfill_ref <Bestellung PDF 文件夹> [--since 2026-09-01]`。读文件夹（含子文件夹）里全部 Bestellung，
+  只读拉 `--since` 起未取消的 `S…` SO 行，按 **PZN + 数量 + 去税净价（差 ≤ 1 分）** 逐行比；命中 ≥ 一半 PDF 行的 SO 才算候选
+  （同一客户常同量同价复购，零星撞上不算）。产出 `output/YYYYMMDD/回填CustomerRef_YYYYMMDD.xlsx`：
+  `回填导入`（ID / Order Reference / Customer Reference，只收 PDF 与 SO 逐行一致且互为唯一候选的对子，在 Odoo 导入即可）、
+  `核对`（每张 PDF 的状态：自动回填 / 已有同号 / 疑似重复建单 / SO 混有别的单 / 部分重合 / 无对应 SO / SO 已有别的号 /
+  号已挂在别的 SO / SO 无外部 ID / PDF 重复 / PDF 读不了）、`无 PDF 的 SO`（涉及客户里范围内没被任何 PDF 对上、也没号的 SO）。
+  要人看的一律不进导入表；用户确认后 `--assign S04094=10194763,10195753 S04153=10194763` 重跑写进去
+  （合并单逗号分隔、拆单每张 SO 写同一个号）。只补 SO，已过账发票的 ref 另议。
 - **匹配异常整表不出**（退出码 2）：查不到 / 排除后没有基础品（只有套件、副本）/ 排除后仍有多个基础品
   （多为重复建档，如品牌档 vs `Temp_` 档）都列出来，由人决定后用 `--exclude PZN` 剔除、`--pick PZN=外部ID` 指定，再重跑。
 - **只用 Odoo API，不吃产品主数据 xlsx**：2026-10-13 实测 0730 快照 13 个 PZN 查不到 10 个，API 找回 8 个
