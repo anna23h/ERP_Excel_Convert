@@ -33,7 +33,7 @@
 | `procure/invoice_reprice.py` | **草稿发票批量改价**（Odoo 导出的单张草稿客户发票 + 一张价格表 → 可直接导入的改价表（3 列）+ 核对表 + 改前快照；按完整产品编码匹配、取发票日有效价；导入后 `verify` 比对改前 / 改后导出，只允许单价与由它重算的金额变化；**纯文件进出，不连 Odoo**） | `python3 -m procure.invoice_reprice build <发票导出> <价格表导出>` → Odoo 导入 → `verify <改前> <改后> --expect <导入表>`；有 skill | [下方章节](#草稿发票批量改价按价格表) + 脚本 docstring | 在用（2026-11-17 起） |
 | `shared_skills/` | **共享版 skill 打包**（给同事的英文 skill：仓库源 SKILL.md + 原样复制的脚本 → 仓库外的 skill 文件夹 + zip + 中英使用说明 + 合成样例；校验 frontmatter、拒绝连 Odoo / 绝对路径，冒烟跑通才出 zip）。目前只有 `invoice-reprice` | `python3 shared_skills/build.py [-o <仓库外目录>]` | [启动说明/运行指令.md](启动说明/运行指令.md) 二十一 + 脚本 docstring | 在用（2026-11-18 起） |
 | `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill。一次性：`python3 -m so_import.backfill_ref <PDF 文件夹>` 给旧 SO 回填 Bestellung 号 | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
-| `po_import/` | **PO 导入表**（批发商 Rechnung/Lieferschein PDF → 填进 Odoo 导出的空 purchase.order 模板 → 可直接导入的 PO 表；认三家批发商版式 + dm 小票扫描件（OCR + 品名对照表）；单价 AEP 净价、税按税码分 7%/19%，PZN 经 Odoo API 精确匹配，**匹配异常 / 合计对不上 / 单号已录过 整表不出**） | `python3 -m po_import.po_from_pdf <PDF> <purchase.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill | [下方章节](#po-导入表批发商-rechnunglieferschein-pdf--odoo-采购单) + 脚本 docstring | 建设中（2026-10-20 起，待首张真模板导入验证） |
+| `po_import/` | **PO 导入表**（批发商 Rechnung/Lieferschein PDF → 填进 Odoo 导出的空 purchase.order 模板 → 可直接导入的 PO 表；认三家批发商版式 + dm 小票扫描件（OCR + 品名对照表）；单价 AEP 净价、税按税码分 7%/19%，PZN 经 Odoo API 精确匹配，**匹配异常 / 合计对不上 / 单号已录过 整表不出**；出表后顺带出**采购价更新表**（发票价 vs 产品 Purchase 页供应商价，product.supplierinfo 导入表）；`supplierinfo_cleanup` 一次性清理多条生效价） | `python3 -m po_import.po_from_pdf <PDF> <purchase.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill | [下方章节](#po-导入表批发商-rechnunglieferschein-pdf--odoo-采购单) + 脚本 docstring | 建设中（2026-10-20 起，待首张真模板导入验证） |
 | `sad_export/` | **JD 问题包裹 SAD 归类**（荷兰出口申报单批次 → 挑出没有出境确认的问题包裹 + 每单一份 Exit Confirmed 正常件 + 填好的 POE 用 Export statement；源文件夹只读，**任一异常整批不出**） | `python3 -m sad_export.sad_batch verify …` → `run <源文件夹> <输出目录>`（无 GUI，需系统 `pdftotext`）；有 skill | [下方章节](#jd-问题包裹-sad-归类荷兰出口申报单--poe-声明) + 脚本 docstring | 在用（2026-10-16 起） |
 | `common/` | 跨流水线共享层（Excel 排版 / 供应商简称 / 采购画像 / Supply Remark 分段） | 不单独运行 | — | — |
 
@@ -715,6 +715,24 @@ Claude 侧流程见 `.claude/skills/SO导入表/SKILL.md`。
   空白 = Odoo 里 draft/sent、无订单行、Vendor Reference 为空（只读查）；按模板行序取第一张。分次跑同一模板的几张 PDF 时，
   输出目录里已为别的 PDF 出过表的 PO 视为已占用、跳过；同一 PDF 重跑沿用原 PO。没有可用的空白 PO 就停并列出原因。
   `--po <Order Reference>` 仍可显式指定。
+- **采购价更新**（2026-11-28 起，ISSUES [PO 导入] I，`po_import/vendor_price.py`；dm 小票不做）：出完 PO 表后只读拉这张 PO 的供应商
+  （及其所属公司）在这些产品模板上的 `product.supplierinfo`，按**发票日期**（A 页上单独一行日期、B 页眉 Datum、C `Lieferdatum`；
+  认不出用 `--inv-date TT.MM.JJJJ`）当天生效的行比价，出 `{PO号}_采购价更新_{PDF名}.xlsx`（「导入」+「核对」两张表），无变动不出；`--no-price` 跳过。
+  规则（2026-11-28 用户定）：差 ≥ 0.02 欧算变动、涨降都写、涨跌幅 > 20% 标 ⚠；0 条生效行 → 新增；1 条且变价 → 旧行结束日期 = 发票日前一天
+  + 新行从发票日起（旧行开始日就是发票日则原地改）；≥2 条生效行 → 旧行备注改 `DEL-YYYYMMDD`（导入不能删行，导入后在 Odoo 按备注筛出删除）+ 新行；
+  生效行的价格条件 / 备注写了折扣约定 → 跳过只列出；同一发票同一产品两个单价 → 停；已有更晚开始的行（补录旧发票）、0 元行 → 跳过。
+  导入表首列是外部 ID `id`：旧行写它的外部 ID（更新），新行写 `__import__.supplierinfo_v<供应商>_t<模板>_<YYYYMMDD>`（Odoo 新建并登记，重导同一张发票只更新同一行）；
+  **不用 `.id`**——Odoo 导入界面顶层认不出 Database ID（2026-11-28 实测），不映射就会把更新做成新建。要改的旧行没有外部 ID（全库约六成没有）→ 该产品「停」，
+  在 Vendor Pricelists 把这些行导出一次（勾 I want to update data）生成后重跑。供应商 / 模板用 `name/.id`（本库供应商字段名是 `name`）/ `product_tmpl_id/.id`，
+  每行写全字段；`…(勿导入)` 列只给人看。
+- **一次性清理** `python3 -m po_import.supplierinfo_cleanup [--months 12] [-o 目录]`：近 N 个月下过 PO 的供应商里，同一供应商 × 产品模板
+  有 ≥2 条生效行的（`common/vendor.is_noise_vendor` 名单里的测试 / 非真实进货供应商、已归档产品除外），留开始日期最新的一条（同日取最后修改），其余出删除标记；带折扣约定的对跳过；已封口历史行不动。
+  出 `output/YYYYMMDD/supplierinfo清理_YYYYMMDD.xlsx`（导入 / 核对（并列最近 PO 单价，不一致标 ⚠）/ 跳过）。
+  导入入口：Odoo **Purchase → Configuration → Vendor Pricelists** 列表（product.supplierinfo），不是产品 / 产品变体列表。
+  清理导入表**只导 `id` + `remark` 两列**（其余为 `(勿导入)` 核对列）：带 `product_tmpl_id/.id` 时 Odoo 找不到已归档模板，整表报错回滚（2026-11-28 实测）。
+  每日采购价更新里，产品模板已归档且需要改价 / 新增 → 该产品「停」。
+  要删的行缺外部 ID 的对进「缺外部ID」表、不进导入表（按表里供应商在 Vendor Pricelists 筛选导出一次后重跑）。
+  2026-11-28 实跑：1,479 对里折扣约定跳过 576；剩下 903 对中 579 对可清理（删除标记 1,035 行），324 对缺外部 ID 暂缓（涉及 16 家供应商）。
 
 ## JD 问题包裹 SAD 归类（荷兰出口申报单 → POE 声明）
 

@@ -6,6 +6,11 @@
     python3 -m po_import.po_from_pdf L.pdf T.xlsx --pick <PZN>=__export__.product_product_<…>
     python3 -m po_import.po_from_pdf L.pdf T.xlsx --po P12380   # 模板含多张 PO 时指定（不给就自动选空白 PO）
     python3 -m po_import.po_from_pdf L.pdf T.xlsx -o /tmp/x      # 输出目录（默认 output/YYYYMMDD）
+    python3 -m po_import.po_from_pdf L.pdf T.xlsx --inv-date 20.11.2026   # 发票日期认不出时给
+    python3 -m po_import.po_from_pdf L.pdf T.xlsx --no-price     # 只出 PO 表，不做采购价更新
+
+出完 PO 表顺带出 `{PO号}_采购价更新_{PDF名}.xlsx`（product.supplierinfo 导入表 + 核对），规则见 `vendor_price.py`
+与 ISSUES [PO 导入] I；dm 小票不做。
 
 同构 `so_import/so_from_pdf.py`，规矩照搬：**PZN 是唯一连接键，绝不按品名兜底**；
 匹配不到 / 命中多个产品就整张表不出、退出码 2，剔除（`--exclude`）与多选一（`--pick`）由用户定。
@@ -265,6 +270,33 @@ def read_source(path):
         with open(path, encoding="utf-8", errors="replace") as f:
             return parse_html_c(f.read())
     return parse_text(read_pdf(path))
+
+
+#: 发票日期（ISSUES [PO 导入] I，采购价回写用）。版式 A：页上单独一行 `TT.MM.JJJJ`；版式 B：页眉单据行里的 Datum；
+#: 版式 C：`Lieferdatum:` 下一段文字。认不出或不唯一返回 None，由 `--inv-date` 兜底。
+DATE_LINE_RE = re.compile(r"^(\d{2}\.\d{2}\.\d{4})$")
+B_DATE_RE = re.compile(r"^(?:LIEFERSCHEIN|RECHNUNG) [\d.]+ \d{6,8} (\d{2}\.\d{2}\.\d{4})\b")
+
+
+def _de_date(s):
+    try:
+        return dt.datetime.strptime(s, "%d.%m.%Y").date()
+    except ValueError:
+        return None
+
+
+def invoice_date(path):
+    """单据日期 → date；认不出或页上有几个不同日期 → None。"""
+    if path.lower().endswith((".html", ".htm")):
+        p = _HtmlCells()
+        with open(path, encoding="utf-8", errors="replace") as f:
+            p.feed(f.read())
+        found = {p.texts[i + 1] for i, t in enumerate(p.texts[:-1]) if t.startswith("Lieferdatum")}
+    else:
+        lns = [ln.strip() for text in read_pdf(path) for ln in (text or "").splitlines()]
+        rx = B_DATE_RE if any(B_HEAD_RE.match(ln) for ln in lns) else DATE_LINE_RE
+        found = {m[1] for ln in lns if (m := rx.match(ln))}
+    return _de_date(found.pop()) if len(found) == 1 else None
 
 
 def refuse_credit_note(page_texts):
@@ -587,7 +619,9 @@ def _write(pdf, wb, cols, heads, colmap, lines, doc_no, outdir, po_status_fn):
 
 
 def run(pdf, template, outdir=None, exclude=(), pick=None, po=None,
-        candidates_fn=odoo_candidates, existing_fn=odoo_existing, po_status_fn=odoo_po_status, dm_map=None):
+        candidates_fn=odoo_candidates, existing_fn=odoo_existing, po_status_fn=odoo_po_status, dm_map=None,
+        price_fn=None, inv_date=None, date_fn=invoice_date):
+    """price_fn：采购价回写（`vendor_price.step`，ISSUES [PO 导入] I）；None = 不做（单测默认）。dm 小票不回写。"""
     wb, cols, heads, colmap = read_template(template, po)
     if is_image_pdf(pdf):
         if exclude or pick:
@@ -611,8 +645,16 @@ def run(pdf, template, outdir=None, exclude=(), pick=None, po=None,
                     for h in base]
             msg += [f"      （已排除副本）{h[0]}  [{h[2]}]" for h in l["variants"]]
         raise StopError("\n".join(msg))
-    out, _ = _write(pdf, wb, cols, heads, colmap, lines, doc_no, outdir, po_status_fn)
+    out, head = _write(pdf, wb, cols, heads, colmap, lines, doc_no, outdir, po_status_fn)
     report(lines, dropped)
+    if price_fn:
+        day = inv_date or date_fn(pdf)
+        if not day:
+            print("\n⚠ 认不出发票日期，采购价更新没做：看 PDF 上的日期，加 --inv-date TT.MM.JJJJ 重跑（PO 表会沿用同一张 PO）。")
+        else:
+            stem = os.path.splitext(os.path.basename(pdf))[0]
+            price_fn(lines, head[colmap["id"]], day,
+                     os.path.join(os.path.dirname(out), f"{head[colmap['ref']]}_采购价更新_{stem}.xlsx"))
     return out
 
 
@@ -627,7 +669,15 @@ def main():
                     help="一个 PZN 命中多个产品时指定用哪个（用户裁决后用）")
     ap.add_argument("--dm-map", metavar="CSV",
                     help="dm 小票（扫描 PDF）品名对照表，默认私有库 dm_bon_map.csv（列 小票品名,外部ID,备注）")
+    ap.add_argument("--inv-date", metavar="TT.MM.JJJJ",
+                    help="发票日期（采购价回写的开始日期）；脚本认不出时才需要给")
+    ap.add_argument("--no-price", action="store_true", help="只出 PO 导入表，不做采购价更新")
     a = ap.parse_args()
+    inv_date = None
+    if a.inv_date:
+        inv_date = _de_date(a.inv_date)
+        if not inv_date:
+            ap.error(f"--inv-date 要写成 TT.MM.JJJJ：{a.inv_date}")
     pick = {}
     for kv in a.pick:
         if "=" not in kv:
@@ -635,7 +685,9 @@ def main():
         k, v = kv.split("=", 1)
         pick[k.strip()] = v.strip()
     try:
-        run(a.pdf, a.template, a.outdir, a.exclude, pick, a.po, dm_map=a.dm_map)
+        from po_import import vendor_price
+        run(a.pdf, a.template, a.outdir, a.exclude, pick, a.po, dm_map=a.dm_map,
+            price_fn=None if a.no_price else vendor_price.step, inv_date=inv_date)
     except StopError as e:
         print(f"\n✗ {e}", file=sys.stderr)
         sys.exit(2)

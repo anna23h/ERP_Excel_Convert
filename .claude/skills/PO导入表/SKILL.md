@@ -68,6 +68,14 @@ python3 -m po_import.po_from_pdf L.pdf T.xlsx --exclude <PZN…> --pick <PZN=外
   单价 = Ek.Preis，税看 MwSt 列 7% / 19%，`Kz` 与税无关；只给截图时请用户在页面 Ctrl+S 存 HTML，不靠识图转录）。
   再有新版式先告诉用户，按项目规则立项后再扩展。
 
+## 第四步：采购价更新（测试阶段，ISSUES [PO 导入] I）
+
+出完 PO 表脚本会接着打印「采购价核对」并（有变动时）写 `{PO号}_采购价更新_{PDF名}.xlsx`。交付时：
+1. 路径 + 终端那段核对原样贴出；只就 ⚠（涨跌 > 20%）、「停」（同一发票同品两个价）、「跳过」（折扣约定 / 补录旧发票）行说明。
+2. 提醒在 Odoo Purchase → Configuration → Vendor Pricelists 列表（不是产品 / 产品变体列表）导入「导入」表；有删除标记的，导入后按 备注 = `DEL-YYYYMMDD` 筛出删除。
+3. 打印「认不出发票日期」时：问用户 PDF 上的日期，带 `--inv-date TT.MM.JJJJ` 重跑（PO 表沿用同一张 PO）。
+规则在脚本里（`po_import/vendor_price.py`），不要临场改价或另写脚本。
+
 ## dm 门店小票（版式 D，ISSUES [PO 导入] H，2026-11-13 用户定）
 
 扫描 PDF 没有文字层 → 脚本自动 OCR（缺包就 `pip install -r requirements-pdf.txt`），命令同上，模板要是 dm 的空白 PO。
