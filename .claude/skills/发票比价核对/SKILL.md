@@ -13,6 +13,7 @@ description: 核对客户发票/销售单的售价和采购价对不对时用。
 ```bash
 python3 -m procure.price_check INV/2026/11/0069 INV/2026/11/0070
 python3 -m procure.price_check S04084 S04094          # SO 号也行，可与发票号混用
+python3 -m procure.price_check S04084 --since 2026-10-01   # 用户限定采购日期起点时
 ```
 
 - 给 SO 号 → 取它下面**已过账**的客户发票；草稿/退款单不计入，脚本会打印出来。
@@ -38,6 +39,8 @@ python3 -m procure.price_check S04084 S04094          # SO 号也行，可与发
 - **第一列 PZN，第二列品名。**之后依次是 税率 / 数量 / SO 净价 / 开票净价 / 采购价（PO）/
   单件毛利 / 毛利率 / 采购单号 / 采购日期 / 备注。
 - 采购价 = **发票日当天或之前**最近一张已确认的 PO（剔除 Alibaba / VO Test Order）。
+  用户说「采购记录取 X 起」时带 `--since X`：上限仍是发票日、窗口内仍取最近一张（2026-11-30 用户定，
+  ISSUES `[比价] B`）；窗口内没有 PO 的行标「X 至发票日无采购记录」。用户没提就不带，**不要自己设窗口**。
 
 ## ⚠ 怎么读
 

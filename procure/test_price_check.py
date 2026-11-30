@@ -1,7 +1,9 @@
 """procure/price_check 纯函数单测（不连 Odoo）。"""
 import pytest
 
-from procure.price_check import build_row, pzn_of, strip_code, totals, unit_net
+import argparse
+
+from procure.price_check import build_row, po_domain, pzn_of, since_date, strip_code, totals, unit_net
 
 #: 本库实况：销售税含税价，采购税不含税（2026-11-06 现查）
 TAXES = {
@@ -62,3 +64,26 @@ def test_missing_po_kept_out_of_cost():
     a["_po_net"], b["_po_net"] = 8.0, None
     assert "发票日前无采购记录" in b["备注"]
     assert totals([a, b]) == (50.0, 16.0, True)
+
+
+def test_po_domain_upper_bound_only_by_default():
+    dom = po_domain(7, "2026-11-27")
+    assert ("date_order", "<=", "2026-11-27 23:59:59") in dom
+    assert not any(c[0] == "date_order" and c[1] == ">=" for c in dom)
+
+
+def test_po_domain_since_adds_inclusive_lower_bound():
+    dom = po_domain(7, "2026-11-27", "2026-10-01")
+    assert ("date_order", ">=", "2026-10-01 00:00:00") in dom
+    assert ("date_order", "<=", "2026-11-27 23:59:59") in dom
+
+
+def test_missing_po_note_names_window():
+    r = build_row("1", "A", "7%", 1, 10.0, 10.0, None, since="2026-10-01")
+    assert "2026-10-01 至发票日无采购记录" in r["备注"] and r["_flag"]
+
+
+def test_since_date_validates():
+    assert since_date("2026-10-01") == "2026-10-01"
+    with pytest.raises(argparse.ArgumentTypeError):
+        since_date("26.10.01")

@@ -4,6 +4,7 @@
     python3 -m procure.price_check INV/2026/11/0069 INV/2026/11/0070
     python3 -m procure.price_check S04084 S04094          # 取该 SO 下已过账的客户发票
     python3 -m procure.price_check S04084 -o /tmp/x
+    python3 -m procure.price_check S04084 --since 2026-10-01   # 只认这天起的 PO
 
 固定口径（2026-11-06 用户定，ISSUES [比价]）：
   1. **两边一律比去税后的净价。**本库销售税（19% / 7% Umsatzsteuer）是
@@ -16,6 +17,9 @@
      剔除 `common/vendor.is_noise_vendor`）。不用 SO 创建日当截止日：这类单常常是
      先接单、后采购（2026-11-06 两张实测单的货全是 SO 创建之后才进的）。
      也不用「不限日期」：否则过几天再跑，会取到之后才下的 PO，结果会变。
+     `--since YYYY-MM-DD` 再加下限（2026-11-30 用户定，ISSUES [比价] B）：只认这天起、
+     发票日当天或之前的 PO，仍取其中最近一张；窗口内没有就标无采购记录、成本不计入合计。
+     不传则不设下限（原口径）——一年前的旧 PO 也会被拿来比。
 
 护栏：每张发票 Σ 产品行净额必须等于 `amount_untaxed`，对不上就停——说明有不带产品的
 金额行（运费、手工行）没进表，比出来的合计不可信。
@@ -97,8 +101,8 @@ def strip_code(display):
     return s.splitlines()[0].strip() if s else ""
 
 
-def build_row(pzn, name, tax, qty, so_net, inv_net, po, so_tax=None):
-    """一个发票行 → 表上一行。po 为 None 表示发票日前没有采购记录。
+def build_row(pzn, name, tax, qty, so_net, inv_net, po, so_tax=None, since=None):
+    """一个发票行 → 表上一行。po 为 None 表示发票日前（给了 since 则为窗口内）没有采购记录。
 
     so_tax 与发票税率不同时单独标出：含税价口径下，SO 挂 19%、发票挂 7%，
     含税单价会差 ~10% 而净价一分不差（2026-11-06 S04094 实测）。只看含税价会误判成改了价。
@@ -115,7 +119,7 @@ def build_row(pzn, name, tax, qty, so_net, inv_net, po, so_tax=None):
         notes.append(f"⚠ 开票价 ≠ SO 价（{(inv_net / so_net - 1) * 100:+.1f}%）" if so_net
                      else "⚠ 开票价 ≠ SO 价")
     if po is None:
-        notes.append("⚠ 发票日前无采购记录")
+        notes.append(f"⚠ {since} 至发票日无采购记录" if since else "⚠ 发票日前无采购记录")
     else:
         margin = inv_net - po["net"]
         row.update({"采购价（PO）": round(po["net"], 2), "单件毛利": round(margin, 2),
@@ -179,15 +183,23 @@ def resolve_invoices(od, refs):
     return out
 
 
-def last_po(od, pid, date, taxes):
-    """发票日当天或之前最近一张已确认的采购行 → {net, code, date}；没有返回 None。
+def po_domain(pid, date, since=None):
+    """取采购行的条件：已确认、发票日当天或之前；给了 since 再加下限（含当天）。"""
+    dom = [("product_id", "=", pid), ("state", "in", ["purchase", "done"]),
+           ("date_order", "<=", f"{date} 23:59:59")]
+    if since:
+        dom.append(("date_order", ">=", f"{since} 00:00:00"))
+    return dom
+
+
+def last_po(od, pid, date, taxes, since=None):
+    """发票日当天或之前（since 起）最近一张已确认的采购行 → {net, code, date}；没有返回 None。
 
     采购价同样走去税净价：PO 的税若是含税价，price_unit 就不是净价（本库的 Vorsteuer 不含税，
     但不靠这个假设）。
     """
     rows = od.execute("purchase.order.line", "search_read",
-                      [[("product_id", "=", pid), ("state", "in", ["purchase", "done"]),
-                        ("date_order", "<=", f"{date} 23:59:59")],
+                      [po_domain(pid, date, since),
                        ["partner_id", "product_qty", "price_unit", "price_subtotal",
                         "taxes_id", "date_order", "order_id"]],
                       {"order": "date_order desc, id desc", "limit": 20})
@@ -203,7 +215,7 @@ def last_po(od, pid, date, taxes):
     return None
 
 
-def build_invoice(od, inv, taxes):
+def build_invoice(od, inv, taxes, since=None):
     """一张发票 → 表行。taxes 会就地补上 SO 行用到、发票上没出现的税。"""
     lines = od.search_read_all(
         "account.move.line", [("move_id", "=", inv["id"]), ("exclude_from_invoice_tab", "=", False)],
@@ -223,7 +235,7 @@ def build_invoice(od, inv, taxes):
         [sol_ids, ["product_uom_qty", "price_unit", "discount", "price_subtotal", "tax_id"]])} if sol_ids else {}
     ensure_taxes(od, taxes, [t for l in lines for t in l["tax_ids"]]
                  + [t for s_ in sols.values() for t in s_["tax_id"]])
-    pos = {pid: last_po(od, pid, inv["invoice_date"], taxes) for pid in pids}
+    pos = {pid: last_po(od, pid, inv["invoice_date"], taxes, since) for pid in pids}
 
     rows = []
     for l in lines:
@@ -236,7 +248,7 @@ def build_invoice(od, inv, taxes):
                           so["price_subtotal"], so["product_uom_qty"]) if so else None
         r = build_row(pzn_of(prod), (prod.get("name") or strip_code(m2o_name(l["product_id"]))).strip(),
                       tax_label(l["tax_ids"], taxes), l["quantity"], so_net, inv_net, pos[pid],
-                      tax_label(so["tax_id"], taxes) if so else None)
+                      tax_label(so["tax_id"], taxes) if so else None, since)
         r["_inv_subtotal"] = l["price_subtotal"] or 0.0
         r["_po_net"] = pos[pid]["net"] if pos[pid] else None
         rows.append(r)
@@ -315,9 +327,10 @@ def safe(s):
     return re.sub(r'[\\/:*?"<>|\[\]]', "-", s)
 
 
-def run(refs, outdir=None):
+def run(refs, outdir=None, since=None):
     outdir = outdir or os.path.join("output", f"{dt.date.today():%Y%m%d}")
     od = Odoo.connect()
+    say(f"· 采购价窗口：{since + ' 起' if since else '不设下限'}，至各发票日当天")
     say("· 解析发票")
     invs = resolve_invoices(od, refs)
     if not invs:
@@ -327,7 +340,7 @@ def run(refs, outdir=None):
     wb.remove(wb.active)
     blocks = []
     for inv in invs:
-        rows = build_invoice(od, inv, taxes)
+        rows = build_invoice(od, inv, taxes, since)
         blocks.append(markdown(inv, rows))
         build_sheet(wb.create_sheet(safe(inv["name"])[:31]), inv, rows)
         s, c, _ = totals(rows)
@@ -344,13 +357,24 @@ def run(refs, outdir=None):
     return path
 
 
+def since_date(s):
+    """--since 的取值校验：必须是 YYYY-MM-DD，原样返回字符串。"""
+    try:
+        dt.date.fromisoformat(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"日期要写成 YYYY-MM-DD：{s!r}")
+    return s
+
+
 def main():
     ap = argparse.ArgumentParser(description="客户发票 → 售价 vs 最近采购价比价表（去税净价，首列 PZN）")
     ap.add_argument("refs", nargs="+", help="发票号（INV/2026/11/0069）或销售单号（S04084），可混用")
     ap.add_argument("-o", "--outdir", help="输出目录（默认 output/YYYYMMDD）")
+    ap.add_argument("--since", type=since_date, metavar="YYYY-MM-DD",
+                    help="只认这天起的 PO（含当天；上限仍是发票日）。不传则不设下限")
     a = ap.parse_args()
     try:
-        run(a.refs, a.outdir)
+        run(a.refs, a.outdir, a.since)
     except OdooError as e:
         say(f"✗ {e}")
         sys.exit(1)

@@ -29,7 +29,7 @@
 | `dashboard/` | **采购订单跟踪表**（销售 ↔ 采购，询价与在途阶段不进 ERP）：一个工作簿两张脸——`录入` 照搬 Jürgen 的转置模板、`总览` 行式只读且公式实时联动；另有从 Odoo **只读**离线导出的产品查找表。看板版 `make_board_xlsx.py` 与 artifact 版 `board.html` **均已挂起，代码保留** | `python3 dashboard/make_order_sheet.py`；字典 `python3 dashboard/export_product_dict.py` | [下方章节](#采购订单跟踪表销售--采购) + 脚本 docstring | 建设中 |
 | `procure/` | **采购缺口 + 报价比较**（销售单 → 每产品缺多少 × 曾在哪几家买过 → 产品 × 供应商的报价比较；询价/分配/已下单量手填，重跑不冲掉） | `python3 -m procure.gap_report S04018 S04029`（无 GUI，需 Odoo 凭据） | [下方章节](#采购缺口--报价比较销售单驱动) + 脚本 docstring | 建设中 |
 | `procure/po_price.py` | **采购价格收集表**（销售单 → 一品一行摊开它 SO 创建日前 N 个月的每一笔采购；**纯收集，成本列留空由人填**） | `python3 -m procure.po_price S04041 S04042`（无 GUI，需 Odoo 凭据） | [下方章节](#采购价格收集表成本核算用) + 脚本 docstring | 在用 |
-| `procure/price_check.py` | **发票比价核对**（客户发票 / 销售单 → 逐行 SO 净价 × 开票净价 × 发票日前最近一张 PO 价 → 单件毛利与毛利率；**两边一律比去税净价**，首列 PZN；开票价 ≠ SO 价、税码不一致、毛利 ≤ 0 标 ⚠） | `python3 -m procure.price_check INV/2026/11/0069 S04094`（无 GUI，需 Odoo 凭据）；有 skill | [下方章节](#发票比价核对售价-vs-采购价) + 脚本 docstring | 在用（2026-11-06 起） |
+| `procure/price_check.py` | **发票比价核对**（客户发票 / 销售单 → 逐行 SO 净价 × 开票净价 × 发票日前最近一张 PO 价 → 单件毛利与毛利率；**两边一律比去税净价**，首列 PZN；开票价 ≠ SO 价、税码不一致、毛利 ≤ 0 标 ⚠） | `python3 -m procure.price_check INV/2026/11/0069 S04094 [--since 2026-10-01]`（无 GUI，需 Odoo 凭据）；有 skill | [下方章节](#发票比价核对售价-vs-采购价) + 脚本 docstring | 在用（2026-11-06 起） |
 | `procure/invoice_reprice.py` | **草稿发票批量改价**（Odoo 导出的单张草稿客户发票 + 一张价格表 → 可直接导入的改价表（3 列）+ 核对表 + 改前快照；按完整产品编码匹配、取发票日有效价；导入后 `verify` 比对改前 / 改后导出，只允许单价与由它重算的金额变化；**纯文件进出，不连 Odoo**） | `python3 -m procure.invoice_reprice build <发票导出> <价格表导出>` → Odoo 导入 → `verify <改前> <改后> --expect <导入表>`；有 skill | [下方章节](#草稿发票批量改价按价格表) + 脚本 docstring | 在用（2026-11-17 起） |
 | `shared_skills/` | **共享版 skill 打包**（给同事的英文 skill：仓库源 SKILL.md + 原样复制的脚本 → 仓库外的 skill 文件夹 + zip + 中英使用说明 + 合成样例；校验 frontmatter、拒绝连 Odoo / 绝对路径，冒烟跑通才出 zip）。目前只有 `invoice-reprice` | `python3 shared_skills/build.py [-o <仓库外目录>]` | [启动说明/运行指令.md](启动说明/运行指令.md) 二十一 + 脚本 docstring | 在用（2026-11-18 起） |
 | `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill。一次性：`python3 -m so_import.backfill_ref <PDF 文件夹>` 给旧 SO 回填 Bestellung 号 | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
@@ -586,6 +586,8 @@ VO Test Order 是虚拟库存映射测试单，单价恒为 0，不剔会把最�
 **采购价取发票日当天或之前最近一张已确认的 PO**（`state ∈ {purchase, done}`，剔除
 `common/vendor.NOISE_VENDOR_PATS`）。不像采购价格收集表那样截到 SO 创建日：这类单常常先接单、后采购
 （当天两张实测单的货全是 SO 创建之后才进的）；也不「不限日期」，否则过几天重跑会取到之后的 PO。
+`--since YYYY-MM-DD` 再加下限（2026-11-30 用户定）：只认这天起到发票日的 PO，仍取最近一张；窗口内没有就标
+「YYYY-MM-DD 至发票日无采购记录」、成本不计入合计。不传则不设下限，一年前的旧 PO 也会被拿来比。
 
 **⚠ 只标不判**：开票净价 ≠ SO 净价（容差 1 分）、SO 行与发票行税码不同、毛利 ≤ 0、发票日前无采购记录。
 税码单列一条是因为实测 S04094 有 6 行 SO 挂 19%、发票挂 7%——含税单价差约 10%，**净价一分不差**，
