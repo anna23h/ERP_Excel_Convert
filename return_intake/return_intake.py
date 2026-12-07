@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""天猫 ECMS 退货入库：一次点货完成核对 + 批次 / 效期。（ISSUES: [退货入库] A）
+"""天猫 ECMS 退货入库：一次点货完成核对 + 批次 / 效期，外加退款 credit。（ISSUES: [退货入库] A / B）
 
-三步，一个入口三个子命令（Odoo 一律只读）：
+三步，一个入口三个子命令，**全程不连 Odoo**（2026-12-07 用户定：同事离线用）：
 
-  sheet  退货批次导出 VoAbnormalBatchExport*.xlsx（可多份）--start N
-         → 同一「大包号」并为一批，批间按退货申请时间升序编号 汇总N、N+1 …
-         → 每批：汇总N.xlsx（SCP / LP / SKU / PZN / 品名 / 数量）+ 点货表_汇总N.xlsx（按 LP 一包一块）
+  sheet  天猫「异常拦截」按退货批次导出 VoAbnormalOrderExport*.xlsx（可多份，一行一个订单产品）--start N
+         → 同一「大包号」并为一批，批间按记录创建时间升序编号 汇总N、N+1 …
+         → 每批：汇总N.xlsx（SCP / LP / SKU / 品名 / 数量）+ 点货表_汇总N.xlsx（一个产品一行，按 LP 排）
+                 + 汇总N_Credit导入.xlsx（out_refund 草稿：订单原 SKU × 订单数量，单价 = 订单金额 ÷ 数量）
   po     填好的 点货表_汇总N.xlsx（可多份）
          → 差异清单_汇总N.xlsx（包裹没到 / 少收 / 多收 / 多出产品 / 不可售）
-         → 汇总N_PO导入.xlsx（按实收可售件数新建退货 PO，照以往退货 PO 的写法）
+         → 汇总N_PO导入.xlsx（按实收可售件数新建退货 PO；产品按 SKU 文本认，税由 Odoo 自动带出）
   lot    Odoo 入库单导出（lot_entry 同一导出模板）+ 填好的 点货表（可多份）
-         → Lot_Import_*.xlsx + Lot_Check_*.xlsx（复用 lot_entry 的校验与导入格式，不用再打印 Lot_Entry）
+         → Lot_Import_*.xlsx + Lot_Check_*.xlsx（复用 lot_entry 的校验与导入格式）
+
+套件 → 基础品用程序旁的 `套件对照表.csv`（vo_orders/export_kits.py 导出，VOTool 同一份）；`--kits` 可指定。
 
 用户定（2026-11-27）：PO 按实收建；不可售不入库（不进 PO，进差异清单）；点货表在仓库电脑上直接填；
-包裹按 LP 号排；汇总表照旧单独出；汇总号由用户给起始号，Odoo 已有同号 PO 就停。
+包裹按 LP 号排；汇总表照旧单独出。（2026-12-07）credit 按订单全额、与点货无关；只认 Order 导出；离线
+（不再查「汇总号已被占用」、产品是否归档 / 进项税——起始号由使用者负责，产品问题在 Odoo 导入时会报）。
 
 退出码：0 成功；1 输入 / 用法错误；2 护栏停下（不出表，原因打印在终端）。
 """
@@ -35,8 +39,12 @@ from openpyxl import Workbook, load_workbook  # noqa: E402
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # noqa: E402
 from openpyxl.worksheet.datavalidation import DataValidation  # noqa: E402
 
-from common.vendor import is_noise_vendor  # noqa: E402
 from common.xlsx import unique_path  # noqa: E402
+
+try:
+    from vo_orders import safety_dynamic as SD  # noqa: E402
+except ImportError:                              # 打包 exe 里 vo_orders/ 在 path 上、不一定当包认
+    import safety_dynamic as SD  # noqa: E402
 
 
 def _load_lot_entry():
@@ -49,7 +57,11 @@ def _load_lot_entry():
     name = "_return_intake_lot_entry"
     if name in sys.modules:
         return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "lot_entry", "lot_entry.py"))
+    path = os.path.join(ROOT, "lot_entry", "lot_entry.py")
+    if not os.path.isfile(path):                 # 打包 exe 里没有源文件，走普通导入
+        from lot_entry import lot_entry
+        return lot_entry
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -59,23 +71,27 @@ def _load_lot_entry():
 L = _load_lot_entry()
 
 # ---------------------------------------------------------------- 常量
-EXPORT_COLS = ("退货申请批次号", "退货申请时间", "系统履约单号", "店铺订单号", "物流LP单号",
-               "大包号", "异常拦截状态", "商品数量")
+EXPORT_COLS = ("退货申请批次号", "履约单号", "店铺订单号", "物流LP单号", "大包号", "异常拦截状态",
+               "SKU ID", "标题", "商品数量", "商品单价", "订单金额")
+TIME_COLS = ("记录创建时间", "异常拦截时间")   # 批次时间：前者与旧 Batch 导出的「退货申请时间」同一天，没有再用后者
 STATUS_OK = "已出库"
-SO_PREFIXES = ("VO_TOF_", "GW_TOF_")
 
-#: 以往退货 PO（P12694 等）的对手方：`common/vendor.NOISE_VENDOR_PATS` 里那家，库里 res.partner 2092。
-VENDOR_ID = 2092
-#: 产品进项税 → 退货 PO 用的进口增值税（2026-11-27 在 Odoo 查实：以往退货 PO 145/146 行照此映射）。
-TAX_MAP = {
-    "l10n_de_skr03.1_tax_vst_19_skr03": "l10n_de_skr03.1_tax_import_19_and_payable_skr03",
-    "l10n_de_skr03.1_tax_vst_7_skr03": "l10n_de_skr03.1_tax_import_7_and_payable_skr03",
-}
-PO_COLS = ["partner_id/.id", "partner_ref", "order_line/product_id/.id", "order_line/product_qty",
-           "order_line/price_unit", "order_line/taxes_id/id"]
+#: 以下 Odoo id 来自以往退货 PO / credit（P12693、RINV/2026/12/0002 等，2026-12-07 只读查实），离线写死。
+VENDOR_ID = 2092            # 退货 PO 供应商 = credit 客户（res.partner）
+FISCAL_POS_ID = 3           # Geschäftspartner Ausland (Nicht-EU)
+JOURNAL_ID = 1              # Customer Invoices
+CREDIT_ACCOUNT_ID = 1138    # 8120 Steuerfreie Umsätze § 4 Nr. 1a UStG
+CREDIT_TAX_ID = 7           # Steuerfreie Ausfuhr (§4 Nr. 1a UStG)
+#: PO：产品按 SKU 文本匹配，不写税——Odoo 按财政位置自动带出 19% / 7% EUSt（2026-12-06 用户实测 P12792）。
+PO_COLS = ["partner_id/.id", "partner_ref", "fiscal_position_id/.id", "order_line/product_id",
+           "order_line/product_qty", "order_line/price_unit"]
+#: credit：行描述不写，Odoo 按产品生成「[SKU] 品名」；科目、税显式给（导入不跑产品 onchange）。
+CREDIT_COLS = ["move_type", "partner_id/.id", "journal_id/.id", "fiscal_position_id/.id", "payment_reference",
+               "narration", "invoice_line_ids/product_id", "invoice_line_ids/quantity",
+               "invoice_line_ids/price_unit", "invoice_line_ids/tax_ids/.id", "invoice_line_ids/account_id/.id"]
 
 META_SHEET = "_meta"
-META_KIND = "return_intake_v1"
+META_KIND = "return_intake_v2"      # v2：隐藏列存 SKU（v1 存 Odoo 产品 id，离线版读不了）
 SHEET = "点货"
 ARRIVED, MISSING = "到", "未到"      # 由实收推出：包裹所有行实收 0 = 未到
 
@@ -88,7 +104,7 @@ WIDTHS = [20, 18, 26, 11, 52, 6, 5, 5, 7, 7, 16, 11, 24]
 ROW_H = 20                        # 点货表行高（用户 2026-11-27）
 CHECK_FMT = '"✓";"✓";""'
 
-TECH = ["_type", "pid", "lp", "scp"]   # 隐藏列：P = 应收产品行，END = 表尾；操作员插的行为空
+TECH = ["_type", "sku", "lp", "scp"]   # 隐藏列：P = 应收产品行，END = 表尾；操作员插的行为空
 C_TECH0 = 15                      # O 起（N 留空作隔）
 
 F_HEAD = PatternFill("solid", fgColor="1F3864")
@@ -120,10 +136,16 @@ def digits(s):
     return re.sub(r"\D", "", str(s or ""))
 
 
-def blank_pzn(sku, pzn):
-    """汇总表口径：PZN 与 SKU 里某段数字相同就留空（PZN 只比数字，`17444652_` 也算相同）。"""
-    d = digits(pzn)
-    return "" if d and d in re.findall(r"\d+", sku or "") else (pzn or "")
+def norm_pzn(s):
+    """PZN 比较口径：只留数字、补足 8 位（Excel 会把 01234567 存成 1234567）。不是 7–8 位返回 ""。"""
+    d = digits(s)
+    return d.zfill(8) if 7 <= len(d) <= 8 else ""
+
+
+def pzn_of(sku):
+    """SKU 里嵌的 PZN（如 LaRochePosay_02205479x2 → 02205479）；只认 7–8 位数字段，认不出返回 ""。"""
+    found = [norm_pzn(m) for m in re.findall(r"(?<!\d)\d{7,8}(?!\d)", sku or "")]
+    return found[0] if len(set(found)) == 1 else ""
 
 
 def fmt_q(q):
@@ -131,216 +153,257 @@ def fmt_q(q):
 
 
 # ---------------------------------------------------------------- 1. 读退货导出
+_CN_TIME = re.compile(r"(\d{4})/(\d{1,2})/(\d{1,2})\s*(上午|下午)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
+
+
 def _to_dt(v):
+    """导出里的时间：datetime / `2026-11-18 00:10:01` / `2026/11/18 上午12:07`（12 小时制）。"""
     if isinstance(v, datetime):
         return v
-    return datetime.strptime(str(v).strip()[:19], "%Y-%m-%d %H:%M:%S")
+    t = str(v or "").strip()
+    try:
+        return datetime.strptime(t[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        pass
+    m = _CN_TIME.fullmatch(t)
+    if not m:
+        raise InputError(f"时间 {t!r} 认不出")
+    y, mo, d, ap, h, mi, sec = m.groups()
+    h = int(h)
+    if ap == "上午" and h == 12:
+        h = 0
+    elif ap == "下午" and h < 12:
+        h += 12
+    return datetime(int(y), int(mo), int(d), h, int(mi), int(sec or 0))
+
+
+def _money(v, what):
+    """`EUR 17.39` / 17.39 → 17.39；不是欧元停下。"""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    t = str(v or "").strip()
+    m = re.fullmatch(r"(?:EUR|€)?\s*(-?[\d,]*\.?\d+)", t)
+    if not m:
+        raise InputError(f"{what} {t!r} 不是欧元金额")
+    return float(m.group(1).replace(",", ""))
 
 
 def read_exports(paths):
-    """→ [batch]，batch = {bag, apply_time, batch_nos, orders:[order]}，按退货申请时间升序。
+    """→ [batch]，batch = {bag, time, batch_nos, orders:[order]}，按批次时间升序。
 
-    order = {scp, lp, shop_order, qty, status, batch_no, apply_time}；同一大包号的多份导出并为一批。
+    order = {scp, lp, shop_order, status, batch_no, time, lines:[line]}；
+    line = {sku, title, qty, unit, amount}（导出一行一个订单产品）。同一大包号的多份导出并为一批。
     """
     bags = OrderedDict()
+    orders = {}
     seen = {}
     for p in paths:
-        wb = load_workbook(p, read_only=False)
+        fn = os.path.basename(p)
+        wb = load_workbook(p)
         ws = wb.worksheets[0]
         rows = [r for r in ws.iter_rows(values_only=True) if any(c not in (None, "") for c in r)]
         if not rows:
-            raise InputError(f"{os.path.basename(p)} 是空表")
+            raise InputError(f"{fn} 是空表")
         head = [str(h).strip() if h is not None else "" for h in rows[0]]
+        if "系统履约单号" in head and "SKU ID" not in head:
+            raise InputError(f"{fn} 是旧的退货批次导出（VoAbnormalBatchExport），没有 SKU 和单价——"
+                             f"请在天猫后台按退货申请批次导出订单明细（VoAbnormalOrderExport）")
         miss = [c for c in EXPORT_COLS if c not in head]
-        if miss:
-            raise InputError(f"{os.path.basename(p)} 不像退货批次导出，缺列：{', '.join(miss)}")
-        ix = {c: head.index(c) for c in EXPORT_COLS}
-        for r in rows[1:]:
+        tcol = next((c for c in TIME_COLS if c in head), None)
+        if miss or not tcol:
+            miss += [] if tcol else ["/".join(TIME_COLS)]
+            raise InputError(f"{fn} 不像异常拦截订单导出（VoAbnormalOrderExport），缺列：{', '.join(miss)}")
+        ix = {c: head.index(c) for c in EXPORT_COLS + (tcol,)}
+        for k, r in enumerate(rows[1:], start=2):
             g = lambda c: r[ix[c]]
-            scp = str(g("系统履约单号") or "").strip()
+            where = f"{fn} 第 {k} 行"
+            scp = str(g("履约单号") or "").strip()
             if not re.fullmatch(r"SCP\d+", scp):
-                raise InputError(f"{os.path.basename(p)}：系统履约单号 {scp!r} 不是 SCP 单号")
-            if scp in seen:
-                raise StopError(f"SCP {scp} 在导出里出现两次（{seen[scp]} / {os.path.basename(p)}）——"
-                                f"同一份导出给了两遍？")
-            seen[scp] = os.path.basename(p)
-            o = {"scp": scp, "lp": str(g("物流LP单号") or "").strip(),
-                 "shop_order": str(g("店铺订单号") or "").strip(),
-                 "qty": float(g("商品数量") or 0), "status": str(g("异常拦截状态") or "").strip(),
-                 "batch_no": str(g("退货申请批次号") or "").strip(), "apply_time": _to_dt(g("退货申请时间"))}
-            bags.setdefault(str(g("大包号") or "").strip(), []).append(o)
+                raise InputError(f"{where}：履约单号 {scp!r} 不是 SCP 单号")
+            bag, bno = str(g("大包号") or "").strip(), str(g("退货申请批次号") or "").strip()
+            if not bag or not bno:
+                raise InputError(f"{where}：{scp} 没有大包号 / 退货申请批次号——还没申请退货的单不能入库")
+            sku = str(g("SKU ID") or "").strip()
+            if not sku:
+                raise InputError(f"{where}：{scp} 没有 SKU ID")
+            qty = L.num(g("商品数量"))
+            if not qty or qty <= 0:
+                raise InputError(f"{where}：{scp} 商品数量 {g('商品数量')!r} 不对")
+            key = (scp, sku)
+            if key in seen:
+                raise StopError(f"{scp} / {sku} 在导出里出现两次（{seen[key]} / {where}）——同一份导出给了两遍？")
+            seen[key] = where
+            line = {"sku": sku, "title": re.sub(r"\s+", " ", str(g("标题") or "")).strip(), "qty": qty,
+                    "unit": _money(g("商品单价"), f"{where} 商品单价"),
+                    "amount": _money(g("订单金额"), f"{where} 订单金额")}
+            o = orders.get(scp)
+            if o is None:
+                o = orders[scp] = {"scp": scp, "lp": str(g("物流LP单号") or "").strip(),
+                                   "shop_order": str(g("店铺订单号") or "").strip(),
+                                   "status": str(g("异常拦截状态") or "").strip(), "batch_no": bno,
+                                   "time": _to_dt(g(tcol)), "bag": bag, "lines": []}
+                bags.setdefault(bag, []).append(o)
+            elif o["bag"] != bag:
+                raise StopError(f"{scp} 一部分产品在大包 {o['bag']}、一部分在 {bag}，请人工处理")
+            o["lines"].append(line)
     batches = []
-    for bag, orders in bags.items():
-        batches.append({"bag": bag, "orders": orders,
-                        "apply_time": min(o["apply_time"] for o in orders),
-                        "batch_nos": sorted({o["batch_no"] for o in orders})})
-    batches.sort(key=lambda b: b["apply_time"])
+    for bag, os_ in bags.items():
+        batches.append({"bag": bag, "orders": sorted(os_, key=lambda o: o["time"]),
+                        "time": min(o["time"] for o in os_),
+                        "batch_nos": sorted({o["batch_no"] for o in os_})})
+    batches.sort(key=lambda b: b["time"])
     return batches
 
 
-# ---------------------------------------------------------------- 2. Odoo 只读
-class OdooData:
-    """从 Odoo 只读拉齐需要的数据；测试里用假对象替代（同样的属性）。
-
-    so_lines: {scp: [(pid, qty)]}；prod: {pid: {code, pzn, name, active, type, tax_xmlids}}；
-    kit: {套件 pid: [(组件 pid, 系数)]}；refs_taken(n) → 已占用 汇总n 的 PO 名列表；
-    by_pzn(pzn) → [pid]（多出的产品按 PZN 找）。
-    """
-
-    def __init__(self, od=None):
-        from odoo_api.odoo_client import Odoo
-        import odoo_api.restock as rs
-        self.od = od or Odoo.connect(verbose=False)
-        _say, rs.say = rs.say, (lambda *a, **k: None)
-        try:
-            self.kit = rs.pull_kit_map(self.od)
-        finally:
-            rs.say = _say
-        self.prod = {}
-        self.so_lines = {}
-        v = self.od.execute("res.partner", "read", [[VENDOR_ID], ["name"]])
-        if not v or not is_noise_vendor(v[0]["name"]):
-            raise StopError(f"Odoo res.partner {VENDOR_ID} 不是以往退货 PO 的供应商了，先查清再出表")
-
-    def load_orders(self, scps):
-        names = [p + s for s in scps for p in SO_PREFIXES]
-        sos = self.od.search_read_all("sale.order", [("name", "in", names)], ["name", "order_line"])
-        by_scp = defaultdict(list)
-        for s in sos:
-            by_scp[re.search(r"SCP\d+", s["name"]).group(0)].append(s)
-        dup = {k: [s["name"] for s in v] for k, v in by_scp.items() if len(v) > 1}
-        if dup:
-            raise StopError(f"同一 SCP 在 Odoo 有多张销售单：{dup}")
-        ids = [l for v in by_scp.values() for l in v[0]["order_line"]]
-        lines = self.od.execute("sale.order.line", "read",
-                                [ids, ["order_id", "product_id", "product_uom_qty", "display_type"]]) if ids else []
-        sid2scp = {v[0]["id"]: k for k, v in by_scp.items()}
-        for l in lines:
-            if l.get("display_type") or not l["product_id"]:
-                continue
-            self.so_lines.setdefault(sid2scp[l["order_id"][0]], []).append(
-                (l["product_id"][0], l["product_uom_qty"]))
-        pids = {pid for v in self.so_lines.values() for pid, _ in v}
-        self.load_products(pids | {c for p in pids for c, _ in self.kit.get(p, [])})
-
-    def load_products(self, pids):
-        pids = sorted(set(pids) - set(self.prod))
-        if not pids:
-            return
-        rows = self.od.execute("product.product", "read",
-                               [pids, ["default_code", "pzn", "name", "active", "type", "supplier_taxes_id"]],
-                               {"context": {"active_test": False}})
-        tax_ids = sorted({t for r in rows for t in r["supplier_taxes_id"]})
-        xml = {}
-        if tax_ids:
-            for d in self.od.execute("ir.model.data", "search_read",
-                                     [[("model", "=", "account.tax"), ("res_id", "in", tax_ids)]],
-                                     {"fields": ["module", "name", "res_id"]}):
-                xml[d["res_id"]] = f"{d['module']}.{d['name']}"
-        for r in rows:
-            self.prod[r["id"]] = {"code": (r["default_code"] or "").strip(), "pzn": (r["pzn"] or "").strip(),
-                                  "name": (r["name"] or "").strip(), "active": r["active"], "type": r["type"],
-                                  "tax_xmlids": [xml.get(t, str(t)) for t in r["supplier_taxes_id"]]}
-
-    def refs_taken(self, n):
-        pos = self.od.execute("purchase.order", "search_read",
-                              [[("partner_ref", "=like", f"汇总{n} %")]], {"fields": ["name", "partner_ref"]})
-        pos += self.od.execute("purchase.order", "search_read",
-                               [[("partner_ref", "=", f"汇总{n}")]], {"fields": ["name", "partner_ref"]})
-        return [p["name"] for p in pos]
-
-    def by_pzn(self, pzn):
-        rows = self.od.search_read_all("product.product", [("pzn", "=", pzn)], ["id"])
-        pids = [r["id"] for r in rows if r["id"] not in self.kit]
-        self.load_products(pids)
-        return pids
+# ---------------------------------------------------------------- 2. 套件对照表（离线）
+def find_kits(path=None):
+    """→ 对照表路径或 None。给了 path 就用它；否则程序旁 / 仓库根（同 VOTool），再看 output/。"""
+    if path:
+        if not os.path.isfile(path):
+            raise InputError(f"套件对照表 {path} 不存在")
+        return path
+    return SD.find_kits_file(SD.kits_file_dirs() + [os.path.join(ROOT, "output")])
 
 
-def base_of(data, pid, qty):
-    """订单行 → (基础品 pid, 实物件数, 套件说明)。单组件套件折回基础品；多组件套件停下。"""
-    comps = data.kit.get(pid, [])
-    if not comps:
-        return pid, qty, ""
-    if len(comps) > 1:
-        raise StopError(f"{data.prod[pid]['code']} 是多组件套件，退货入库不知道怎么拆，请人工处理")
-    c, f = comps[0]
-    return c, qty * f, f"订单为套件 {data.prod[pid]['code']} ×{fmt_q(qty)}"
+def load_kits(path=None, required=True, skus=None):
+    """→ (kits={套件 SKU: (基础品 SKU, 系数)}, known=表里全部 SKU, 说明行)。给了 skus 则 kits 只留其中的套件。"""
+    p = find_kits(path)
+    if not p:
+        if required:
+            raise InputError(f"找不到 {SD.KITS_FILE}（放在程序旁，或用 --kits 指定）——套件要靠它折回基础品，"
+                             f"请找 Anna 要一份")
+        return {}, set(), f"没有 {SD.KITS_FILE}，多出产品只按点货表里的 SKU 认 PZN"
+    try:
+        kits, info, _, known = SD.load_kits(p, skus)
+    except ValueError as e:
+        raise InputError(str(e))
+    return kits, known, "套件映射用" + info
 
 
-def check_product(data, pid):
-    p = data.prod[pid]
-    if not p["active"]:
-        raise StopError(f"{p['code']} 在 Odoo 已归档")
-    if p["type"] != "product":
-        raise StopError(f"{p['code']} 不是库存产品（type={p['type']}）")
-    if len(p["tax_xmlids"]) != 1 or p["tax_xmlids"][0] not in TAX_MAP:
-        raise StopError(f"{p['code']} 的进项税不是单一的 19% / 7% Vorsteuer：{p['tax_xmlids']}")
+def base_of(kits, sku, qty):
+    """订单行 → (基础品 SKU, 实物件数, 套件说明)。"""
+    if sku not in kits:
+        return sku, qty, ""
+    b, f = kits[sku]
+    return b, qty * f, f"订单为套件 {sku} ×{fmt_q(qty)}"
 
 
-def assemble(batch, data):
-    """一批 → parcels：[{lp, scp, shop_order, status, sum_rows:[(sku, pid, qty)], items:[item]}]，按 LP 排。
+def assemble(batch, kits):
+    """一批 → parcels：[{lp, scp, shop_order, status, items:[item]}]，按 LP 排。
 
-    sum_rows 是汇总表口径（订单上的原始 SKU）；items 是点货口径（基础品，同包同品合并）。
+    items 是点货口径（基础品，同包同品合并）：{sku, pzn, name, soll, notes}。
     """
     parcels = []
     for o in batch["orders"]:
-        lines = data.so_lines.get(o["scp"])
-        if not lines:
-            raise StopError(f"{o['scp']}（LP {o['lp']}）在 Odoo 找不到 VO_TOF_ / GW_TOF_ 销售单")
-        q = sum(x for _, x in lines)
-        if abs(q - o["qty"]) > 1e-9:
-            raise StopError(f"{o['scp']} Odoo 订单行合计 {fmt_q(q)} 件 ≠ 导出商品数量 {fmt_q(o['qty'])}")
         items = OrderedDict()
-        for pid, qty in lines:
-            b, n, note = base_of(data, pid, qty)
-            check_product(data, b)
-            it = items.setdefault(b, {"pid": b, "soll": 0, "notes": []})
+        for ln in o["lines"]:
+            b, n, note = base_of(kits, ln["sku"], ln["qty"])
+            it = items.setdefault(b, {"sku": b, "pzn": pzn_of(b), "name": ln["title"], "soll": 0, "notes": []})
             it["soll"] += n
             if note:
                 it["notes"].append(note)
-        parcels.append(dict(o, sum_rows=[(data.prod[p]["code"], p, x) for p, x in lines],
-                            items=list(items.values())))
+        parcels.append(dict(o, items=list(items.values())))
     parcels.sort(key=lambda p: p["lp"])
     return parcels
 
 
 def vendor_ref(n, batch):
-    t = batch["apply_time"]
+    t = batch["time"]
     return f"汇总{n}   {len(batch['orders'])}单ECMS退货包裹{t.year}年{t.month:02d}月{t.day:02d}日"
 
 
-# ---------------------------------------------------------------- 3. 写汇总表 / 点货表
-def write_summary(path, n, batch, data):
+def credit_ref(n, batch):
+    return f"汇总{n} ECMS退货包裹 {batch['time']:%d.%m.%Y} {len(batch['orders'])}单"
+
+
+# ---------------------------------------------------------------- 3. 写汇总表 / 点货表 / credit
+def write_summary(path, n, batch):
     wb = Workbook()
     ws = wb.active
     ws.title = f"汇总{n}"
-    ws.append(["SCP单号", "LP单号", "SKU", "PZN", "产品名称", "数量"])
+    ws.append(["SCP单号", "LP单号", "SKU", "产品名称", "数量"])
     for c in ws[1]:
         c.font = Font(bold=True)
         c.fill = PatternFill("solid", fgColor="DDEBF7")
         c.alignment = Alignment(horizontal="center")
     tot = 0
-    for o in sorted(batch["orders"], key=lambda o: o["apply_time"]):
-        for pid, qty in data.so_lines[o["scp"]]:
-            p = data.prod[pid]
-            pzn = p["pzn"]
-            if not pzn and len(data.kit.get(pid, [])) == 1:
-                pzn = data.prod[data.kit[pid][0][0]]["pzn"]
-            ws.append([o["scp"], o["lp"], p["code"], blank_pzn(p["code"], pzn), p["name"], fmt_q(qty)])
-            tot += qty
-    ws.append(["合计", f"{len(batch['orders'])} 单", None, None, None, fmt_q(tot)])
+    for o in batch["orders"]:
+        for ln in o["lines"]:
+            ws.append([o["scp"], o["lp"], ln["sku"], ln["title"], fmt_q(ln["qty"])])
+            tot += ln["qty"]
+    ws.append(["合计", f"{len(batch['orders'])} 单", None, None, fmt_q(tot)])
     for c in ws[ws.max_row]:
         c.font = Font(bold=True)
-    for col, w in zip("ABCDEF", (18, 20, 26, 12, 60, 7)):
+    for col, w in zip("ABCDE", (18, 20, 28, 60, 7)):
         ws.column_dimensions[col].width = w
-    for (c,) in ws.iter_rows(min_row=2, min_col=4, max_col=4):
-        c.number_format = "@"
     ws.freeze_panes = "A2"
     wb.save(path)
     return tot
 
 
-def write_sheet(path, n, batch, parcels, data):
+def credit_lines(batch):
+    """→ [(scp, lp, sku, title, qty, 商品单价, 订单金额, credit 单价, 警告)]，一行一个订单产品。
+
+    单价 = 订单金额 ÷ 数量（历史 credit 口径，不是 SO 单价）；除不尽到分、或与导出「商品单价」不同就警告。
+    """
+    out = []
+    for o in batch["orders"]:
+        for ln in o["lines"]:
+            unit = round(ln["amount"] / ln["qty"], 2)
+            warn = []
+            if abs(unit * ln["qty"] - ln["amount"]) > 0.005:
+                warn.append(f"订单金额 {ln['amount']:.2f} ÷ {fmt_q(ln['qty'])} 除不尽，行合计差 "
+                            f"{unit * ln['qty'] - ln['amount']:+.2f}，在 Odoo 里手改")
+            if abs(unit - ln["unit"]) > 0.005:
+                warn.append(f"导出商品单价 {ln['unit']:.2f} ≠ 订单金额 ÷ 数量 {unit:.2f}（按后者）")
+            out.append((o["scp"], o["lp"], ln["sku"], ln["title"], fmt_q(ln["qty"]), ln["unit"], ln["amount"],
+                        unit, "；".join(warn)))
+    return out
+
+
+def write_credit(path, n, batch):
+    """汇总N_Credit导入.xlsx：account.move 导入（技术名表头、无 id 列 = 新建草稿 out_refund）+「核对」页。"""
+    rows = credit_lines(batch)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "account.move"
+    ws.append(CREDIT_COLS)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    narration = "\n".join(o["scp"] for o in batch["orders"]) + "\n"
+    for k, (scp, lp, sku, title, qty, _u, _a, unit, _w) in enumerate(rows):
+        head = (["out_refund", VENDOR_ID, JOURNAL_ID, FISCAL_POS_ID, credit_ref(n, batch), narration] if k == 0
+                else [None] * 6)
+        ws.append(head + [sku, qty, unit, str(CREDIT_TAX_ID), CREDIT_ACCOUNT_ID])
+    for col, w in zip("ABCDEFGHIJK", (11, 14, 14, 20, 36, 20, 28, 12, 12, 12, 14)):
+        ws.column_dimensions[col].width = w
+
+    chk = wb.create_sheet("核对")
+    chk.append(["SCP单号", "LP单号", "SKU", "标题", "数量", "商品单价", "订单金额", "credit 单价", "行合计", "⚠"])
+    for c in chk[1]:
+        c.font = Font(bold=True)
+        c.fill = PatternFill("solid", fgColor="DDEBF7")
+    for scp, lp, sku, title, qty, u, a, unit, w in rows:
+        chk.append([scp, lp, sku, title, qty, u, a, unit, round(unit * qty, 2), w])
+        if w:
+            chk.cell(chk.max_row, 10).fill = F_WARN
+    amount = round(sum(r[6] for r in rows), 2)
+    total = round(sum(r[7] * r[4] for r in rows), 2)
+    chk.append(["合计", f"{len(batch['orders'])} 单", f"{len(rows)} 行", None, None, None, amount, None, total,
+                None if abs(amount - total) < 0.005 else "credit 合计 ≠ 订单金额合计"])
+    for c in chk[chk.max_row]:
+        c.font = Font(bold=True)
+    for r in chk.iter_rows(min_row=2, min_col=6, max_col=9):
+        for c in r:
+            c.number_format = "0.00"
+    for col, w in zip("ABCDEFGHIJ", (18, 20, 28, 50, 6, 9, 9, 10, 9, 50)):
+        chk.column_dimensions[col].width = w
+    chk.freeze_panes = "A2"
+    wb.save(path)
+    return total, [r for r in rows if r[8]]
+
+
+def write_sheet(path, n, batch, parcels):
     """一个产品一行（LP / SCP 每行都写），不加包裹头行、不涂底色（用户 2026-11-27：少噪音）。"""
     wb = Workbook()
     ws = wb.active
@@ -361,13 +424,12 @@ def write_sheet(path, n, batch, parcels, data):
     r = 2
     for p in parcels:
         for it in p["items"]:
-            pr = data.prod[it["pid"]]
-            name = pr["name"] + (f"（{'；'.join(it['notes'])}）" if it["notes"] else "")
-            row = {C_LP: p["lp"], C_SCP: p["scp"], C_SKU: pr["code"], C_PZN: pr["pzn"], C_NAME: name,
+            name = it["name"] + (f"（{'；'.join(it['notes'])}）" if it["notes"] else "")
+            row = {C_LP: p["lp"], C_SCP: p["scp"], C_SKU: it["sku"], C_PZN: it["pzn"], C_NAME: name,
                    C_SOLL: fmt_q(it["soll"])}
             for col in range(1, len(HEADS) + 1):
                 ws.cell(r, col, row.get(col)).border = BOX
-            for k, v in enumerate(("P", it["pid"], p["lp"], p["scp"])):
+            for k, v in enumerate(("P", it["sku"], p["lp"], p["scp"])):
                 ws.cell(r, C_TECH0 + k, v)
             r += 1
     end = r
@@ -382,7 +444,7 @@ def write_sheet(path, n, batch, parcels, data):
             c.alignment = Alignment(horizontal="center")
     # 操作员插的行（第二个批次 / 多出的产品）也要是文本格式：整列预设到表尾后 200 行
     for rr in range(2, end + 200):
-        for col in (C_PZN, C_LOT, C_MHD):
+        for col in (C_SKU, C_PZN, C_LOT, C_MHD):
             ws.cell(rr, col).number_format = "@"
 
     meta = wb.create_sheet(META_SHEET)
@@ -411,39 +473,49 @@ SHEET_HELP = [
     "3. 「不可售」填破损、拆封、过期等不能再卖的件数，这部分不入库。",
     "4. 「批次」「MHD」照包装抄。MHD 写法同入库批次录入：05.28 / 05.2028 / 31.05.2028。包装上没有批次就空着。",
     "5. 同一产品有两个批次：在它下面插一行，只填「实收」「不可售」「批次」「MHD」。",
-    "6. 包裹里多出订单上没有的产品：在这个包裹的最后一行下面插一行，填「PZN」「实收」，有批次也填上；品名可以不填。",
+    "6. 包裹里多出订单上没有的产品：在这个包裹的最后一行下面插一行，填「PZN」（知道 Odoo 内部参考就填「SKU」）和「实收」，"
+    "有批次也填上；品名可以不填。",
     "7. 其他情况写在「备注」，会抄到差异清单。",
     "",
     "填完交回，跑 po 生成差异清单和 PO 导入表；PO 在 Odoo 确认后导出入库单，再跑 lot 生成批次导入表。",
 ]
 
 
-def cmd_sheet(paths, start, dest=None, data=None):
+def cmd_sheet(paths, start, dest=None, kits_path=None):
+    if start is None or start <= 0:
+        raise InputError("起始汇总号要填正整数（如 139）")
     batches = read_exports(paths)
-    data = data or OdooData()
-    data.load_orders([o["scp"] for b in batches for o in b["orders"]])
+    skus = {ln["sku"] for b in batches for o in b["orders"] for ln in o["lines"]}
+    kits, known, info = load_kits(kits_path, skus=skus)
+    lines = [info]
+    miss = SD.kit_like_missing(skus, known)
+    if miss:
+        lines.append(f"⚠ {len(miss)} 个 SKU 名字像套件、对照表里没有（对照表过期？按原 SKU 点货、建 PO）："
+                     + ", ".join(miss))
     dest = out_dir(dest)
-    plan = []
+    files = []
     for k, b in enumerate(batches):
         n = start + k
-        taken = data.refs_taken(n)
-        if taken:
-            raise StopError(f"Odoo 里已有 Vendor Reference 为 汇总{n} 的采购单：{', '.join(taken)}——起始号给错了？")
-        plan.append((n, b, assemble(b, data)))
-    files, lines = [], []
-    for n, b, parcels in plan:
+        parcels = assemble(b, kits)
         s = unique_path(os.path.join(dest, f"汇总{n}.xlsx"))
-        tot = write_summary(s, n, b, data)
+        tot = write_summary(s, n, b)
         c = unique_path(os.path.join(dest, f"点货表_汇总{n}.xlsx"))
-        write_sheet(c, n, b, parcels, data)
-        files += [s, c]
+        write_sheet(c, n, b, parcels)
+        cr = unique_path(os.path.join(dest, f"汇总{n}_Credit导入.xlsx"))
+        amount, warns = write_credit(cr, n, b)
+        files += [s, c, cr]
         n_items = sum(len(p["items"]) for p in parcels)
         soll = sum(it["soll"] for p in parcels for it in p["items"])
         lines.append(f"汇总{n}: 大包 {b['bag']}（{', '.join(b['batch_nos'])}）{len(b['orders'])} 单 / "
                      f"{fmt_q(tot)} 件；点货表 {len(parcels)} 包 {n_items} 行，实物应收 {fmt_q(soll)} 件")
+        lines.append(f"  credit：{credit_ref(n, b)}，{sum(len(o['lines']) for o in b['orders'])} 行，"
+                     f"合计 {amount:.2f} EUR")
+        for w in warns:
+            lines.append(f"  ⚠ credit {w[0]} {w[2]}：{w[8]}")
         bad = sorted({o["status"] for o in b["orders"] if o["status"] != STATUS_OK})
         if bad:
             lines.append(f"  ⚠ 异常拦截状态是 {'/'.join(bad)}（不是{STATUS_OK}）：包裹可能还没到仓，点货等实物到了再做")
+    lines.append("（离线：没查 Odoo 里这些汇总号是否已被占用，起始号请自己确认）")
     return files, lines
 
 
@@ -469,8 +541,8 @@ def _qty(v, row, what, errs):
 def read_sheet(path):
     """→ (meta, parcels, errs)。parcels = [{lp, scp, row, arrived, note, items:[item]}]，按表里出现顺序；
 
-    item = {row, pid|None, pzn, soll(多出为 0), extra, lots:[{row, got, bad, lot, mhd}]}。
-    行归属：P 行（隐藏列，带 pid / LP / SCP）是应收产品；操作员插的行填了 PZN = 多出的产品，
+    item = {row, sku（多出且只填了 PZN 时为 ""）, pzn, soll(多出为 0), extra, lots:[{row, got, bad, lot, mhd}]}。
+    行归属：P 行（隐藏列，带 SKU / LP / SCP）是应收产品；操作员插的行填了 PZN 或 SKU = 多出的产品，
     否则 = 上一个产品的续批次；都归上一 P 行的包裹。包裹「未到」= 它所有行实收都是 0、不可售也没填。
     errs = [(row, 说明)]：只做「表填得对不对」的检查，不连 Odoo。
     """
@@ -479,7 +551,9 @@ def read_sheet(path):
         raise InputError(f"{os.path.basename(path)} 不是本工具生成的点货表")
     meta = {r[0]: r[1] for r in wb[META_SHEET].iter_rows(values_only=True) if r[0]}
     if meta.get("kind") != META_KIND:
-        raise InputError(f"{os.path.basename(path)} 不是本工具生成的点货表")
+        raise InputError(f"{os.path.basename(path)} 不是本工具生成的点货表"
+                         + ("（是离线版之前生成的旧表，请用旧版本跑完这一批）" if meta.get("kind") == "return_intake_v1"
+                            else ""))
     ws = wb[SHEET]
     parcels, errs = OrderedDict(), []
     cur_p = cur_i = None
@@ -488,7 +562,7 @@ def read_sheet(path):
         g = lambda c: ws.cell(r, c).value
         if t == "END":
             break
-        filled = any(g(c) not in (None, "") for c in (C_PZN, C_GOT, C_BAD, C_LOT, C_MHD, C_NOTE)) or \
+        filled = any(g(c) not in (None, "") for c in (C_SKU, C_PZN, C_GOT, C_BAD, C_LOT, C_MHD, C_NOTE)) or \
             _checked(g(C_YES)) or _checked(g(C_NO))
         if t != "P" and not filled:
             continue
@@ -499,14 +573,14 @@ def read_sheet(path):
             lp, scp = (_txt(ws.cell(r, C_TECH0 + k).value) for k in (2, 3))
             cur_p = parcels.setdefault(lp, {"lp": lp, "scp": scp, "row": r, "arrived": ARRIVED, "note": "",
                                             "items": []})
-            cur_i = {"row": r, "pid": int(ws.cell(r, C_TECH0 + 1).value), "sku": _txt(g(C_SKU)),
+            cur_i = {"row": r, "sku": _txt(ws.cell(r, C_TECH0 + 1).value),
                      "pzn": _txt(g(C_PZN)), "name": _txt(g(C_NAME)), "soll": L.num(g(C_SOLL)) or 0,
                      "extra": False, "lots": [lot]}
             cur_p["items"].append(cur_i)
         elif cur_p is None:
             errs.append((r, "这一行在第一个产品行上面，不知道属于哪个包裹"))
-        elif _txt(g(C_PZN)):                       # 操作员插的行填了 PZN = 多出的产品
-            cur_i = {"row": r, "pid": None, "sku": "", "pzn": _txt(g(C_PZN)), "name": _txt(g(C_NAME)),
+        elif _txt(g(C_PZN)) or _txt(g(C_SKU)):     # 操作员插的行填了 PZN / SKU = 多出的产品
+            cur_i = {"row": r, "sku": _txt(g(C_SKU)), "pzn": _txt(g(C_PZN)), "name": _txt(g(C_NAME)),
                      "soll": 0, "extra": True, "lots": [lot]}
             cur_p["items"].append(cur_i)
         else:                                      # 续行 = 上面那个产品的第 2、3 … 个批次
@@ -573,23 +647,31 @@ def _check_item(p, it, errs):
 
 
 # ---------------------------------------------------------------- 5. 差异清单 + PO
-def resolve_extras(parcels, data, errs):
+def sku_index(sheets, known=()):
+    """离线认 PZN 用的 {PZN: {SKU}}：点货表里应收产品的 SKU + known（套件对照表里的非套件 SKU）。"""
+    idx = defaultdict(set)
+    skus = {it["sku"] for parcels in sheets for p in parcels for it in p["items"] if not it["extra"]}
+    for sku in skus | set(known):
+        z = pzn_of(sku)
+        if z:
+            idx[z].add(sku)
+    return idx
+
+
+def resolve_extras(parcels, idx, errs):
+    """多出的产品：填了 SKU 就用它（不验证，Odoo 导入时认不出会报）；只填 PZN 就在 idx 里找唯一的 SKU。"""
     for p in parcels:
         for it in p["items"]:
-            if not it["extra"]:
+            if not it["extra"] or it["sku"]:
                 continue
-            pids = data.by_pzn(it["pzn"])
-            if len(pids) != 1:
-                errs.append((it["row"], f"PZN {it['pzn']} 在 Odoo 找到 {len(pids)} 个（非套件）产品，"
-                                        f"{'没有这个 PZN' if not pids else '不唯一'}——请改成正确的 PZN 或删掉这行写进备注"))
+            z = norm_pzn(it["pzn"])
+            cands = sorted(idx.get(z, ())) if z else []
+            if len(cands) != 1:
+                why = ("不是 7–8 位数字" if not z else "本地（点货表 + 套件对照表）没有这个 PZN" if not cands
+                       else f"对应多个 SKU：{', '.join(cands)}")
+                errs.append((it["row"], f"多出产品 PZN {it['pzn']} {why}——请在这一行的「SKU」列填 Odoo 内部参考"))
                 continue
-            it["pid"] = pids[0]
-            pr = data.prod[it["pid"]]
-            it["sku"], it["name"] = pr["code"], it["name"] or pr["name"]
-            try:
-                check_product(data, it["pid"])
-            except StopError as e:
-                errs.append((it["row"], str(e)))
+            it["sku"] = cands[0]
 
 
 def diff_rows(parcels):
@@ -622,14 +704,14 @@ def diff_rows(parcels):
 
 
 def po_qty(parcels):
-    """→ OrderedDict pid → 可售件数（实收 − 不可售），跨包合并，0 件的不进。"""
+    """→ OrderedDict SKU → 可售件数（实收 − 不可售），跨包合并，0 件的不进。"""
     q = defaultdict(float)
     for p in parcels:
         if p["arrived"] != ARRIVED:
             continue
         for it in p["items"]:
             for l in it["lots"]:
-                q[it["pid"]] += (l["got"] or 0) - (l["bad"] or 0)
+                q[it["sku"]] += (l["got"] or 0) - (l["bad"] or 0)
     return OrderedDict((k, v) for k, v in q.items() if v > 0)
 
 
@@ -657,7 +739,8 @@ def write_diff(path, n, rows, totals):
     wb.save(path)
 
 
-def write_po(path, ref, qty, data):
+def write_po(path, ref, qty, info):
+    """qty: {SKU: 件数}；info: {SKU: (PZN, 品名)}（核对页用）。"""
     wb = Workbook()
     ws = wb.active
     ws.title = "purchase.order"
@@ -665,46 +748,47 @@ def write_po(path, ref, qty, data):
     for c in ws[1]:
         c.font = Font(bold=True)
     chk = wb.create_sheet("核对")
-    chk.append(["SKU", "PZN", "产品名称", "数量", "税"])
+    chk.append(["SKU", "PZN", "产品名称", "数量"])
     for c in chk[1]:
         c.font = Font(bold=True)
-    items = sorted(qty.items(), key=lambda x: data.prod[x[0]]["code"])
-    for k, (pid, q) in enumerate(items):
-        p = data.prod[pid]
-        tax = TAX_MAP[p["tax_xmlids"][0]]
-        ws.append([VENDOR_ID if k == 0 else None, ref if k == 0 else None, pid, fmt_q(q), 0, tax])
-        chk.append([p["code"], p["pzn"], p["name"], fmt_q(q), "7%" if "_7_" in tax else "19%"])
-    chk.append(["合计", None, f"{len(items)} 个产品", fmt_q(sum(qty.values())), None])
-    for col, w in zip("ABCDEF", (16, 26, 26, 22, 14, 52)):
+    items = sorted(qty.items())
+    for k, (sku, q) in enumerate(items):
+        head = [VENDOR_ID, ref, FISCAL_POS_ID] if k == 0 else [None] * 3
+        ws.append(head + [sku, fmt_q(q), 0])
+        pzn, name = info.get(sku, ("", ""))
+        chk.append([sku, pzn, name, fmt_q(q)])
+    chk.append(["合计", None, f"{len(items)} 个产品", fmt_q(sum(qty.values()))])
+    for col, w in zip("ABCDEF", (16, 36, 22, 28, 14, 14)):
         ws.column_dimensions[col].width = w
-    for col, w in zip("ABCDE", (26, 12, 60, 8, 6)):
+    for col, w in zip("ABCD", (28, 12, 60, 8)):
         chk.column_dimensions[col].width = w
     wb.save(path)
 
 
-def cmd_po(paths, dest=None, data=None):
+def _read_sheets(paths, kits_path=None):
+    """读多份点货表并认出多出产品的 SKU → ([(path, meta, parcels)], problems)。"""
     sheets = [(p,) + read_sheet(p) for p in paths]
-    data = data or OdooData()
-    dest = out_dir(dest)
-    problems = []
+    idx = {}
+    if any(it["extra"] and not it["sku"] for _, _, parcels, _ in sheets for pc in parcels for it in pc["items"]):
+        kits, known, _ = load_kits(kits_path, required=False)
+        idx = sku_index([parcels for _, _, parcels, _ in sheets], set(known) - set(kits))
+    problems, ns = [], {}
     for p, meta, parcels, errs in sheets:
-        resolve_extras(parcels, data, errs)
-        data.load_products({it["pid"] for pc in parcels for it in pc["items"] if it["pid"]})
-        for pc in parcels:
-            for it in pc["items"]:
-                if it["pid"] and not it["extra"]:
-                    try:
-                        check_product(data, it["pid"])
-                    except StopError as e:
-                        errs.append((it["row"], str(e)))
-        taken = data.refs_taken(meta["n"])
-        if taken:
-            errs.append((1, f"Odoo 里已有 汇总{meta['n']} 的采购单：{', '.join(taken)}——这批已经建过 PO？"))
+        resolve_extras(parcels, idx, errs)
+        if meta["n"] in ns:
+            errs.append((1, f"和 {ns[meta['n']]} 是同一批 汇总{meta['n']}（同一张表给了两份？）"))
+        ns[meta["n"]] = os.path.basename(p)
         problems += [f"{os.path.basename(p)} 第 {r} 行：{m}" for r, m in sorted(errs)]
+    return [(p, meta, parcels) for p, meta, parcels, _ in sheets], problems
+
+
+def cmd_po(paths, dest=None, kits_path=None):
+    sheets, problems = _read_sheets(paths, kits_path)
+    dest = out_dir(dest)
     if problems:
         raise StopError("点货表有下面这些问题，改好再跑（没有出任何文件）：\n  " + "\n  ".join(problems))
     files, lines = [], []
-    for p, meta, parcels, _ in sheets:
+    for p, meta, parcels in sheets:
         n = meta["n"]
         qty = po_qty(parcels)
         rows = diff_rows(parcels)
@@ -720,7 +804,9 @@ def cmd_po(paths, dest=None, data=None):
         lines.append(f"汇总{n}: " + "，".join(f"{k} {v}" for k, v in totals) + f"；差异 {len(rows)} 行")
         if qty:
             po = unique_path(os.path.join(dest, f"汇总{n}_PO导入.xlsx"))
-            write_po(po, meta["vendor_ref"], qty, data)
+            info = {it["sku"]: (it["pzn"] or pzn_of(it["sku"]), it["name"])
+                    for pc in parcels for it in pc["items"]}
+            write_po(po, meta["vendor_ref"], qty, info)
             files.append(po)
             lines.append(f"  PO：{meta['vendor_ref']}，{len(qty)} 行 {fmt_q(sum(qty.values()))} 件")
         else:
@@ -755,16 +841,8 @@ def lots_by_code(sheets):
     return {sku: [(e["row"], e["lot"], e["mhd"], e["qty"]) for e in v.values()] for sku, v in acc.items()}
 
 
-def cmd_lot(export_path, sheet_paths, dest=None, data=None):
-    sheets = []
-    problems = []
-    for p in sheet_paths:
-        meta, parcels, errs = read_sheet(p)
-        if any(it["extra"] for pc in parcels for it in pc["items"]):
-            data = data or OdooData()          # 多出的产品只有 PZN，SKU 要按 PZN 去 Odoo 找（同 po 那步）
-            resolve_extras(parcels, data, errs)
-        problems += [f"{os.path.basename(p)} 第 {r} 行：{m}" for r, m in errs]
-        sheets.append((p, meta, parcels))
+def cmd_lot(export_path, sheet_paths, dest=None, kits_path=None):
+    sheets, problems = _read_sheets(sheet_paths, kits_path)   # 多出产品认 SKU 与 po 那步同一口径
     if problems:
         raise StopError("点货表有问题，先改好：\n  " + "\n  ".join(problems))
     wb = load_workbook(export_path)
@@ -827,10 +905,10 @@ def cmd_lot(export_path, sheet_paths, dest=None, data=None):
 
 # ---------------------------------------------------------------- 入口
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="天猫 ECMS 退货入库：点货表 → 差异清单 + PO 导入表 → 批次导入表")
+    ap = argparse.ArgumentParser(description="天猫 ECMS 退货入库（离线）：点货表 + credit → 差异清单 + PO 导入表 → 批次导入表")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    a = sub.add_parser("sheet", help="退货批次导出 → 汇总表 + 点货表")
-    a.add_argument("exports", nargs="+", help="VoAbnormalBatchExport*.xlsx，可多份")
+    a = sub.add_parser("sheet", help="异常拦截订单导出 → 汇总表 + 点货表 + Credit 导入表")
+    a.add_argument("exports", nargs="+", help="VoAbnormalOrderExport*.xlsx，可多份")
     a.add_argument("--start", type=int, required=True, help="第一批的汇总号（如 139）")
     b = sub.add_parser("po", help="填好的点货表 → 差异清单 + PO 导入表")
     b.add_argument("sheets", nargs="+", help="点货表_汇总N.xlsx，可多份")
@@ -839,14 +917,15 @@ def main(argv=None):
     c.add_argument("sheets", nargs="+", help="点货表_汇总N.xlsx，可多份")
     for p in (a, b, c):
         p.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
+        p.add_argument("--kits", help="套件对照表.csv 路径（默认找程序旁 / 仓库根 / output/）")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "sheet":
-            files, lines = cmd_sheet(args.exports, args.start, args.out)
+            files, lines = cmd_sheet(args.exports, args.start, args.out, args.kits)
         elif args.cmd == "po":
-            files, lines = cmd_po(args.sheets, args.out)
+            files, lines = cmd_po(args.sheets, args.out, args.kits)
         else:
-            files, lines = cmd_lot(args.export, args.sheets, args.out)
+            files, lines = cmd_lot(args.export, args.sheets, args.out, args.kits)
     except InputError as e:
         say(f"✗ {e}")
         return 1

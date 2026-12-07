@@ -6,7 +6,7 @@
 阶段二：选 销售ERP + 仓库返回文件(有货/无货) + 出库数据 → 生成 系统履约单号/发货表/账单/出库。
 两阶段在界面上各自独立输入，互不依赖；阶段二无需天猫数据。
 阶段一之后有「面单排序」：天猫下载的面单 PDF 按拣货表+面单顺序重排合并。
-另有「货代合并」「箱单」「入库批次」三个标签页，与拉单两阶段互不相干，各自独立使用。
+另有「货代合并」「箱单」「入库批次」「退货入库」四个标签页，与拉单两阶段互不相干，各自独立使用。
 """
 import os
 import sys
@@ -28,6 +28,7 @@ import stage2       # noqa: E402
 import sort_labels  # noqa: E402
 from packing_list import packing_list  # noqa: E402
 from lot_entry import lot_entry  # noqa: E402
+from return_intake import return_intake  # noqa: E402
 
 EXCEL_TYPES = [("Excel / CSV", "*.xlsx *.xls *.csv"), ("所有文件", "*.*")]
 PDF_TYPES = [("PDF", "*.pdf"), ("所有文件", "*.*")]
@@ -97,6 +98,12 @@ class App:
 
         self.lot = tk.StringVar()              # 入库批次：Odoo 入库单导出 或 填好的录入表
 
+        # 退货入库（ISSUES: [退货入库] B）：离线，三步各一个按钮
+        self.ri_exports = tk.StringVar()       # 天猫异常拦截订单导出(可多份)
+        self.ri_start = tk.StringVar()         # 起始汇总号
+        self.ri_sheets = tk.StringVar()        # 填好的点货表(可多份)
+        self.ri_picking = tk.StringVar()       # Odoo 入库单导出
+
         self.sl_xlsx = tk.StringVar()          # 面单排序：阶段一产出的拣货表+面单
         self.sl_pdfs = tk.StringVar()          # 面单排序：天猫下载的面单 PDF(多份)
 
@@ -122,15 +129,17 @@ class App:
         ttk.Label(parent, text=text, style="Hint.TLabel", wraplength=860,
                   justify="left").pack(anchor="w", padx=(self.LABEL_W * 7, 0), pady=(0, 4))
 
-    def _action_row(self, parent, text, command, **pack):
+    def _action_row(self, parent, text, command, open_btn=True, **pack):
         """页内底部操作行：动作按钮靠左，「打开输出文件夹」靠右并排。
-        放进各标签页(而非窗口最底), 避免 Windows 任务栏遮挡最底部控件。"""
+        放进各标签页(而非窗口最底), 避免 Windows 任务栏遮挡最底部控件。
+        一页有几步按钮时只给最后一个带「打开输出文件夹」(open_btn)。"""
         row = ttk.Frame(parent)
         row.pack(fill="x", **pack)
         b = ttk.Button(row, text=text, style="Action.TButton", command=command)
         b.pack(side="left")
-        ttk.Button(row, text="📂 打开输出文件夹",
-                   command=lambda: open_folder(self.outdir.get())).pack(side="right")
+        if open_btn:
+            ttk.Button(row, text="📂 打开输出文件夹",
+                       command=lambda: open_folder(self.outdir.get())).pack(side="right")
         self._buttons.append(b)
 
     def _section(self, parent, title):
@@ -280,6 +289,24 @@ class App:
                        "② 填好的 Lot_Entry 录入表 → 生成 Lot_Import(导回 Odoo) + Lot_Check(核对清单)。"
                        "核对清单里标红的产品不进导入表，导入前先看一眼。").pack(anchor="w", pady=(6, 10))
         self._action_row(t5, "▶  开始生成", self._run_lot_entry)
+
+        # 退货入库标签(ISSUES: [退货入库] B)：天猫退货包裹 → 点货表 + credit → PO → 批次，全程不连 Odoo
+        t6 = ttk.Frame(nb, padding=14); nb.add(t6, text="  退货入库  ")
+        self._file_row(t6, "退货订单导出:", self.ri_exports, multi=True)
+        fr6 = ttk.Frame(t6); fr6.pack(fill="x", pady=4)
+        ttk.Label(fr6, text="起始汇总号:", width=self.LABEL_W, anchor="e",
+                  style="Field.TLabel").pack(side="left")
+        ttk.Entry(fr6, textvariable=self.ri_start, width=10).pack(side="left", padx=6)
+        ttk.Label(fr6, text="必填", width=4, font=("", 9), foreground="#2563eb").pack(side="right", padx=(4, 0))
+        self._hint(t6, "① 天猫后台「异常拦截」按退货申请批次导出的订单明细(VoAbnormalOrderExport，可多份)。"
+                       "同一大包为一批，依次编号 汇总N、N+1…；起始号自己确认 Odoo 里还没用过。")
+        self._action_row(t6, "①  点货表 + Credit", self._run_ri_sheet, open_btn=False, pady=(4, 10))
+        self._file_row(t6, "填好的点货表:", self.ri_sheets, multi=True)
+        self._hint(t6, "② 仓库填好的 点货表_汇总N.xlsx(可多份) → 差异清单 + PO 导入表。")
+        self._action_row(t6, "②  差异清单 + PO", self._run_ri_po, open_btn=False, pady=(4, 10))
+        self._file_row(t6, "入库单导出:", self.ri_picking)
+        self._hint(t6, "③ PO 在 Odoo 确认后导出它的入库单(入库批次同一导出模板)，配上面的点货表 → 批次导入表。")
+        self._action_row(t6, "③  批次导入表", self._run_ri_lot, pady=(4, 0))
 
     # ---------- helpers ----------
     def _pick_file(self, var, types=EXCEL_TYPES):
@@ -489,6 +516,53 @@ class App:
                     "请打开 Lot_Check 核对清单看红色行，改好录入表后再生成一次。"))
             return lines
         self._bg(work)
+
+    # ---------- 退货入库 ----------
+    def _ri_call(self, fn, *args):
+        """退货入库各步：护栏停下 / 输入不对 → ValueError(弹窗)；成功 → 日志行 + 产出路径。
+        点货表没填时问题可能几十行：全文进日志，弹窗只放前几条(同面单排序)。"""
+        try:
+            files, lines = fn(*args)
+        except (return_intake.StopError, return_intake.InputError) as e:
+            msg = ("停下，没有出表：" if isinstance(e, return_intake.StopError) else "") + str(e)
+            head = msg.splitlines()
+            if len(head) > 8:
+                self.root.after(0, lambda m=msg: self._write(m))
+                msg = "\n".join(head[:8]) + f"\n…共 {len(head) - 1} 条，全部见运行日志"
+            raise ValueError(msg) from None
+        return lines + ["已生成: " + f for f in files]
+
+    def _run_ri_sheet(self):
+        exports = [p.strip() for p in self.ri_exports.get().split(";") if p.strip()]
+        start = self.ri_start.get().strip()
+        if not exports:
+            messagebox.showwarning("缺少文件", "请先选择天猫异常拦截订单导出(VoAbnormalOrderExport)")
+            return
+        if not start.isdigit() or int(start) <= 0:
+            messagebox.showwarning("起始汇总号", "请填起始汇总号(正整数，如 139)")
+            return
+        self._write("【退货入库 ①】读退货订单导出 → 汇总表 + 点货表 + Credit 导入表…")
+        outdir = self.outdir.get()
+        self._bg(lambda: self._ri_call(return_intake.cmd_sheet, exports, int(start), outdir))
+
+    def _run_ri_po(self):
+        sheets = [p.strip() for p in self.ri_sheets.get().split(";") if p.strip()]
+        if not sheets:
+            messagebox.showwarning("缺少文件", "请先选择仓库填好的点货表")
+            return
+        self._write("【退货入库 ②】读点货表 → 差异清单 + PO 导入表…")
+        outdir = self.outdir.get()
+        self._bg(lambda: self._ri_call(return_intake.cmd_po, sheets, outdir))
+
+    def _run_ri_lot(self):
+        sheets = [p.strip() for p in self.ri_sheets.get().split(";") if p.strip()]
+        picking = self.ri_picking.get().strip()
+        if not picking or not sheets:
+            messagebox.showwarning("缺少文件", "请选择 Odoo 入库单导出，以及上面『填好的点货表』")
+            return
+        self._write("【退货入库 ③】入库单导出 + 点货表 → Lot_Import + Lot_Check…")
+        outdir = self.outdir.get()
+        self._bg(lambda: self._ri_call(return_intake.cmd_lot, picking, sheets, outdir))
 
 
 def _enable_dpi_awareness():
