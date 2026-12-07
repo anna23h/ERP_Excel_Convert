@@ -105,7 +105,7 @@ def pull_kits(skus, timeout=60):
 # 用户定（2026-11-24）：**有本地对照表就只用它、不连 Odoo**；固定文件名、自动找，不加界面栏位。
 KITS_FILE = "套件对照表.csv"
 KITS_COLS = ("套件SKU", "基础品SKU", "系数", "导出日期")
-KITS_STALE_DAYS = 30
+KITS_STALE_DAYS = 90   # 2026-12-07 由 30 放宽（ISSUES [拣货面单] T：半年只新建 16 个套件，30 天多为空报）
 _KIT_LIKE = re.compile(r"(x\d+|_(VO|GW))$", re.I)   # 名字像套件：…x2 / …_VO / …_GW
 
 

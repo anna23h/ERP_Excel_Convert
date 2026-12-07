@@ -32,9 +32,11 @@ def test_load_filters_to_batch_and_reports_date(tmp_path):
 
 
 def test_stale_or_undated_file_warns(tmp_path):
-    p = _write(tmp_path, [("Aaa_1x2", "Aaa_1", 2, "2026-09-01")])
+    p = _write(tmp_path, [("Aaa_1x2", "Aaa_1", 2, "2026-09-01")])      # 84 天：不到 90 天不提醒
+    assert "⚠" not in SD.load_kits(p, today=TODAY)[1]
+    p = _write(tmp_path, [("Aaa_1x2", "Aaa_1", 2, "2026-08-01")])      # 115 天
     info = SD.load_kits(p, today=TODAY)[1]
-    assert "⚠" in info and "84 天" in info
+    assert "⚠" in info and "115 天" in info and "超过 90 天" in info
     p = _write(tmp_path, [("Aaa_1x2", "Aaa_1", 2, "")])
     _, info, exported, _ = SD.load_kits(p, today=TODAY)
     assert exported is None and "没有导出日期" in info
