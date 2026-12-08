@@ -2,7 +2,8 @@
 """在 step4_merge 分流基础上生成「拣货表+面单」workbook (输出表 A)。
 
 用法:
-    python3 build_excel.py <erp[,erp2]> <完整天猫导出> [out.xlsx] [--limit-vo N] [--limit-gw N]
+    python3 build_excel.py <erp[,erp2]> <完整天猫导出> [out.xlsx] [--po 采购单导出] [--limit-vo N] [--limit-gw N]
+    python3 build_excel.py --reorder-only <完整天猫导出> --po <采购单导出> [--outdir DIR]   # 只出补货预判清单
 默认输出: output/拣货表+面单.xlsx
 """
 import sys, os, re
@@ -615,6 +616,69 @@ def load_kit_map(skus, kits_file=None, pull=None):
         return {}, log
 
 
+def write_reorder(erp, po_path, outdir, log):
+    """补货预判清单：采购参考 + Odoo 只读(动态安全库存 / 待出库在途) → 按店各写一份。
+    erp 只需 ERP 订单导出的这些列：Order Reference / Internal Reference / Quantity /
+    Quantity On Hand / Barcode / Name / Picking Name / FS / Supply Remark。
+    阶段一全流程(ERP 导出)与仅补货模式(tmall_reorder，天猫导出 + Odoo 拼出同列名的表)共用。
+    待出库剔除的「今日批次」= erp 里的 Order Reference。日志追加到 log。"""
+    po_stats = None
+    try:
+        po_stats, po_info = load_po_stats(po_path)
+        log.append(f"采购参考已加载: {po_info}")
+    except Exception as e:
+        log.append(f"⚠ 采购单导出读取失败，补货预判清单不带采购参考: {e}")
+    # 待出库/在途：On Hand 滞后于实物，开工时用 Odoo 只读补上(ISSUES 补货预判 A)。
+    # 没配凭据/连不上就降级成只按在手算，不挡清单。
+    # 动态安全库存 + 套件并入基础品(ISSUES 安全库存 A)：Odoo 只读；拉不到就不并、不出两列。
+    safety = None
+    try:
+        safety = SD.pull_safety(erp[s4.ERP_INTERNAL].dropna().unique())
+        log.append(f"动态安全库存已拉取: {safety['info']}")
+    except Exception as e:
+        log.append("⚠ 动态安全库存拉取失败，补货预判清单套件不并入基础品、无 周均/安全库存 列: "
+                   + str(e).splitlines()[0][:120])
+    kits = safety["kits"] if safety else {}
+    refs = erp[s4.ERP_INTERNAL].dropna().astype(str).str.strip()
+    refs = refs.map(lambda r: kits[r][0] if r in kits else r)   # 并入后待出库/在途按基础品拉
+    pending = None
+    try:
+        from pending_moves import pull_pending
+        pending, pinfo = pull_pending(refs.unique(),
+                                      erp[s4.ERP_ORDER_REF].dropna().astype(str).unique())
+        log.append(f"待出库/在途已拉取: {pinfo}")
+    except Exception as e:
+        log.append("⚠ 待出库/在途拉取失败，补货预判清单只按在手算(无 待出库/在途/预计可用/预测缺口 列): "
+                   + str(e).splitlines()[0][:120])
+    reorder = build_reorder(erp, po_stats, pending, safety)
+    if reorder is None:
+        log.append("补货预判清单: 跳过 (ERP 订单导出未含 FS/Supply Remark 列；"
+                   "在 Odoo 订单导出模板勾上这 2 列即可生成)")
+    elif reorder.empty:
+        log.append("补货预判清单: 0 SKU")
+    else:
+        # 店 = 该 SKU 首次出现的订单号前缀；套件并入后按基础品归(首个贡献行的店)
+        chs = (pd.DataFrame({"r": refs, "o": erp.loc[refs.index, s4.ERP_ORDER_REF]})
+               .drop_duplicates("r").set_index("r")["o"])
+        reorder["_ch"] = (chs.reindex(reorder["Internal Reference"].astype(str)).astype(str)
+                          .str.split("_", n=1).str[0].values)
+        for ch in sorted(reorder["_ch"].dropna().unique()):
+            sub = reorder[reorder["_ch"] == ch].drop(columns="_ch")
+            short = int((sub["缺口"] > 0).sum())
+            if "预测缺口" in sub:
+                short = f"{short} 个，预测缺口>0 {int((sub['预测缺口'] > 0).sum())}"
+            # 非数字列左对齐+下沉；数字列(今日需求/On Hand/缺口/周均/安全库存/最低价/采购总量)保持居中
+            # 列宽见 reorder_widths：几列按内容收窄，长文案固定宽度换行
+            p, n = write_simple(sub, outdir, f"{ch}补货预判清单.xlsx",
+                                 left_cols={"Internal Reference", "PZN", "Picking Name",
+                                            "Barcode", "Name", "FS", "Supply Remark",
+                                            "供应商(次数)", "最低价供应商", "最近一次采购",
+                                            SD.COL_KITS},
+                                 widths=reorder_widths(sub),
+                                 header_height=REORDER_HEADER_H, wrap_rows=True)
+            log.append(f"{ch}补货预判清单 已生成: {p}  ({n} SKU，其中缺口>0 {short} 个)")
+
+
 def build(erp_paths, full_tmall_path, out_arg=None, outdir="output", po_path=None,
           limits=None, face_order="sku"):
     """阶段一核心(步骤4+7/8/9)：分流 + 生成交付。返回 (log行列表, stats)。
@@ -767,61 +831,7 @@ def build(erp_paths, full_tmall_path, out_arg=None, outdir="output", po_path=Non
     if not po_path:
         log.append("补货预判清单: 跳过 (未传采购单导出)")
     else:
-        po_stats = None
-        try:
-            po_stats, po_info = load_po_stats(po_path)
-            log.append(f"采购参考已加载: {po_info}")
-        except Exception as e:
-            log.append(f"⚠ 采购单导出读取失败，补货预判清单不带采购参考: {e}")
-        # 待出库/在途：On Hand 滞后于实物，开工时用 Odoo 只读补上(ISSUES 补货预判 A)。
-        # 没配凭据/连不上就降级成只按在手算，不挡清单。
-        # 动态安全库存 + 套件并入基础品(ISSUES 安全库存 A)：Odoo 只读；拉不到就不并、不出两列。
-        safety = None
-        try:
-            safety = SD.pull_safety(erp[s4.ERP_INTERNAL].dropna().unique())
-            log.append(f"动态安全库存已拉取: {safety['info']}")
-        except Exception as e:
-            log.append("⚠ 动态安全库存拉取失败，补货预判清单套件不并入基础品、无 周均/安全库存 列: "
-                       + str(e).splitlines()[0][:120])
-        kits = safety["kits"] if safety else {}
-        refs = erp[s4.ERP_INTERNAL].dropna().astype(str).str.strip()
-        refs = refs.map(lambda r: kits[r][0] if r in kits else r)   # 并入后待出库/在途按基础品拉
-        pending = None
-        try:
-            from pending_moves import pull_pending
-            pending, pinfo = pull_pending(refs.unique(),
-                                          erp[s4.ERP_ORDER_REF].dropna().astype(str).unique())
-            log.append(f"待出库/在途已拉取: {pinfo}")
-        except Exception as e:
-            log.append("⚠ 待出库/在途拉取失败，补货预判清单只按在手算(无 待出库/在途/预计可用/预测缺口 列): "
-                       + str(e).splitlines()[0][:120])
-        reorder = build_reorder(erp, po_stats, pending, safety)
-        if reorder is None:
-            log.append("补货预判清单: 跳过 (ERP 订单导出未含 FS/Supply Remark 列；"
-                       "在 Odoo 订单导出模板勾上这 2 列即可生成)")
-        elif reorder.empty:
-            log.append("补货预判清单: 0 SKU")
-        else:
-            # 店 = 该 SKU 首次出现的订单号前缀；套件并入后按基础品归(首个贡献行的店)
-            chs = (pd.DataFrame({"r": refs, "o": erp.loc[refs.index, s4.ERP_ORDER_REF]})
-                   .drop_duplicates("r").set_index("r")["o"])
-            reorder["_ch"] = (chs.reindex(reorder["Internal Reference"].astype(str)).astype(str)
-                              .str.split("_", n=1).str[0].values)
-            for ch in sorted(reorder["_ch"].dropna().unique()):
-                sub = reorder[reorder["_ch"] == ch].drop(columns="_ch")
-                short = int((sub["缺口"] > 0).sum())
-                if "预测缺口" in sub:
-                    short = f"{short} 个，预测缺口>0 {int((sub['预测缺口'] > 0).sum())}"
-                # 非数字列左对齐+下沉；数字列(今日需求/On Hand/缺口/周均/安全库存/最低价/采购总量)保持居中
-                # 列宽见 reorder_widths：几列按内容收窄，长文案固定宽度换行
-                p, n = write_simple(sub, outdir, f"{ch}补货预判清单.xlsx",
-                                     left_cols={"Internal Reference", "PZN", "Picking Name",
-                                                "Barcode", "Name", "FS", "Supply Remark",
-                                                "供应商(次数)", "最低价供应商", "最近一次采购",
-                                                SD.COL_KITS},
-                                     widths=reorder_widths(sub),
-                                     header_height=REORDER_HEADER_H, wrap_rows=True)
-                log.append(f"{ch}补货预判清单 已生成: {p}  ({n} SKU，其中缺口>0 {short} 个)")
+        write_reorder(erp, po_path, outdir, log)
 
     # ---- 异常上报(不静默) ----
     dup = erp.drop_duplicates(s4.ERP_ORDER_REF)["_key"].duplicated().sum()
@@ -846,10 +856,16 @@ def build(erp_paths, full_tmall_path, out_arg=None, outdir="output", po_path=Non
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="阶段一：ERP + 完整天猫导出 → 拣货表+面单 等")
-    ap.add_argument("erp", help="ERP 导出，多份用英文逗号分隔(VO/GW 各一份)")
-    ap.add_argument("full", help="完整天猫导出")
+    ap = argparse.ArgumentParser(description="阶段一：ERP + 完整天猫导出 → 拣货表+面单 等；"
+                                             "或 --reorder-only 只出补货预判清单")
+    ap.add_argument("erp", nargs="?", help="ERP 导出，多份用英文逗号分隔(VO/GW 各一份)；--reorder-only 时不传")
+    ap.add_argument("full", nargs="?", help="完整天猫导出")
     ap.add_argument("out", nargs="?", default=None, help="拣货表+面单输出路径(选填)")
+    ap.add_argument("--po", default=None, help="采购单导出(补货预判清单的采购参考；不传则不出补货预判清单)")
+    ap.add_argument("--reorder-only", metavar="完整天猫导出", default=None,
+                    help="只出补货预判清单：完整天猫导出 + --po 采购单导出 + Odoo 只读，"
+                         "不要 ERP 导出、不跑拣货表+面单(ISSUES 补货预判 E)")
+    ap.add_argument("--outdir", default=None, help="输出目录(缺省 output；全流程给了 out 则取其所在目录)")
     ap.add_argument("--limit-vo", type=int, default=None,
                     help="VO 当日处理单数上限(按面单生成时间取最早的 N 单)，缺省=全部")
     ap.add_argument("--limit-gw", type=int, default=None, help="GW 当日处理单数上限，同上")
@@ -858,12 +874,23 @@ def main():
                          "组内多件单在前且按面单生成时间、多品订单最后，并供面单排序插分隔页)；"
                          "time=老排列，按面单生成时间(出问题时的退路)")
     a = ap.parse_args()
+    if a.reorder_only:
+        if a.erp or a.full:
+            ap.error("--reorder-only 不要再传 ERP 导出 / 完整天猫导出位置参数")
+        if not a.po:
+            ap.error("--reorder-only 需要 --po 采购单导出")
+        from tmall_reorder import build_reorder_only
+        for ln in build_reorder_only(a.reorder_only, a.po, a.outdir or "output"):
+            print(ln)
+        return
+    if not (a.erp and a.full):
+        ap.error("全流程需要 ERP 导出和完整天猫导出两个位置参数(只出补货清单用 --reorder-only)")
     for v in (a.limit_vo, a.limit_gw):
         if v is not None and v < 0:
             ap.error("处理单数上限不能为负")
     limits = {k: v for k, v in (("VO", a.limit_vo), ("GW", a.limit_gw)) if v is not None}
-    outdir = os.path.dirname(a.out) if a.out else "output"
-    log, st = build(a.erp.split(","), a.full, a.out, outdir, limits=limits,
+    outdir = a.outdir or (os.path.dirname(a.out) if a.out else "output")
+    log, st = build(a.erp.split(","), a.full, a.out, outdir, po_path=a.po, limits=limits,
                     face_order=a.face_order)
     for ln in log:
         print(ln)
