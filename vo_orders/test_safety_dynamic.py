@@ -46,6 +46,19 @@ def test_kits_merged_into_base_row():
     assert g.loc["C", "缺口"] == -3
 
 
+def test_kit_only_row_takes_base_text():
+    # ISSUES 补货预判 F：当天只有套件 Cx2、套件 FS/Barcode 空 → 用基础品 C 自己的；基础品某字段空才留套件的
+    e = erp()
+    e.loc[4, [B.ERP_FS, s4.ERP_BARCODE]] = ["", ""]
+    sf = dict(SAFETY, base_text={"C": {"barcode": "4001", "name": "C base", "description9": "",
+                                       "ihtct_fs": "G/A", "supply_remark": "R"}})
+    g = B.build_reorder(e, safety=sf).set_index("Internal Reference")
+    assert g.loc["C", "FS"] == "G/A" and g.loc["C", "Supply Remark"] == "R"
+    assert g.loc["C", "Barcode"] == "" and g.loc["C", "Name"] == "C base"   # Barcode 只留 DM/Rossmann
+    assert g.loc["C", "Picking Name"] == "kc"                                # 基础品空 → 留套件的
+    assert g.loc["A", "FS"] == "P" and g.loc["A", "Name"] == "A base"      # 没给 base_text 照旧
+
+
 def test_safety_columns_and_threshold():
     g = B.build_reorder(erp(), safety=SAFETY).set_index("Internal Reference")
     assert g.loc["A", SD.COL_AVG] == 25.0 and g.loc["A", SD.COL_SAFETY] == 50

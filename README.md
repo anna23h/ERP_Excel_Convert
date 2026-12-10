@@ -301,7 +301,7 @@ python3 dashboard/export_product_dict.py --include-unsellable
 | `YYYY年MM月DD日{店}{n}单 扫码清单.csv` | 订单级白名单（序号 / Order Reference / VO Tracking No / 店），与拣货表+面单同源同批 | 载入扫码 HTML，走[运单扫码回流](#运单扫码回流替代纸质勾选--手工转录)（选用） |
 | `回传ERP销售上传表[店].xlsx` | 取消/无运单/已补运单三类 Terms 写回**一张** | 上传 ERP，按关键词分别 Cancel/标记/恢复。**两店同批合并一份**（文件名不带店），单店批次带店名 |
 | `取消订单清单.xlsx` | 取消订单的 系统履约单号 + Order Reference（种子表，仅有取消单时产出）| 回传天猫后把后到的取消单手工补录 → 阶段二生成取消出库单 |
-| `{店}补货预判清单.xlsx` | PZN（Name 里写的新 PZN，没变更留空）/ 今日需求 / 在手 / 缺口 + 待出库 / 在途 / 预计可用 / 预测缺口（Odoo 只读实时拉，近 7 天；本机没配 Odoo 凭据则这四列不出）+ `周均(12周)` / `安全库存(2周)`（Odoo 只读现拉：12 周 VO/GW 零售周均 × 2，周均 < 10 留空；**不再读 ERP 的静态 `Safety Stock`**）+ `FS` + 采购画像 + `含套件`（组合装并进基础品一行，今日需求按 BoM 折算）（需传采购单导出：GUI 阶段一选填栏或 CLI `--po`；ERP 导出还须勾上 `FS`/`Supply Remark` 两列。**只要这张表**时用 CLI `build_excel.py --reorder-only <完整天猫导出> --po <采购单导出>`：不要 ERP 导出、不跑拣货，需求取天猫活单、产品信息 Odoo 只读现拉，ISSUES 补货预判 E）| 补货决策 |
+| `{店}补货预判清单.xlsx` | PZN（Name 里写的新 PZN，没变更留空）/ 今日需求 / 在手 / 缺口 + 待出库 / 在途 / 预计可用 / 预测缺口（Odoo 只读实时拉，近 7 天；本机没配 Odoo 凭据则这四列不出）+ `周均(12周)` / `安全库存(2周)`（Odoo 只读现拉：12 周 VO/GW 零售周均 × 2，周均 < 10 留空；**不再读 ERP 的静态 `Safety Stock`**）+ `FS` + 采购画像 + `含套件`（组合装并进基础品一行，今日需求按 BoM 折算）（需传采购单导出：GUI 阶段一选填栏或 CLI `--po`；ERP 导出还须勾上 `FS`/`Supply Remark` 两列。**只要这张表**时用 CLI `build_excel.py --reorder-only <完整天猫导出> --po <采购单导出>`：不要 ERP 导出、不跑拣货，需求取天猫活单、产品信息 Odoo 只读现拉，缺省输出到 `vo_orders/output/YYYYMMDD/`，ISSUES 补货预判 E / G）| 补货决策 |
 
 **阶段二（仓库反馈缺货后）：**
 
@@ -953,7 +953,7 @@ Python + pandas + openpyxl。
   - 2026-10-16：出库单改用「箱单」导出模板（`Stock Moves` 往下导）：数量取 `Demand`，没预留的 SO 行不再漏，预留 ≠ 订购标黄；S04097+4098 十个产品数量与仓库成品箱单逐个相等。
   - 2026-11-18：`--so` 直连 Odoo（只读）出箱单，并按箱规主数据预估箱号 / 拼托（≤160cm）/ 毛重 / 体积重，文件名带 `(预估)`；只 CLI（ISSUES [箱单] E）。单测 10。
 - [x] **销售分析 + 安全库存**（`sales_insight/`）：销量排名 + 安全库存提醒 + `Safety Stock` 回写 ERP，吃按周分组导出（周数自动）；候选值表可直接导入；`--test-sku` 试水时**同时出全量**；试水报错逐级判定说清缺哪一环。~~回写的 `Safety Stock` 被阶段一「补货预判清单」读走~~——2026-11-08 起补货预判清单改用 Odoo 现拉的动态安全库存、不再读该字段（ISSUES 安全库存 A）。
-- [x] **补货预判清单 动态安全库存 + 套件并入基础品**（`vo_orders/safety_dynamic.py`，2026-11-08，ISSUES 安全库存 A）：ERP 静态 `Safety Stock` 不再读；出表时 Odoo 只读现拉 12 周 VO/GW 零售周均（BoM 折算），安全库存 = 周均 × 2、周均 < 10 不设；组合装并进基础品一行（今日需求按 BoM 系数、在手取基础品、`含套件` 列注明）；拉不到则降级。单测 6。
+- [x] **补货预判清单 动态安全库存 + 套件并入基础品**（`vo_orders/safety_dynamic.py`，2026-11-08，ISSUES 安全库存 A）：ERP 静态 `Safety Stock` 不再读；出表时 Odoo 只读现拉 12 周 VO/GW 零售周均（BoM 折算），安全库存 = 周均 × 2、周均 < 10 不设；组合装并进基础品一行（今日需求按 BoM 系数、在手取基础品、`含套件` 列注明；Barcode / Name / Picking Name / FS / Supply Remark 也取基础品自己的，当天只有套件订单也不会空，2026-12-10 ISSUES 补货预判 F）；拉不到则降级。单测 7。
 - [x] **安全库存直写**（`sales_insight/safety_writeback.py`，2026-09-22）：运营的表 + 产品主数据 → `Safety Stock` 回写表，**不需要销售数据**；以安全库存表为 SKU 全集（`sales_insight` 是以销售导出为全集，表里有、导出里没有的会被丢掉）。**不写 `Supply Remark`**——源表没有备注列，列整个不出现 Odoo 就不碰该字段。四条「宁可报错也不出表」：值为 0/空/负数/小数、源表重复 SKU、产品主数据同 SKU 多行、值列命中多个口径。构造数据测试 28 项。
 - [x] **FS 回写**（`vo_orders/fs_writeback.py`）：采购画像 → 供应商**代号**写回产品主数据 `FS`；`--sample N` 按覆盖面挑试水样本；人写的采购判断整行跳过；滤掉测试单与费用类 SKU；**只写 FS，不碰 `Supply Remark`**（那字段属于运营）。
 - [x] **ERP 回写 GUI**（`erp_writeback_gui.py`）：销售分析 / 安全库存直写 / FS 回写三页，个人月频维护用。**与 VOTool 刻意分开**——同事界面里没有任何 ERP 回写入口就不会误触（2026-07-08 决定，2026-08-01 复核维持）；只在 Mac 跑源码，不打包 exe。

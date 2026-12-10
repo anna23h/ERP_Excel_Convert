@@ -3,7 +3,7 @@
 
 用法:
     python3 build_excel.py <erp[,erp2]> <完整天猫导出> [out.xlsx] [--po 采购单导出] [--limit-vo N] [--limit-gw N]
-    python3 build_excel.py --reorder-only <完整天猫导出> --po <采购单导出> [--outdir DIR]   # 只出补货预判清单
+    python3 build_excel.py --reorder-only <完整天猫导出> --po <采购单导出> [--outdir DIR]   # 只出补货预判清单，缺省输出到 vo_orders/output/YYYYMMDD
 默认输出: output/拣货表+面单.xlsx
 """
 import sys, os, re
@@ -157,10 +157,17 @@ def reorder_widths(df):
     return out
 
 
-def merge_kits(erp, kits, onhand):
+# safety_dynamic.BASE_TEXT_FIELDS(Odoo 字段) → ERP 订单导出列名
+KIT_BASE_COLS = {"barcode": s4.ERP_BARCODE, "name": ERP_NAME, "description9": s4.ERP_PICKING,
+                 "ihtct_fs": ERP_FS, "supply_remark": ERP_REMARK}
+
+
+def merge_kits(erp, kits, onhand, base_text=None):
     """套件行并进基础品(ISSUES 安全库存 A)：Internal Reference 换成基础品、Quantity × BoM 系数、
     On Hand 换成基础品在手(Odoo 现拉；拉不到留空，由同组基础品行的导出值顶上)。
-    基础品行排在前面，Name/FS/Barcode 等文本列取 _first_nonempty 时优先用基础品自己的。
+    base_text(可选，{基础品 SKU: {Odoo 字段: 值}})：套件行的 Barcode/Name/Picking Name/FS/Supply Remark
+    换成基础品自己的(基础品该字段空才留套件的)——当天只有套件订单、没有基础品行时也不会空(ISSUES 补货预判 F)。
+    基础品行排在前面，文本列取 _first_nonempty 时优先用基础品自己的。
     新增 `_kit` 列记来源(如 `A_GW×1`)，聚合成「含套件」。"""
     e = erp.copy()
     ref = e[s4.ERP_INTERNAL].astype(str).str.strip()
@@ -174,6 +181,11 @@ def merge_kits(erp, kits, onhand):
         e.loc[is_kit, s4.ERP_QTY] = pd.to_numeric(e.loc[is_kit, s4.ERP_QTY], errors="coerce") * k
         e.loc[is_kit, s4.ERP_ONHAND] = base.map(onhand).astype(float)
         e.loc[is_kit, s4.ERP_INTERNAL] = base
+        for f, col in KIT_BASE_COLS.items():
+            if col not in e:
+                continue
+            bv = base.map(lambda b, f=f: ((base_text or {}).get(b) or {}).get(f) or "")
+            e.loc[is_kit, col] = bv.where(bv != "", e.loc[is_kit, col])
     e["_is_kit"] = is_kit
     return e.sort_values("_is_kit", kind="stable").drop(columns="_is_kit")
 
@@ -199,7 +211,7 @@ def build_reorder(erp, po_stats=None, pending=None, safety=None):
     if not all(c in erp.columns for c in (ERP_FS, ERP_REMARK)):
         return None
     if safety is not None:
-        erp = merge_kits(erp, safety["kits"], safety["onhand"])
+        erp = merge_kits(erp, safety["kits"], safety["onhand"], safety.get("base_text"))
     aggs = {
         "Picking Name":     (s4.ERP_PICKING, _first_nonempty),
         "Barcode":          (s4.ERP_BARCODE, _first_nonempty),
@@ -854,6 +866,13 @@ def build(erp_paths, full_tmall_path, out_arg=None, outdir="output", po_path=Non
     return log, stats
 
 
+def reorder_outdir(today=None):
+    """--reorder-only 缺省输出目录：vo_orders/output/YYYYMMDD（按脚本位置算，与从哪个目录运行无关；
+    ISSUES 补货预判 G）。"""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "output",
+                        (today or date.today()).strftime("%Y%m%d"))
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description="阶段一：ERP + 完整天猫导出 → 拣货表+面单 等；"
@@ -865,7 +884,8 @@ def main():
     ap.add_argument("--reorder-only", metavar="完整天猫导出", default=None,
                     help="只出补货预判清单：完整天猫导出 + --po 采购单导出 + Odoo 只读，"
                          "不要 ERP 导出、不跑拣货表+面单(ISSUES 补货预判 E)")
-    ap.add_argument("--outdir", default=None, help="输出目录(缺省 output；全流程给了 out 则取其所在目录)")
+    ap.add_argument("--outdir", default=None, help="输出目录(缺省 output；全流程给了 out 则取其所在目录；"
+                         "--reorder-only 缺省 vo_orders/output/当天日期)")
     ap.add_argument("--limit-vo", type=int, default=None,
                     help="VO 当日处理单数上限(按面单生成时间取最早的 N 单)，缺省=全部")
     ap.add_argument("--limit-gw", type=int, default=None, help="GW 当日处理单数上限，同上")
@@ -880,7 +900,7 @@ def main():
         if not a.po:
             ap.error("--reorder-only 需要 --po 采购单导出")
         from tmall_reorder import build_reorder_only
-        for ln in build_reorder_only(a.reorder_only, a.po, a.outdir or "output"):
+        for ln in build_reorder_only(a.reorder_only, a.po, a.outdir or reorder_outdir()):
             print(ln)
         return
     if not (a.erp and a.full):

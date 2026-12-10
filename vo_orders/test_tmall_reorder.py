@@ -99,3 +99,9 @@ def test_build_reorder_only_end_to_end(tmp_path, monkeypatch):
 def test_build_reorder_only_requires_po(tmp_path):
     with pytest.raises(ValueError, match="采购单导出"):
         T.build_reorder_only("x.xlsx", None, str(tmp_path))
+
+
+def test_reorder_outdir_default_is_dated_under_vo_orders():
+    from datetime import date
+    d = B.reorder_outdir(date(2026, 12, 10))
+    assert d == os.path.join(os.path.dirname(os.path.abspath(B.__file__)), "output", "20261210")

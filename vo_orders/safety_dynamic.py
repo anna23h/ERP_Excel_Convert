@@ -30,6 +30,9 @@ MIN_AVG = 10          # 周均低于此不设安全库存
 COL_AVG = f"周均({WEEKS}周)"
 COL_SAFETY = f"安全库存({COVER_WEEKS}周)"
 COL_KITS = "含套件"
+# 套件并入时用基础品自己的文本字段（Odoo product.product 字段名；ISSUES [补货预判] F：
+# 当天只有套件订单时，FS / Supply Remark / Barcode 原来是套件自己的值，常为空）
+BASE_TEXT_FIELDS = ("barcode", "name", "description9", "ihtct_fs", "supply_remark")
 
 
 def safety_of(avg, cover=COVER_WEEKS, min_avg=MIN_AVG):
@@ -213,7 +216,8 @@ def export_kits(out_path, timeout=60, today=None):
 
 
 def pull_safety(skus, until=None, weeks=WEEKS, timeout=60):
-    """→ dict(kits={套件 SKU: (基础品 SKU, 系数)}, avg={SKU: 周均}, onhand={基础品 SKU: 在手}, info=说明)。
+    """→ dict(kits={套件 SKU: (基础品 SKU, 系数)}, avg={SKU: 周均}, onhand={基础品 SKU: 在手},
+    base_text={基础品 SKU: {BASE_TEXT_FIELDS 字段: 值，False 写成空}}, info=说明)。
 
     avg 只给并入后清单里会出现的 SKU（非套件 SKU + 套件的基础品）。拉不到时抛异常，由调用方降级。
     """
@@ -248,6 +252,11 @@ def pull_safety(skus, until=None, weeks=WEEKS, timeout=60):
     need = {base_pid_of[b] for b, _ in kits.values()}
     oh = pull_qty_available(od, need, label="基础品在手") if need else {}
     onhand = {code_of[pid]: q for pid, q in oh.items()}
+    base_text = {}
+    if need:
+        for r in od.execute("product.product", "read", [sorted(need), list(BASE_TEXT_FIELDS)]):
+            base_text[code_of[r["id"]]] = {f: "" if r.get(f) in (None, False) else str(r[f]).strip()
+                                           for f in BASE_TEXT_FIELDS}
 
     n_set = sum(1 for v in avg.values() if safety_of(v) is not None)
     info = (f"VO/GW 零售 {since:%m-%d}~{until:%m-%d}（{weeks} 周，套件按 BoM 折算）；"
@@ -257,4 +266,4 @@ def pull_safety(skus, until=None, weeks=WEEKS, timeout=60):
         info += f"；⚠ 多组件套件 {len(multi)} 个未并入: {', '.join(multi[:5])}"
     if dup:
         info += f"；⚠ {dup} 个 Internal Reference 在 Odoo 有重码，取最早建档的"
-    return {"kits": kits, "avg": avg, "onhand": onhand, "info": info}
+    return {"kits": kits, "avg": avg, "onhand": onhand, "base_text": base_text, "info": info}
