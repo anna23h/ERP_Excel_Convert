@@ -68,8 +68,9 @@ python -m phoenix_lookup.phoenix_lookup xlsx output/YYYYMMDD/phoenix_src_<名>.j
 用户要查 GEHE 或要比价时走这一节（ISSUES `[Phoenix 查价] B`）。第一步抽 PZN 不变，同一份 `phoenix_src_<名>.json` 两家共用。
 
 1. 在内置浏览器**另开一个标签**打开 `https://www.gehe-point.de/de/bestellen/info/index.jsp`，请用户本人登录。
-2. 在 gehe-point.de 页面里执行 `phoenix_lookup/gehe_runner.js` 全文 → `GEHE loaded v1`；`GEHE.start([...])`；
-   查 `GEHE.progress()`。每个约 0.5 秒（含 0.3 秒间隔），143 个约 1 分半。`errors` 里出现 `status?:` 说明页面出了新写法，
+2. 在 gehe-point.de 页面里执行 `phoenix_lookup/gehe_runner.js` 全文 → `GEHE loaded v1`；`GEHE.start([...])`
+   （默认每两次请求间隔 2 秒，**不要调小**）；查 `GEHE.progress()`。144 个约 5 分钟（2026-12-11 实测 314 秒，未被拦）。
+   结果随查随存进当前标签页的 sessionStorage：页面刷新后重新执行脚本即恢复，`download` 照用；开新一批前 `GEHE.clear()` 不需要，`start` 会覆盖。`errors` 里出现 `status?:` 说明页面出了新写法，
    把原文报给用户、改 `parse()`，不要猜。
 3. **跑完立刻**问用户并 `GEHE.download("gehe_<名>_<日期>.json")`——结果只在页面内存里，页面一刷新就没了。
    2026-12-11 一个会话里整批跑了两轮（约 300 次请求）后，GEHE 的防火墙（Imperva/Incapsula）返回 403 拦了整个站：

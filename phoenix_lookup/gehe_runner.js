@@ -3,7 +3,8 @@
 // 用法（由 Claude 在内置浏览器里执行，流程见 .claude/skills/Phoenix查价/SKILL.md 的 GEHE 一节）：
 //   1. 用户本人登录 https://www.gehe-point.de/ 。
 //   2. 在 gehe-point.de 的任一页面执行本文件全文 → 得到 window.GEHE。
-//   3. GEHE.start(["05918470", ...])  后台逐个查；GEHE.progress() 看进度。
+//   3. GEHE.start(["05918470", ...])  后台逐个查，每次请求间隔 2 秒（第二个参数可改）；GEHE.progress() 看进度。
+//      结果随查随存进 sessionStorage，页面刷新后重新执行本文件即恢复（progress / download 照用）。
 //   4. 跑完后 GEHE.download("gehe_xxx.json") 把结果下载到「下载」文件夹。
 //   5. python -m phoenix_lookup.phoenix_lookup xlsx <src.json> <Phoenix 结果…> <GEHE 结果…> 出比价表。
 //
@@ -91,23 +92,33 @@ window.GEHE = (() => {
     }
   }
 
+  // 结果随查随存进 sessionStorage：页面刷新（同一标签页）后重新装载本脚本即自动恢复，不再整批丢失
+  const KEY = 'gehe_lookup_bg';
   const bg = { done: true, rows: [] };
-  function start(list) {
+  try { const saved = JSON.parse(sessionStorage.getItem(KEY) || 'null'); if (saved) Object.assign(bg, saved, { done: true }); } catch (e) {}
+  const save = () => { try { sessionStorage.setItem(KEY, JSON.stringify(bg)); } catch (e) {} };
+
+  // gapMs：两次请求之间的固定间隔，默认 2 秒（144 个约 5～6 分钟）。2026-12-11 用 0.3 秒间隔、两轮约 300 次请求后
+  // 被门户防火墙拦下，所以放慢、每次只跑一轮。被拦（403）就停，不重试。
+  function start(list, gapMs = 2000) {
     if (!bg.done) throw new Error('already running');
-    Object.assign(bg, { done: false, rows: [], t0: Date.now(), total: list.length, stop: false, sec: null });
+    Object.assign(bg, { done: false, rows: [], t0: Date.now(), total: list.length, stop: false, sec: null, gapMs });
+    save();
     (async () => {
       for (const p of list) {
         if (bg.stop) break;
         bg.rows.push(await one(String(p)));
-        await sleep(300);              // 不并发、留间隔，别给门户添压力
+        save();
+        if (!bg.stop) await sleep(gapMs);
       }
       bg.done = true; bg.sec = (Date.now() - bg.t0) / 1000;
+      save();
     })();
-    return 'started ' + list.length;
+    return 'started ' + list.length + ', gap ' + gapMs + ' ms';
   }
   function progress() {
     const errs = bg.rows.filter(r => r.err || r.raw).map(r => [r.pzn, r.err || 'status?: ' + r.raw]);
-    return { done: bg.done, n: bg.rows.length, total: bg.total, sec: bg.sec ?? (Date.now() - bg.t0) / 1000, errors: errs };
+    return { done: bg.done, n: bg.rows.length, total: bg.total, stopped: !!bg.stop, sec: bg.sec ?? (Date.now() - bg.t0) / 1000, errors: errs };
   }
   function download(filename) {
     const body = JSON.stringify({ tool: 'gehe_lookup', version: VERSION, amount: AMOUNT,
@@ -119,6 +130,7 @@ window.GEHE = (() => {
     document.body.appendChild(a); a.click(); a.remove();
     return { filename: a.download, rows: bg.rows.length, bytes: body.length };
   }
-  return { VERSION, parse, one, start, progress, download, bg };
+  const clear = () => { sessionStorage.removeItem(KEY); bg.rows = []; return 'cleared'; };
+  return { VERSION, parse, one, start, progress, download, clear, bg };
 })();
 'GEHE loaded v' + window.GEHE.VERSION;
