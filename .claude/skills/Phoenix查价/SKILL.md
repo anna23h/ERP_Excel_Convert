@@ -1,6 +1,6 @@
 ---
 name: Phoenix查价
-description: 按 PZN 批量查 Phoenix Apothekenportal（phoenix-apothekenportal.de）的进价、阶梯价、库存状态和效期并出表时用。用户说「查 Phoenix 价格 / 效期」「Phoenix 查价」「去 Phoenix 查一下这些 PZN」，或给一张带 PZN / 商品SKU 的 Excel 要查 Phoenix 时触发。流程：phoenix_lookup pzns 抽 PZN → 用户在内置浏览器登录、打开数字助手 → 装载 runner.js 后台查 → 问过用户后下载结果 JSON → phoenix_lookup xlsx 出表 → 只就黄色行说明。只读，绝不下单。
+description: 按 PZN 批量查 Phoenix Apothekenportal（phoenix-apothekenportal.de）和 / 或 GEHE POINT（gehe-point.de）的进价、阶梯价、库存 / 可订数量和效期并出表或比价表时用。用户说「查 Phoenix 价格 / 效期」「Phoenix 查价」「查 GEHE」「Phoenix 和 GEHE 比价」「去 Phoenix / GEHE 查一下这些 PZN」，或给一张带 PZN / 商品SKU 的 Excel 要查批发商价格时触发。流程：phoenix_lookup pzns 抽 PZN → 用户在内置浏览器登录、打开数字助手 → 装载 runner.js 后台查 → 问过用户后下载结果 JSON → phoenix_lookup xlsx 出表 → 只就黄色行说明。只读，绝不下单。
 ---
 
 # Phoenix 查价
@@ -62,6 +62,32 @@ python -m phoenix_lookup.phoenix_lookup xlsx output/YYYYMMDD/phoenix_src_<名>.j
 - **阶梯价**只在详情页有多档、或唯一一档不是 1 件起时写；没有折扣的产品没有价格表，留空是正常的。
 - **入库日期**可能是未来日期，是 Phoenix 的预计到货日；缺货但给了效期的，效期多半是下一批的。
 - 效期只能问助手（门户其他页面都没有效期）。
+
+## GEHE POINT（gehe-point.de）——和 Phoenix 合成比价表
+
+用户要查 GEHE 或要比价时走这一节（ISSUES `[Phoenix 查价] B`）。第一步抽 PZN 不变，同一份 `phoenix_src_<名>.json` 两家共用。
+
+1. 在内置浏览器**另开一个标签**打开 `https://www.gehe-point.de/de/bestellen/info/index.jsp`，请用户本人登录。
+2. 在 gehe-point.de 页面里执行 `phoenix_lookup/gehe_runner.js` 全文 → `GEHE loaded v1`；`GEHE.start([...])`；
+   查 `GEHE.progress()`。每个约 0.5 秒（含 0.3 秒间隔），143 个约 1 分半。`errors` 里出现 `status?:` 说明页面出了新写法，
+   把原文报给用户、改 `parse()`，不要猜。
+3. 问过用户后 `GEHE.download("gehe_<名>_<日期>.json")`。
+4. 出表时把 Phoenix 和 GEHE 的结果文件一起给：
+
+   ```bash
+   python -m phoenix_lookup.phoenix_lookup xlsx output/YYYYMMDD/phoenix_src_<名>.json <Phoenix 结果.json…> <GEHE 结果.json…>
+   ```
+
+   有 GEHE 结果就出 `比价_<名>_YYYYMMDD.xlsx`（只给 GEHE 时出 `GEHE查询_…`）。
+
+**GEHE 口径**：每个 PZN 只 GET 一次详情页，按 999 件问库存。
+- 可订数量：「lieferbare Menge … N Stück」→ N，够 999 写 ≥999；「über Verbund」是从 GEHE 别的仓调货，库存写「有货（调货仓）」，送达日照给。
+- 进价(1 件)：Sonderpreis「ab 1」档，没有 Sonderpreis 按 AEP。效期 `00.00` = GEHE 没有数据，留空。
+- 换代品：GEHE 列是替代品的数据，「GEHE 替代 PZN」列写新 PZN，提示里说明。
+- 库存状态：有货 / 有货（调货仓）/ 暂缺可补发 / 不可供货 / 已退市 / 查不到。
+- 比价：「1 件价较低」「价差(€)」只比 1 件净价；两家 AEP 不同会提示。效期两家都写成 YYYY-MM。
+
+**GEHE 禁止**：详情页上的 Nachliefern / Defektbestellung / 加购物车 / Bestellen 一律不碰；脚本只 GET，不提交表单。
 
 ## 查询提示怎么读
 

@@ -165,3 +165,64 @@ def test_rejects_foreign_json(tmp_path):
         assert "不是 phoenix_lookup" in str(e)
     else:
         raise AssertionError("should reject")
+
+
+# ---------------------------------------------------------------- GEHE + 比价表
+
+def _g(pzn, **kw):
+    base = {"pzn": pzn, "found": True, "ersatz_pzn": None, "name": "Produkt " + pzn, "hersteller": "Firma",
+            "einheit": "50 ML", "aep": "10,00", "avp": "15,00", "tiers": [{"ab": 1, "preis": "8,80"}],
+            "verfall": "08.2028", "status": "lieferbar", "menge": 112, "verbund": False, "liefertermin": "14.12.2026"}
+    base.update(kw)
+    return base
+
+
+def test_gehe_values_cases():
+    v, n = P.gehe_values(_g("1"))
+    assert v["进价"] == 8.8 and v["效期"] == "2028-08" and v["可订数量"] == 112 and v["库存"] == "有货"
+    assert v["送达"] == dt.date(2026, 12, 14) and v["阶梯价"] is None and n == []
+    v, _ = P.gehe_values(_g("1", tiers=[], menge=">=999", verbund=True))
+    assert v["进价"] == 10.0 and v["可订数量"] == "≥999" and v["库存"] == "有货（调货仓）"   # 无 Sonderpreis 按 AEP
+    v, _ = P.gehe_values(_g("1", tiers=[{"ab": 1, "preis": "9,00"}, {"ab": 6, "preis": "8,50"}], verfall=None,
+                            status="ausser Handel", menge=0))
+    assert v["阶梯价"] == "1 件起 9,00 €；6 件起 8,50 €" and v["效期"] is None and v["库存"] == "已退市"
+    v, n = P.gehe_values(_g("1", ersatz_pzn="18259098"))
+    assert v["替代"] == "18259098" and n == ["GEHE: 已被 PZN 18259098 取代，GEHE 列是替代品的"]
+    assert P.gehe_values({"pzn": "1", "found": False}) == ({"库存": "查不到"}, ["GEHE 查不到这个 PZN"])
+    assert P.gehe_values({"pzn": "1", "err": "Error: not logged in"})[1] == ["GEHE 出错: Error: not logged in"]
+    assert P.gehe_values(None)[1] == ["GEHE 未查询"]
+
+
+def test_compare_row_cheaper_and_aep_mismatch():
+    row, notes = P.compare_row("00000011", _res("00000011"), _g("00000011"), True)
+    assert row["Phoenix 进价(1 件)"] == 9.0 and row["GEHE 进价(1 件)"] == 8.8
+    assert row["1 件价较低"] == "GEHE" and row["价差(€)"] == 0.2 and row["Phoenix 效期"] == "2028-05"
+    assert notes == []
+    row, notes = P.compare_row("00000011", _res("00000011"), _g("00000011", aep="11,00",
+                               tiers=[{"ab": 1, "preis": "9,00"}]), True)
+    assert row["1 件价较低"] == "相同" and notes == ["两家 AEP 不同: Phoenix 10.00 / GEHE 11.00"]
+    row, notes = P.compare_row("2", {"pzn": "2", "shop": "nicht gefunden"}, _g("2", ersatz_pzn="3"), True)
+    assert row["品名"] == "Produkt 2" and row["AEP"] == 10.0 and len(notes) == 2   # Phoenix 不认识时取 GEHE 的品名 / AEP
+
+
+def test_cli_compare(tmp_path, capsys):
+    src = _xlsx(tmp_path / "L.xlsx", [["SKU"], ["A_00000011"], ["B_00000022"]])
+    out = tmp_path / "o"
+    P.main(["pzns", src, "-o", str(out)])
+    ph = tmp_path / "ph.json"
+    ph.write_text(json.dumps({"tool": "phoenix_lookup", "rows": [_res("00000011"), _res("00000022")]}), encoding="utf-8")
+    ge = tmp_path / "ge.json"
+    ge.write_text(json.dumps({"tool": "gehe_lookup", "rows": [_g("00000011"), _g("00000022", status="nachlieferbar",
+                                                                                  menge=0, tiers=[{"ab": 1, "preis": "9,50"}])]}),
+                  encoding="utf-8")
+    assert P.main(["xlsx", str(out / "phoenix_src_L.json"), str(ph), str(ge), "-o", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "Phoenix 有货 2，GEHE 有货 1" in printed and "Phoenix 较低 1、GEHE 较低 1" in printed
+    ws = load_workbook(next(out.glob("比价_L_*.xlsx"))).active
+    rows = list(ws.iter_rows(values_only=True))
+    assert list(rows[0]) == P.compare_columns(True) + ["SKU"]
+    assert rows[2][rows[0].index("GEHE 库存")] == "暂缺可补发"
+    # 只给 GEHE：不出 Phoenix 列
+    assert P.main(["xlsx", str(out / "phoenix_src_L.json"), str(ge), "-o", str(out)]) == 0
+    ws = load_workbook(next(out.glob("GEHE查询_L_*.xlsx"))).active
+    assert "Phoenix 进价(1 件)" not in [c.value for c in ws[1]] and "1 件价较低" not in [c.value for c in ws[1]]

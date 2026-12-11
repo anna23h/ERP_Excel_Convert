@@ -1,6 +1,11 @@
-"""Phoenix 查价：按 PZN 批量查 Phoenix Apothekenportal 的进价 / 阶梯价 / 库存 / 效期，出表。
+"""Phoenix 查价：按 PZN 批量查 Phoenix Apothekenportal / GEHE POINT 的进价 / 阶梯价 / 库存 / 效期，出表或比价表。
 
-ISSUES: [Phoenix 查价] A。流程写在 .claude/skills/Phoenix查价/SKILL.md。
+ISSUES: [Phoenix 查价] A（Phoenix）/ B（GEHE + 比价表）。流程写在 .claude/skills/Phoenix查价/SKILL.md。
+GEHE 的查询脚本是 phoenix_lookup/gehe_runner.js（结果 JSON 的 tool = gehe_lookup）；xlsx 子命令里只要有 GEHE 结果，
+就出比价表 output/YYYYMMDD/比价_<原表名>_YYYYMMDD.xlsx（只有 GEHE 时叫 GEHE查询_…）：
+PZN / 品名 / 厂家 / AEP / Phoenix 进价(1 件)·阶梯价·库存·效期 / GEHE 进价(1 件)·阶梯价·可订数量·库存·效期·预计送达·替代 PZN /
+1 件价较低 / 价差(€) / 查询提示 + 原表各列。效期两边都写成 YYYY-MM（两家都只给到月）。
+GEHE 进价(1 件) = Sonderpreis「ab 1」档，没有 Sonderpreis 按 AEP；可订数量按 999 件问库存，够就写 ≥999。
 
 门户上的查询由 phoenix_lookup/runner.js 在已登录的浏览器页面里完成（用户本人登录，脚本只读、
 拦截一切下单指令），结果下载成 JSON。本脚本只做两头的文件活，**不连门户、不连 Odoo**：
@@ -157,23 +162,30 @@ def _date(s):
     return dt.date.fromisoformat(s[:10]) if s else None
 
 
-def load_results(paths):
-    """页面下载的结果 JSON（可多份）→ {pzn: row}，后面的文件覆盖前面的。返回 (dict, 不完整的文件名列表)。"""
-    res, partial = {}, []
+def load_all(paths):
+    """页面下载的结果 JSON（可多份、Phoenix 与 GEHE 可混给）→ ({"phoenix": {pzn: row}, "gehe": {…}}, 不完整的文件名)。
+    同一来源后面的文件覆盖前面的。"""
+    res, partial = {"phoenix": {}, "gehe": {}}, []
     for p in paths:
         with open(p, encoding="utf-8") as f:
             d = json.load(f)
-        if isinstance(d, list):          # 兼容 2026-12-10 / 11 会话里手工落盘的纯列表
-            rows = d
-        elif d.get("tool") == "phoenix_lookup":
-            rows = d["rows"]
+        if isinstance(d, list):          # 兼容 2026-12-10 / 11 会话里手工落盘的 Phoenix 纯列表
+            src, rows = "phoenix", d
+        elif d.get("tool") in ("phoenix_lookup", "gehe_lookup"):
+            src, rows = d["tool"].split("_")[0], d["rows"]
             if not d.get("complete", True):
                 partial.append(os.path.basename(p))
         else:
-            raise SystemExit(f"✗ {p}: 不是 phoenix_lookup 的结果文件")
+            raise SystemExit(f"✗ {p}: 不是 phoenix_lookup / gehe_lookup 的结果文件")
         for r in rows:
-            res[str(r["pzn"])] = r
+            res[src][str(r["pzn"])] = r
     return res, partial
+
+
+def load_results(paths):
+    """只取 Phoenix 结果（旧接口）。返回 (dict, 不完整的文件名列表)。"""
+    res, partial = load_all(paths)
+    return res["phoenix"], partial
 
 
 def row_values(r):
@@ -262,6 +274,144 @@ def build(src, results, out_path):
     return stats
 
 
+# ---------------------------------------------------------------- 比价表（Phoenix × GEHE）
+
+GEHE_STATUS = {"lieferbar": "有货", "nachlieferbar": "暂缺可补发", "nicht lieferbar": "不可供货", "ausser Handel": "已退市"}
+
+
+def _ym(v):
+    """效期统一成「YYYY-MM」文本：Phoenix 给 date / 'YYYY-MM-DD'，GEHE 给 'MM.YYYY'。"""
+    if not v:
+        return None
+    if isinstance(v, (dt.date, dt.datetime)):
+        return f"{v:%Y-%m}"
+    m = re.fullmatch(r"(\d{2})\.(\d{4})", v)
+    return f"{m.group(2)}-{m.group(1)}" if m else str(v)[:7]
+
+
+def _tier_text(tiers):
+    multi = len(tiers) > 1 or (len(tiers) == 1 and tiers[0]["ab"] > 1)
+    return "；".join(f"{t['ab']} 件起 {t['preis']} €" for t in tiers) if multi else None
+
+
+def gehe_values(g):
+    """一条 GEHE 结果 → (dict 各列, 提示列表)。g 为 None 表示没查。"""
+    if g is None:
+        return {}, ["GEHE 未查询"]
+    if g.get("err"):
+        return {}, ["GEHE 出错: " + g["err"]]
+    if not g.get("found"):
+        return {"库存": "查不到"}, ["GEHE 查不到这个 PZN"]
+    tiers = g.get("tiers") or []
+    t1 = next((num(t["preis"]) for t in tiers if t["ab"] == 1), None)
+    aep = num(g.get("aep"))
+    p1 = t1 if t1 is not None else (aep if not tiers else None)   # 没有 Sonderpreis 就按 AEP 进
+    menge = g.get("menge")
+    if isinstance(menge, str) and menge.startswith(">="):
+        menge = "≥" + menge[2:]
+    notes = []
+    if g.get("ersatz_pzn"):
+        notes.append(f"GEHE: 已被 PZN {g['ersatz_pzn']} 取代，GEHE 列是替代品的")
+    if g.get("raw"):
+        notes.append("GEHE 库存状态认不出: " + g["raw"][:80])
+    return {
+        "品名": g.get("name"), "厂家": g.get("hersteller"), "AEP": aep, "进价": p1,
+        "阶梯价": _tier_text(tiers), "可订数量": menge,
+        "库存": GEHE_STATUS.get(g.get("status"), g.get("status"))
+        + ("（调货仓）" if g.get("verbund") and g.get("status") == "lieferbar" else ""),
+        "效期": _ym(g.get("verfall")),
+        "送达": dt.datetime.strptime(g["liefertermin"], "%d.%m.%Y").date() if g.get("liefertermin") else None,
+        "替代": g.get("ersatz_pzn"),
+    }, notes
+
+
+def compare_columns(has_phx):
+    cols = ["PZN", "品名", "厂家", "AEP"]
+    if has_phx:
+        cols += ["Phoenix 进价(1 件)", "Phoenix 阶梯价", "Phoenix 库存", "Phoenix 效期"]
+    cols += ["GEHE 进价(1 件)", "GEHE 阶梯价", "GEHE 可订数量", "GEHE 库存", "GEHE 效期", "GEHE 预计送达", "GEHE 替代 PZN"]
+    if has_phx:
+        cols += ["1 件价较低", "价差(€)"]
+    return cols + ["查询提示"]
+
+
+def compare_row(pzn, r, g, has_phx):
+    """一个 PZN 的比价行 → (dict, 提示列表)。"""
+    gv, gnotes = gehe_values(g)
+    row = {"PZN": pzn}
+    notes = []
+    if has_phx:
+        pv, pnotes = row_values(r)
+        pd = dict(zip(HEAD[1:-1], pv))
+        notes += ["Phoenix: " + n for n in pnotes]
+        row.update({"Phoenix 进价(1 件)": pd["进价(1 件)"], "Phoenix 阶梯价": pd["阶梯价"],
+                    "Phoenix 库存": pd["库存状态"], "Phoenix 效期": _ym(pd["效期"])})
+        row["品名"], row["厂家"], row["AEP"] = pd["品名"], pd["厂家"], pd["AEP"]
+    for k in ("品名", "厂家", "AEP"):
+        if not row.get(k):
+            row[k] = gv.get(k)
+    row.update({"GEHE 进价(1 件)": gv.get("进价"), "GEHE 阶梯价": gv.get("阶梯价"), "GEHE 可订数量": gv.get("可订数量"),
+                "GEHE 库存": gv.get("库存"), "GEHE 效期": gv.get("效期"), "GEHE 预计送达": gv.get("送达"),
+                "GEHE 替代 PZN": gv.get("替代")})
+    notes += gnotes
+    if has_phx:
+        a, b = row["Phoenix 进价(1 件)"], row["GEHE 进价(1 件)"]
+        if a is not None and b is not None:
+            d = round(abs(a - b), 2)
+            row["1 件价较低"] = "相同" if d < 0.005 else ("Phoenix" if a < b else "GEHE")
+            row["价差(€)"] = d
+        ga = gv.get("AEP")
+        if row["AEP"] and ga and abs(row["AEP"] - ga) > 0.005 and not gv.get("替代"):
+            notes.append(f"两家 AEP 不同: Phoenix {row['AEP']:.2f} / GEHE {ga:.2f}")
+    return row, notes
+
+
+def build_compare(src, phx, gehe, out_path):
+    has_phx = bool(phx)
+    cols = compare_columns(has_phx)
+    head = cols + [h if h not in cols else f"{h}(原表)" for h in src["header"]]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "比价" if has_phx else "GEHE 查询"
+    ws.append(head)
+    st = {"rows": 0, "pzn": len(query_list(src)), "Phoenix 有货": 0, "GEHE 有货": 0, "GEHE 有效期": 0,
+          "Phoenix 较低": 0, "GEHE 较低": 0, "相同": 0, "提示": 0}
+    for s in src["rows"]:
+        row, notes = compare_row(s["pzn"], phx.get(s["pzn"]), gehe.get(s["pzn"]), has_phx)
+        row["查询提示"] = "；".join(notes) or None
+        ws.append([row.get(c) for c in cols] + list(s["cols"]))
+        st["rows"] += 1
+        st["Phoenix 有货"] += row.get("Phoenix 库存") == "有货"
+        st["GEHE 有货"] += (row.get("GEHE 库存") or "").startswith("有货")
+        st["GEHE 有效期"] += row.get("GEHE 效期") is not None
+        lo = row.get("1 件价较低")
+        if lo:
+            st[{"Phoenix": "Phoenix 较低", "GEHE": "GEHE 较低", "相同": "相同"}[lo]] += 1
+        if notes:
+            st["提示"] += 1
+            for c in ws[ws.max_row][:len(cols)]:
+                c.fill = WARN
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.alignment = Alignment(wrap_text=True, vertical="center")
+    width = {"PZN": 11, "品名": 40, "厂家": 22, "查询提示": 44}
+    money = {"AEP", "Phoenix 进价(1 件)", "GEHE 进价(1 件)", "价差(€)"}
+    for i, h in enumerate(head, 1):
+        ws.column_dimensions[get_column_letter(i)].width = width.get(h, 30 if "阶梯价" in h else 12 if i <= len(cols) else 16)
+        for (cell,) in ws.iter_rows(min_row=2, min_col=i, max_col=i):
+            if h in money:
+                cell.number_format = '#,##0.00 "€"'
+            elif h == "GEHE 预计送达":
+                cell.number_format = "yyyy-mm-dd"
+            elif h == "PZN":
+                cell.number_format = "@"
+    ws.freeze_panes = "C2"
+    ws.auto_filter.ref = ws.dimensions
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    wb.save(out_path)
+    return st
+
+
 # ---------------------------------------------------------------- CLI
 
 def _safe(s):
@@ -274,9 +424,9 @@ def main(argv=None):
     a1 = sub.add_parser("pzns", help="从 Excel/CSV（或直接给 PZN）抽 PZN，写 phoenix_src_<名>.json 并打印 PZN 列表")
     a1.add_argument("sources", nargs="+", help="Excel/CSV 文件，或 8 位 PZN")
     a1.add_argument("-o", "--outdir", help="输出目录（默认 output/YYYYMMDD）")
-    a2 = sub.add_parser("xlsx", help="原表 JSON + 页面下载的结果 JSON（可多份）→ 出表")
+    a2 = sub.add_parser("xlsx", help="原表 JSON + 页面下载的结果 JSON（可多份；有 GEHE 结果就出比价表）→ 出表")
     a2.add_argument("src", help="pzns 子命令写出的 phoenix_src_<名>.json")
-    a2.add_argument("results", nargs="+", help="runner.js 下载的结果 JSON（分批跑的都给上，后面的覆盖前面的）")
+    a2.add_argument("results", nargs="+", help="runner.js / gehe_runner.js 下载的结果 JSON（分批跑的都给上，同一来源后面的覆盖前面的）")
     a2.add_argument("-o", "--outdir", help="输出目录（默认 output/YYYYMMDD）")
     a = ap.parse_args(argv)
     outdir = a.outdir or os.path.join(ROOT, "output", f"{dt.date.today():%Y%m%d}")
@@ -299,12 +449,26 @@ def main(argv=None):
         src = json.load(f)
     if src.get("tool") != "phoenix_lookup_src":
         raise SystemExit(f"✗ {a.src}: 不是 pzns 子命令写出的文件")
-    results, partial = load_results(a.results)
-    path = unique_path(os.path.join(outdir, f"Phoenix查询_{_safe(src['name'])}_{dt.date.today():%Y%m%d}.xlsx"))
-    st = build(src, results, path)
-    print(f"→ {path}")
-    print(f"共 {st['rows']} 行（{st['pzn']} 个 PZN）：有货 {st['有货']}，无货 {st['无货']}，有效期 {st['有效期']}，"
-          f"有阶梯价 {st['阶梯价']}，带提示（黄色）{st['提示']}，未查询 {st['未查询']}")
+    res, partial = load_all(a.results)
+    day = f"{dt.date.today():%Y%m%d}"
+    if res["gehe"]:
+        kind = "比价" if res["phoenix"] else "GEHE查询"
+        path = unique_path(os.path.join(outdir, f"{kind}_{_safe(src['name'])}_{day}.xlsx"))
+        st = build_compare(src, res["phoenix"], res["gehe"], path)
+        print(f"→ {path}")
+        msg = f"共 {st['rows']} 行（{st['pzn']} 个 PZN）："
+        if res["phoenix"]:
+            msg += (f"Phoenix 有货 {st['Phoenix 有货']}，GEHE 有货 {st['GEHE 有货']}；1 件价 Phoenix 较低 {st['Phoenix 较低']}、"
+                    f"GEHE 较低 {st['GEHE 较低']}、相同 {st['相同']}；")
+        else:
+            msg += f"GEHE 有货 {st['GEHE 有货']}；"
+        print(msg + f"GEHE 有效期 {st['GEHE 有效期']}，带提示（黄色）{st['提示']}")
+    else:
+        path = unique_path(os.path.join(outdir, f"Phoenix查询_{_safe(src['name'])}_{day}.xlsx"))
+        st = build(src, res["phoenix"], path)
+        print(f"→ {path}")
+        print(f"共 {st['rows']} 行（{st['pzn']} 个 PZN）：有货 {st['有货']}，无货 {st['无货']}，有效期 {st['有效期']}，"
+              f"有阶梯价 {st['阶梯价']}，带提示（黄色）{st['提示']}，未查询 {st['未查询']}")
     if partial:
         print(f"⚠ 这些结果文件是中途下载的（批次没跑完）: {', '.join(partial)}")
     return 0
