@@ -71,7 +71,9 @@ python -m phoenix_lookup.phoenix_lookup xlsx output/YYYYMMDD/phoenix_src_<名>.j
 2. 在 gehe-point.de 页面里执行 `phoenix_lookup/gehe_runner.js` 全文 → `GEHE loaded v1`；`GEHE.start([...])`；
    查 `GEHE.progress()`。每个约 0.5 秒（含 0.3 秒间隔），143 个约 1 分半。`errors` 里出现 `status?:` 说明页面出了新写法，
    把原文报给用户、改 `parse()`，不要猜。
-3. 问过用户后 `GEHE.download("gehe_<名>_<日期>.json")`。
+3. **跑完立刻**问用户并 `GEHE.download("gehe_<名>_<日期>.json")`——结果只在页面内存里，页面一刷新就没了。
+   2026-12-11 一个会话里整批跑了两轮（约 300 次请求）后，GEHE 的防火墙（Imperva/Incapsula）返回 403 拦了整个站：
+   **同一批不要重复跑**；`progress().errors` 出现 `blocked by GEHE firewall` 就停下告诉用户，不重试、不想办法绕开。
 4. 出表时把 Phoenix 和 GEHE 的结果文件一起给：
 
    ```bash

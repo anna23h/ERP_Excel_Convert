@@ -21,6 +21,9 @@
 //   - 「Wahrscheinliches Verfalldatum 00.00」= GEHE 没有效期数据，不是错误；
 //   - 换代品先列旧品「wird ersetzt」，再列「Ersatzartikel」——价格 / 库存 / 效期都是替代品的；
 //   - 查不到：「Der gewünschte Artikel konnte nicht gefunden werden」。
+//   - **防火墙**：2026-12-11 一个会话里两轮共约 300 次请求后，gehe-point.de 的 Imperva/Incapsula 返回 403
+//     「Request unsuccessful」，整个站都打不开。脚本见到 403 / Incapsula 就停整批、不重试；
+//     **每轮跑完立刻下载结果**（结果只在页面内存里，页面一刷新就没了）；同一天不要重复整批跑。
 window.GEHE = (() => {
   const VERSION = 1;
   const AMOUNT = 999;
@@ -70,6 +73,10 @@ window.GEHE = (() => {
       const r = await fetch('/de/bestellen/info/detail/info.jsp?p_pzn=' + encodeURIComponent(pzn)
         + '&p_service=ainf&p_amount=' + AMOUNT, { credentials: 'include' });
       const html = new TextDecoder('windows-1252').decode(await r.arrayBuffer());
+      if (r.status === 403 || /Incapsula|Request unsuccessful/.test(html)) {
+        bg.stop = true;                // 门户防火墙拦了：立即停整批，不重试、不绕开
+        throw new Error('blocked by GEHE firewall (HTTP ' + r.status + ')');
+      }
       const d = new DOMParser().parseFromString(html, 'text/html');
       if (d.querySelector('input[type=password]') && !d.querySelector('#mainContent')) throw new Error('not logged in');
       d.querySelectorAll('script,style,noscript').forEach(x => x.remove());
