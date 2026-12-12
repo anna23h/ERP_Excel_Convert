@@ -43,7 +43,8 @@ from common.vendor import is_noise_vendor
 from common.xlsx import style_sheet, unique_path
 from odoo_api.odoo_client import Odoo, OdooError, m2o_id, m2o_name
 
-SO_RE = re.compile(r"^S\d+$")
+#: S 序号单 + 直邮代发自定义单号 LXYYYYMMDD-N / LXYYYYMM-PACK（ISSUES [直邮代发] C）
+SO_RE = re.compile(r"^(S\d+|LX\d{8}-\d+|LX\d{6}-PACK)$")
 PO_CODE = re.compile(r"^\s*(P\d+)")          # 同 po_price：PO 显示名后面挂着供应商发票号，只留 P 编号
 PZN_TAIL = re.compile(r"(\d{7,8})$")
 

@@ -1,0 +1,120 @@
+"""direct_ship 纯计算部分的单测（不连 Odoo）。"""
+import os
+import sys
+from datetime import date
+
+import pytest
+from openpyxl import Workbook
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from direct_ship import direct_ship as D  # noqa: E402
+
+
+def B(line_id, pid, qty, price, pzn="00000001"):
+    return dict(line_id=line_id, product_id=pid, pzn=pzn, code=f"P_{pzn}", name=f"[P_{pzn}] x",
+                qty=qty, uom=1, price=price, tax=[7])
+
+
+def ship_file(tmp_path, rows, heads=("店铺", "订单号", "快递单号", "商品PNZ码", "销售数量"), pre=()):
+    wb = Workbook()
+    ws = wb.active
+    for r in pre:
+        ws.append(r)
+    ws.append(list(heads))
+    for r in rows:
+        ws.append(list(r))
+    p = tmp_path / "ship.xlsx"
+    wb.save(p)
+    return str(p)
+
+
+def test_read_shipments_counts_parcels_by_tracking(tmp_path):
+    p = ship_file(tmp_path, [("s", "O1", "T1", "1111111", 1.0), ("s", "O1", "T1", "22222222", 2),
+                             ("s", "O2", "T2", "01111111", 1), (None, None, None, None, None)],
+                  pre=[("每日发货表",)])
+    qty, parcels, n = D.read_shipments(p)
+    assert qty == {"01111111": 2, "22222222": 2}   # 7 位补零到 8 位
+    assert (parcels, n) == (2, 3)
+
+
+def test_read_shipments_stops_on_bad_rows(tmp_path):
+    p = ship_file(tmp_path, [("s", "O1", "T1", "11111111", 1.5), ("s", "O2", None, "11111111", 1)])
+    with pytest.raises(D.StopError) as e:
+        D.read_shipments(p)
+    assert "第 2 行" in str(e.value) and "第 3 行" in str(e.value)
+
+
+def test_fifo_consumes_batches_in_order():
+    bs = [B(1, 10, 6, 10.0), B(2, 10, 37, 12.0), B(3, 11, 5, 5.0)]
+    rem, over = D.fifo_remaining(bs, {10: 10})
+    assert rem == {1: 0, 2: 33, 3: 5} and over == {}
+    taken, short = D.fifo_take(bs, rem, 10, 40)
+    assert [(b["line_id"], t) for b, t in taken] == [(2, 33)] and short == 7
+    rem, over = D.fifo_remaining(bs, {10: 50})
+    assert over == {10: 7}
+
+
+def test_plan_daily_splits_across_batches_and_warns():
+    bs = [B(1, 10, 6, 10.0, "11111111"), B(2, 10, 37, 12.0, "11111111"), B(3, 11, 2, 7.0, "33333333")]
+    lines, rows, stops, warns = D.plan_daily({"11111111": 37, "33333333": 1}, bs, {}, {10: 43, 11: 0})
+    assert stops == []
+    assert [(l["qty"], l["price"]) for l in lines] == [(6, 10.0), (31, 12.0), (1, 7.0)]
+    assert any("跨批" in w for w in warns) and any("可用 0" in w for w in warns)
+    assert rows[-1][-1]                     # 缺货行带提示
+
+
+def test_plan_daily_stops_on_unknown_or_exceeding():
+    bs = [B(1, 10, 6, 10.0, "11111111")]
+    _, _, stops, _ = D.plan_daily({"11111111": 7, "44444444": 1}, bs, {10: 0}, {10: 99})
+    assert len(stops) == 2
+    assert any("44444444" in s and "没有" in s for s in stops)
+    assert any("只剩 6" in s for s in stops)
+
+
+def test_plan_daily_continues_after_previous_days():
+    bs = [B(1, 10, 6, 10.0, "11111111"), B(2, 10, 37, 12.0, "11111111")]
+    lines, _, stops, _ = D.plan_daily({"11111111": 2}, bs, {10: 6}, {10: 99})
+    assert stops == [] and [(l["qty"], l["price"]) for l in lines] == [(2, 12.0)]
+
+
+def test_packing_tier_whole_month():
+    conf = dict(tier=100, high_volume=2.0, base=3.0)      # 示例数，真实价在 config.py
+    assert D.packing_price(100, conf) == 3.0
+    assert D.packing_price(101, conf) == 2.0
+
+
+def test_packing_conf_missing_stops(monkeypatch):
+    from common import localconf
+    monkeypatch.setattr(localconf, "get", lambda name, default=None: default)
+    with pytest.raises(D.InputError):
+        D.packing_conf()
+
+
+def test_refs_round_trip():
+    r = D.daily_ref("S04209", date(2026, 12, 11), 47)
+    m = D.DAILY_RE.match(r)
+    assert (m[1], m[2], m[3]) == ("S04209", "2026-12-11", "47")
+    m = D.MONTH_RE.match(D.month_ref("S04209", "2026-12", 1034))
+    assert (m[2], m[3]) == ("2026-12", "1034")
+    assert not D.DAILY_RE.match(D.month_ref("S04209", "2026-12", 1))
+
+
+def test_balance_rows_flags_stock_and_price_mismatch():
+    bs = [B(1, 10, 6, 10.0), B(2, 10, 37, 12.0)]
+    # 已发 10：FIFO 应为 6×10.00 + 4×12.00；实际全按 12 开
+    rows, warns = D.balance_rows(bs, {10: 10}, {10: {12.0: 10}}, {10: 30})
+    sub = rows[-1]
+    assert sub[1] == "小计" and sub[3:7] == [43, 10, 33, 30]
+    assert "在手 30 ≠ 应剩 33" in sub[-1] and "先进先出不符" in sub[-1]
+    assert len(warns) == 1
+    rows, warns = D.balance_rows(bs, {10: 10}, {10: {10.0: 6, 12.0: 4}}, {10: 33})
+    assert warns == [] and rows[0][4:6] == [6, 0]
+
+
+def test_custom_so_names():
+    assert D.daily_name(date(2026, 12, 11), 47) == "LX20261211-47"
+    assert D.month_name("2026-12") == "LX202612-PACK"
+    from procure import price_check as PC
+    for n in ("S04209", "LX20261211-47", "LX202612-PACK"):
+        assert PC.SO_RE.match(n)
+    assert not PC.SO_RE.match("INV/2026/11/0069")

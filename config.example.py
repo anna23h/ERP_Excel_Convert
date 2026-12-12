@@ -35,3 +35,7 @@ ODOO_EXCLUDE_VENDORS = []
 # B2B 可用库存（odoo_api/b2b_stock.py，每天定时）的输出目录：填销售/仓库都能打开的共享目录。
 # 不填则写仓库内 output/YYYYMMDD/。
 # B2B_STOCK_OUTDIR = "/path/to/shared/folder"
+
+# 直邮代发包裹费阶梯（direct_ship month 子命令用；商业条款，只写在本机 config.py，不进 git）：
+# 当月包裹数 > tier → 整月全部 × high_volume，否则 × base。
+# DIRECT_SHIP_PACKING = {"tier": 0, "high_volume": 0.00, "base": 0.00}
