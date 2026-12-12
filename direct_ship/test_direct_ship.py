@@ -146,11 +146,11 @@ def test_undelivered_and_ready_status_respect_ship_date_order():
 
 def test_cheapest_in_window_and_fallback():
     L = lambda v, p, d, q=1: dict(vendor=v, price=p, qty=q, date=d, po="P1")
-    lines = [L("A", 3.30, "2026-12-01"), L("B", 3.24, "2026-11-20"), L("B", 3.24, "2026-12-05", 100),
+    lines = [L("A", 5.10, "2026-12-01"), L("B", 4.80, "2026-11-20"), L("B", 4.80, "2026-12-05", 100),
              L("C", 2.00, "2026-09-01")]                        # C 更便宜但不在窗口内
     best, basis, others = D.cheapest(lines, "2026-11-12")
     assert (best["vendor"], best["date"], basis) == ("B", "2026-12-05", "近一月")
-    assert others == ["A 3.30（2026-12-01）"]
+    assert others == ["A 5.10（2026-12-01）"]
     best, basis, _ = D.cheapest([L("C", 2.00, "2026-09-01"), L("A", 3.0, "2026-10-01")], "2026-11-12")
     assert (best["vendor"], basis) == ("A", "历史")              # 窗口内没有 → 历史最近一次
     assert D.cheapest([], "2026-11-12") == (None, "", [])
