@@ -39,6 +39,12 @@ python3 -m direct_ship.direct_ship so "<发货表.xlsx>" --master S04209 --date 
 - 退出码 2（PZN 不在主单 / 超出主单剩余 / 发货表有坏行 / 当天已有发货 SO）：原样把原因交用户，不绕过、不替用户补主单。
 - 告诉用户顺序：补收货 → 导入调拨并验证 → `ready` → 确认 SO → 验证出库 → 开票；**单号和 Customer Reference 都别改**（工具靠 Customer Reference 认单、数包裹）。
 
+## 给客户的库存表（so 顺带出）
+
+- `so` 每次会多出 `库存表_<发货日>.xlsx`：剩余 = 主单下单 − 已寄出，**不体现任何内部收货 / 调拨 / 出库延误**（用户 2026-12-12 定）。
+  交给用户转发给客户；Claude 不替用户发给客户。终端里标「（内部，别外发）」的行只给用户看。
+- 单独补出或补中文名：`python3 -m direct_ship.direct_ship report --master S04209 --sheet "<发货表.xlsx>"`。
+
 ## 确认 SO 之前：ready
 
 ```bash

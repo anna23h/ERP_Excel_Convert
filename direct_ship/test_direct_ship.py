@@ -154,3 +154,20 @@ def test_cheapest_in_window_and_fallback():
     best, basis, _ = D.cheapest([L("C", 2.00, "2026-09-01"), L("A", 3.0, "2026-10-01")], "2026-11-12")
     assert (best["vendor"], basis) == ("A", "历史")              # 窗口内没有 → 历史最近一次
     assert D.cheapest([], "2026-11-12") == (None, "", [])
+
+
+def test_customer_rows_only_ordered_minus_shipped():
+    bs = [B(1, 10, 6, 10.0, "11111111"), B(2, 10, 37, 12.0, "11111111"), B(3, 11, 3, 7.0, "33333333"),
+          B(4, 12, 5, 1.0, "44444444")]
+    rows, over = D.customer_rows(bs, {10: 40, 11: 3, 12: 6}, {"11111111": "中文名"})
+    assert [r[0] for r in rows] == ["11111111"]           # 11 剩 0 不显示；12 寄超不显示
+    assert rows[0][1:] == ["中文名", "x", 43, 40, 3]       # 内部编码前缀已去掉
+    assert over and "44444444" in over[0]
+
+
+def test_read_cn_names_picks_most_common_and_unescapes(tmp_path):
+    p = ship_file(tmp_path, [("s", "O1", "T1", "PZN-11111111", 1, "鱼油 &omega;-3"),
+                             ("s", "O2", "T2", "11111111", 1, "鱼油 &omega;-3"),
+                             ("s", "O3", "T3", "11111111", 1, "别名")],
+                  heads=("店铺", "订单号", "快递单号", "商品PNZ码", "销售数量", "商品名称匹配"))
+    assert D.read_cn_names(p) == {"11111111": "鱼油 ω-3"}

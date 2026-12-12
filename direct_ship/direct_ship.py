@@ -12,6 +12,8 @@
     WH/Stock → 客户仓库 → `ready` 确认够了 → 确认 SO → 验证出库 → 开票 → `check`。
   - 主单新加客户订单后跑 `stock`（ISSUES [直邮代发] E）：主单级缺口 = 主单剩余 − 客户仓库在手 − 在途调入；
     WH 可用（在手 − 他单待出库）够的部分出调拨导入表，余下出补货清单（近一个月最低净价供应商，无则回落历史最近一次）。
+  - 给客户的每日库存表（ISSUES [直邮代发] G）：剩余 = 主单下单 − 每日发货 SO 件数，**不读 Odoo 库存**，
+    内部没及时收货 / 调拨 / 出库都不体现；`so` 每次顺带出一份（含当天、哪怕还没导入 Odoo）。
     `so` / `ready` 按「所有未出库每日 SO 件数 − 客户仓库在手 − 在途调入」算缺口：WH 可用够的部分出调拨导入表，
     不够的列「先补收货」并带出该产品未完成的收货单。本工具对 Odoo **只读**。
 
@@ -21,6 +23,7 @@
     python3 -m direct_ship.direct_ship so <发货表.xlsx> --master S04209 [--date 2026-12-11]
     python3 -m direct_ship.direct_ship month 2026-12 --master S04209
     python3 -m direct_ship.direct_ship stock --master S04209       # 主单加了客户新订单后手动跑
+    python3 -m direct_ship.direct_ship report --master S04209 [--sheet 发货表.xlsx …]   # 给客户的库存表
     python3 -m direct_ship.direct_ship ready <SO号>
     python3 -m direct_ship.direct_ship check <SO号>
     python3 -m direct_ship.direct_ship ledger --master S04209
@@ -34,6 +37,7 @@
 1 输入 / 用法错误；2 护栏停下（不出表，原因打印在终端）。
 """
 import argparse
+import html
 import os
 import re
 import sys
@@ -80,6 +84,7 @@ PZN_HEADS = ("商品PNZ码", "商品PZN码", "PZN码", "PZN", "PNZ")
 QTY_HEADS = ("销售数量", "数量", "件数")
 PARCEL_HEADS = ("快递单号", "运单号", "物流单号")
 ORDER_HEADS = ("订单号",)
+CN_NAME_HEADS = ("商品名称匹配", "商品名称", "品名")
 WARN_FILL = PatternFill("solid", fgColor="FFF2CC")
 EPS = 1e-6
 
@@ -210,6 +215,38 @@ def read_shipments(path):
     if not qty:
         raise InputError("发货表里没有任何发货行")
     return qty, len(parcels), n
+
+
+def read_cn_names(path):
+    """发货表里的中文品名 → {pzn: 出现最多的那个名}。没有品名列就返回空。"""
+    wb = load_workbook(path, read_only=True, data_only=True)
+    rows = list(wb.worksheets[0].iter_rows(values_only=True))
+    for i, r in enumerate(rows[:10]):
+        c_pzn, c_nm = _find_col(r, PZN_HEADS), _find_col(r, CN_NAME_HEADS)
+        if c_pzn is not None and c_nm is not None:
+            cnt = defaultdict(lambda: defaultdict(int))
+            for x in rows[i + 1:]:
+                if c_pzn < len(x) and c_nm < len(x) and x[c_pzn] not in (None, "") and x[c_nm]:
+                    cnt[pzn8(x[c_pzn])][html.unescape(str(x[c_nm])).strip()] += 1
+            return {p: max(d, key=d.get) for p, d in cnt.items()}
+    return {}
+
+
+def names_path(master):
+    return os.path.join(ROOT, "output", "direct_ship", f"中文名_{master}.json")
+
+
+def update_names(master, sheets):
+    """把发货表里的中文品名并进本机对照（output/ 下，不进 git；客户的叫法属业务数据）。→ 合并后的对照。"""
+    import json
+    p = names_path(master)
+    cur = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
+    for sh in sheets:
+        cur.update(read_cn_names(sh))
+    if sheets:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        json.dump(cur, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1, sort_keys=True)
+    return cur
 
 
 # --------------------------------------------------------------------------
@@ -520,6 +557,69 @@ def gap_output(od, mso, batches, daily, extra, out, label, origin):
 
 
 # --------------------------------------------------------------------------
+# report：给客户的库存表（ISSUES [直邮代发] G）
+# --------------------------------------------------------------------------
+def customer_rows(batches, shipped, cn):
+    """纯计算。剩余 = 主单下单 − 已寄出（按产品）；只返回剩余 > 0 的，按 PZN 排。→ (行, 寄超了的产品)。"""
+    ordered, info = OrderedDict(), {}
+    for b in batches:
+        ordered[b["product_id"]] = ordered.get(b["product_id"], 0) + b["qty"]
+        info.setdefault(b["product_id"], b)
+    rows, over = [], []
+    for pid, q in ordered.items():
+        left = q - shipped.get(pid, 0)
+        b = info[pid]
+        if left < -EPS:
+            over.append(f"{b['pzn']} {b['code']}：寄出 {fmt_q(shipped[pid])} > 下单 {fmt_q(q)}")
+        if left > EPS:
+            pub = re.sub(r"^\s*\[[^\]]*\]\s*", "", b["name"]).strip()      # 去掉内部编码前缀「[xxx_PZN] 」
+            rows.append([b["pzn"], cn.get(b["pzn"], ""), pub, fmt_q(q), fmt_q(shipped.get(pid, 0)), fmt_q(left)])
+    return sorted(rows, key=lambda r: r[0]), over
+
+
+def write_customer_report(master, batches, daily, extra, as_of, out, cn):
+    shipped = consumed_by_product(daily)
+    for pid, q in (extra or {}).items():
+        shipped[pid] = shipped.get(pid, 0) + q
+    rows, over = customer_rows(batches, shipped, cn)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "库存"
+    ws.append([f"库存（截至 {as_of} 发货后）"])
+    ws["A1"].font = Font(bold=True, size=12)
+    ws.append(["PZN", "中文品名", "品名", "累计下单", "累计寄出", "剩余库存"])
+    for c in ws[2]:
+        c.font = Font(bold=True)
+    for r in rows:
+        ws.append(r)
+    ws.append(["合计", None, f"{len(rows)} 个产品", sum(r[3] for r in rows), sum(r[4] for r in rows),
+               sum(r[5] for r in rows)])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    for col, w in zip("ABCDEF", (11, 40, 46, 10, 10, 10)):
+        ws.column_dimensions[col].width = w
+    dest = unique_path(os.path.join(outdir_for(out), f"库存表_{as_of.replace('-', '')}.xlsx"))
+    wb.save(dest)
+    msg = [f"客户库存表：{len(rows)} 个产品有剩余，共 {fmt_q(sum(r[5] for r in rows))} 件（截至 {as_of}；只按下单 − 寄出，"
+           "不含任何内部库存状态）"]
+    miss = [r[0] for r in rows if not r[1]]
+    if miss:
+        msg.append(f"  {len(miss)} 个产品还没有中文名（没寄出过，发货表里没出现过）：{', '.join(miss)}")
+    msg += [f"⚠ （内部，别外发）{o}" for o in over]
+    return dest, msg
+
+
+def cmd_report(master, sheets, out):
+    od = connect()
+    _, batches = load_master(od, master)
+    daily, _, _ = load_children(od, master)
+    cn = update_names(master, sheets or [])
+    as_of = max((s["ship_date"] for s in daily), default=date.today().isoformat())
+    dest, msg = write_customer_report(master, batches, daily, None, as_of, out, cn)
+    return [dest], msg
+
+
+# --------------------------------------------------------------------------
 # stock：主单新单备货（ISSUES [直邮代发] E）
 # --------------------------------------------------------------------------
 def wh_usable(od, wh_loc, pids):
@@ -776,7 +876,9 @@ def cmd_so(path, master, ship_date, out):
         today[l["product"]] += l["qty"]
     gfiles, gmsg = gap_output(od, mso, batches, daily, dict(today), out, f"{name}",
                               f"{name} 调入 {mso['stock_loc_name'].split('/')[0]}")
-    return [dest] + gfiles, msg + ["—— 库存 ——"] + gmsg
+    cn = update_names(master, [path])
+    rdest, rmsg = write_customer_report(master, batches, daily, dict(today), ship_date.isoformat(), out, cn)
+    return [dest] + gfiles + [rdest], msg + ["—— 库存 ——"] + gmsg + ["—— 给客户 ——"] + rmsg
 
 
 # --------------------------------------------------------------------------
@@ -1079,6 +1181,8 @@ def main(argv=None):
     a.add_argument("--date", help="发货日 YYYY-MM-DD（默认今天）")
     b = sub.add_parser("month", help="当月每日 SO 的包裹数 → 月度包裹费 SO 导入表")
     b.add_argument("month", help="YYYY-MM")
+    rp = sub.add_parser("report", help="给客户的库存表：剩余 = 主单下单 − 每日发货 SO 件数（不含内部库存状态）")
+    rp.add_argument("--sheet", nargs="*", default=[], help="发货表（可多份），只用来补中文品名对照")
     st = sub.add_parser("stock", help="主单加了客户新订单后：缺口 → 调拨导入表（WH 够）+ 补货清单（近一月最低价供应商）")
     r = sub.add_parser("ready", help="确认前只读查：客户仓库够不够这张每日 SO；有缺口顺带出调拨导入表")
     r.add_argument("so", help="每日 SO 号，如 LX20261211-47")
@@ -1086,7 +1190,7 @@ def main(argv=None):
     c = sub.add_parser("check", help="只读核对一张每日 / 月度 SO：已确认、出库、开票都对")
     c.add_argument("so", help="SO 号，如 S04215")
     d = sub.add_parser("ledger", help="结余台账：主单 − 每日 SO = 应剩，对仓库在手；每日 SO 与包裹费状态")
-    for p in (a, b, d, st):
+    for p in (a, b, d, st, rp):
         p.add_argument("--master", required=True, help="主单号，如 S04209")
         p.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
     args = ap.parse_args(argv)
@@ -1100,6 +1204,8 @@ def main(argv=None):
             files, lines = cmd_so(args.shipments, args.master, d_, args.out)
         elif args.cmd == "month":
             files, lines = cmd_month(args.month, args.master, args.out)
+        elif args.cmd == "report":
+            files, lines = cmd_report(args.master, args.sheet, args.out)
         elif args.cmd == "stock":
             files, lines = cmd_stock(args.master, args.out)
         elif args.cmd == "ready":
