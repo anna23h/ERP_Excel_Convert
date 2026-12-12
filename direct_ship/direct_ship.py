@@ -8,13 +8,17 @@
   - 包裹费**一月一结**：每月一张服务 SO，Packing Fee × 当月包裹数；当月包裹超过阈值 → 整月全部按低价，
     否则按基础价。阈值与两档单价是商业条款，写在 config.py（已 gitignore）的 DIRECT_SHIP_PACKING。
     每日 SO 上不再有 Packing 行。
-  - 用户在 Odoo 只做「导入 → 确认 → 验证出库 → 开票」。本工具对 Odoo **只读**。
+  - 实物常常先寄走、系统后补收货（ISSUES [直邮代发] D）。每日顺序：补收货进 WH（录真实批次）→ 导入调拨
+    WH/Stock → 客户仓库 → `ready` 确认够了 → 确认 SO → 验证出库 → 开票 → `check`。
+    `so` / `ready` 按「所有未出库每日 SO 件数 − 客户仓库在手 − 在途调入」算缺口：WH 可用够的部分出调拨导入表，
+    不够的列「先补收货」并带出该产品未完成的收货单。本工具对 Odoo **只读**。
 
 公开库：代码里不写客户名。客户 / 仓库 / 价格表 / 财政位置 / 税都从主单读，主单号由参数给。
 
 用法：
     python3 -m direct_ship.direct_ship so <发货表.xlsx> --master S04209 [--date 2026-12-11]
     python3 -m direct_ship.direct_ship month 2026-12 --master S04209
+    python3 -m direct_ship.direct_ship ready <SO号>
     python3 -m direct_ship.direct_ship check <SO号>
     python3 -m direct_ship.direct_ship ledger --master S04209
 
@@ -46,6 +50,11 @@ from openpyxl.styles import Font, PatternFill  # noqa: E402
 from common.xlsx import unique_path  # noqa: E402
 
 PACKING_CODE = "Service_Packing"
+SOURCE_WH_CODE = "WH"      # 调拨来源仓库（主仓）；客户仓库取主单的仓库
+PICK_COLS = ["picking_type_id/.id", "location_id/.id", "location_dest_id/.id", "immediate_transfer", "origin",
+             "move_ids_without_package/product_id/.id", "move_ids_without_package/name",
+             "move_ids_without_package/product_uom_qty", "move_ids_without_package/product_uom/.id",
+             "move_ids_without_package/location_id/.id", "move_ids_without_package/location_dest_id/.id"]
 #: 包裹费阶梯（2026-12-12 用户定）在 config.py：
 #:   DIRECT_SHIP_PACKING = {"tier": <单数阈值>, "high_volume": <超过阈值时整月单价>, "base": <基础单价>}
 #: 公开库不写价格；只有 month 子命令要用，缺了就停下。
@@ -357,6 +366,155 @@ def packing_product(od, fp_id):
 
 
 # --------------------------------------------------------------------------
+# 缺口 / 调拨（ISSUES [直邮代发] D）
+# --------------------------------------------------------------------------
+def undelivered(daily):
+    """每日 SO（未取消）还没交付的量 → [(排序键, so 名, {product_id: qty})]，按发货日先后。"""
+    out = []
+    for s in daily:
+        need = defaultdict(float)
+        for l in s["lines"]:
+            left = l["product_uom_qty"] - l["qty_delivered"]
+            if left > EPS:
+                need[_id(l["product_id"])] += left
+        if need:
+            out.append(((s["ship_date"], s["id"]), s["name"], dict(need)))
+    return sorted(out)
+
+
+def gap_rows(need, onhand, incoming, wh_free):
+    """纯计算。need: 总需求 {pid: qty}；→ 每个有缺口的产品 dict(pid, need, onhand, incoming, gap, move, short)。
+
+    缺口 = 需求 − 客户仓库在手 − 在途调入；调拨量 = min(缺口, WH 可用)；剩下的要先补收货。
+    """
+    out = []
+    for pid in need:
+        gap = need[pid] - onhand.get(pid, 0) - incoming.get(pid, 0)
+        if gap <= EPS:
+            continue
+        mv = min(gap, max(wh_free.get(pid, 0), 0))
+        out.append(dict(pid=pid, need=need[pid], onhand=onhand.get(pid, 0), incoming=incoming.get(pid, 0),
+                        gap=gap, move=mv, short=gap - mv))
+    return out
+
+
+def source_wh(od):
+    w = od.execute("stock.warehouse", "search_read", [[["code", "=", SOURCE_WH_CODE]]],
+                   {"fields": ["lot_stock_id", "int_type_id"]})
+    if len(w) != 1:
+        raise StopError(f"Odoo 里按代码 {SOURCE_WH_CODE} 找到 {len(w)} 个仓库")
+    return _id(w[0]["lot_stock_id"]), _id(w[0]["int_type_id"])
+
+
+def incoming_to(od, loc_id):
+    """未完成（非 done / cancel）的、目的地在客户仓库里的移动 → {pid: 未完成量}（防重复调拨）。"""
+    mv = od.search_read_all("stock.move", [["location_dest_id", "child_of", loc_id],
+                                           ["state", "not in", ["done", "cancel"]]],   # 含刚导入的草稿调拨
+                            ["product_id", "product_uom_qty", "quantity_done", "picking_id", "location_id"])
+    inc, picks = defaultdict(float), defaultdict(set)
+    for m in mv:
+        inc[_id(m["product_id"])] += m["product_uom_qty"] - m["quantity_done"]
+        if m["picking_id"]:
+            picks[_id(m["product_id"])].add(m["picking_id"][1])
+    return dict(inc), picks
+
+
+def open_receipts(od, pids):
+    """这些产品未完成的收货单 → {pid: ["WH/IN/… (P…)"]}（提示先补收货）。"""
+    if not pids:
+        return {}
+    mv = od.search_read_all("stock.move", [["product_id", "in", sorted(pids)], ["picking_code", "=", "incoming"],
+                                           ["state", "not in", ["done", "cancel"]]],
+                            ["product_id", "picking_id", "origin", "product_uom_qty"])
+    out = defaultdict(list)
+    for m in mv:
+        out[_id(m["product_id"])].append(f"{(m['picking_id'] or [0, '-'])[1]}（{m['origin'] or '-'}，{fmt_q(m['product_uom_qty'])}）")
+    return dict(out)
+
+
+def gap_plan(od, mso, batches, daily, extra=None):
+    """→ (缺口行, 调拨行, 提示)。extra = 今天还没导入的件数 {pid: qty}。"""
+    need = defaultdict(float)
+    for _, _, d in undelivered(daily):
+        for pid, q in d.items():
+            need[pid] += q
+    for pid, q in (extra or {}).items():
+        need[pid] += q
+    onhand, _ = stock_available(od, mso["stock_loc"])
+    incoming, inc_picks = incoming_to(od, mso["stock_loc"])
+    wh_loc, int_type = source_wh(od)
+    _, wh_free = stock_available(od, wh_loc)
+    rows = gap_rows(dict(need), onhand, incoming, wh_free)
+    info = {b["product_id"]: b for b in batches}
+    rec = open_receipts(od, {r["pid"] for r in rows})
+    warns, moves = [], []
+    for r in rows:
+        b = info.get(r["pid"], {})
+        r["pzn"], r["code"], r["name"] = b.get("pzn", ""), b.get("code", ""), b.get("name", "").strip()
+        r["receipts"] = rec.get(r["pid"], [])
+        if r["move"] > EPS:
+            moves.append(r)
+        if r["short"] > EPS:
+            warns.append(f"先补收货：{r['pzn']} {r['code']} 还差 {fmt_q(r['short'])} 件，WH 可用也不够"
+                         + (f"；未完成收货单 {', '.join(r['receipts'])}" if r["receipts"] else "；没有未完成的收货单（PO 建了吗？）"))
+        elif r["move"] > EPS and r["receipts"]:
+            warns.append(f"{r['pzn']} {r['code']}：调拨 {fmt_q(r['move'])} 件会从 WH 现有账面库存出；该产品还有未完成收货单 "
+                         f"{', '.join(r['receipts'])}——若实际寄出的是这批到货，先收货再验证调拨（批次 / 效期才对）")
+    for pid, ps in inc_picks.items():
+        if pid in need:
+            warns.append(f"{info.get(pid, {}).get('code', pid)}：已有未完成的调入 {', '.join(sorted(ps))}，已算进在途，别重复导入")
+    return rows, moves, warns, (wh_loc, int_type)
+
+
+def write_transfer(path, moves, src, dest_loc, int_type, origin, rows):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "stock.picking"
+    ws.append(PICK_COLS)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for k, m in enumerate(moves):
+        head = [int_type, src, dest_loc, False, origin] if k == 0 else [None] * 5
+        ws.append(head + [m["pid"], m["name"], fmt_q(m["move"]), m["uom"], src, dest_loc])
+    for i, w in enumerate((12, 10, 12, 12, 34, 14, 44, 10, 10, 10, 10)):
+        ws.column_dimensions[chr(65 + i)].width = w
+    chk = wb.create_sheet("缺口")
+    heads = ["PZN", "品名", "未出库需求", "客户仓库在手", "在途调入", "缺口", "本表调拨", "先补收货", "未完成收货单"]
+    chk.append(heads)
+    for c in chk[1]:
+        c.font = Font(bold=True)
+    for r in rows:
+        chk.append([r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["onhand"]), fmt_q(r["incoming"]), fmt_q(r["gap"]),
+                    fmt_q(r["move"]), fmt_q(r["short"]) or None, "; ".join(r["receipts"])])
+        if r["short"] > EPS or r["receipts"]:
+            for c in chk[chk.max_row]:
+                c.fill = WARN_FILL
+    for i, w in enumerate((11, 44, 11, 12, 10, 8, 10, 10, 50)):
+        chk.column_dimensions[chr(65 + i)].width = w
+    wb.save(path)
+
+
+def gap_output(od, mso, batches, daily, extra, out, label, origin):
+    """算缺口；有可调的就出调拨导入表。→ (文件列表, 消息行)。"""
+    rows, moves, warns, (wh_loc, int_type) = gap_plan(od, mso, batches, daily, extra)
+    files, msg = [], []
+    if moves:
+        uoms = {b["product_id"]: b["uom"] for b in batches}
+        for m in moves:
+            m["uom"] = uoms.get(m["pid"])
+        dest = unique_path(os.path.join(outdir_for(out), f"直邮调拨_{label}.xlsx"))
+        write_transfer(dest, moves, wh_loc, mso["stock_loc"], int_type, origin, rows)
+        files.append(dest)
+        msg.append(f"调拨导入表 {len(moves)} 行 / {fmt_q(sum(m['move'] for m in moves))} 件（WH/Stock → "
+                   f"{mso['stock_loc_name']}，在 Internal Transfers 导入 → 检查可用量 → 验证）")
+    elif rows:
+        msg.append("有缺口但 WH 也没有可调的货，没出调拨表")
+    else:
+        msg.append(f"{mso['stock_loc_name']} 在手 + 在途已够所有未出库的每日 SO，不用调拨")
+    return files, msg + [f"⚠ {w}" for w in warns]
+
+
+# --------------------------------------------------------------------------
 # 导入表
 # --------------------------------------------------------------------------
 def head_values(master_so, ref, name):
@@ -429,9 +587,7 @@ def plan_daily(ship_qty, batches, consumed, avail):
                          "先在主单补下单行再跑")
             continue
         a = avail.get(pid, 0)
-        flag = f"仓库可用 {fmt_q(a)} < 今天 {q}，验证出库前先调货" if a + EPS < q else ""
-        if flag:
-            warns.append(f"PZN {pzn} {taken[0][0]['code']}：{flag}")
+        flag = ""          # 库存够不够看缺口计划（gap_plan），它把未出库的前几天也算进去
         if len(taken) > 1:
             warns.append(f"PZN {pzn} {taken[0][0]['code']}：跨批拆成 {len(taken)} 行 "
                          + " + ".join(f"{fmt_q(t)}×{b['price']:.2f}" for b, t in taken))
@@ -475,7 +631,12 @@ def cmd_so(path, master, ship_date, out):
            f"{len(ship_qty)} 个产品 {pieces} 件、{parcels} 个包裹；导入表 {len(lines)} 行，未税合计 {total:.2f}",
            "包裹费不在每日 SO 上，月底跑 month 出当月包裹费 SO。"]
     msg += [f"⚠ {w}" for w in warns]
-    return [dest], msg
+    today = defaultdict(float)
+    for l in lines:
+        today[l["product"]] += l["qty"]
+    gfiles, gmsg = gap_output(od, mso, batches, daily, dict(today), out, f"{name}",
+                              f"{name} 调入 {mso['stock_loc_name'].split('/')[0]}")
+    return [dest] + gfiles, msg + ["—— 库存 ——"] + gmsg
 
 
 # --------------------------------------------------------------------------
@@ -522,6 +683,56 @@ def cmd_month(ym, master, out):
            f"{ym}：{len(days)} 天 {parcels} 个包裹 × {price:.2f}（{rule}）= {parcels * price:.2f}"]
     msg += [f"⚠ {w}" for w in warns]
     return [dest], msg
+
+
+# --------------------------------------------------------------------------
+# ready
+# --------------------------------------------------------------------------
+def ready_status(pending, name, onhand):
+    """纯计算。pending: undelivered() 的结果；按发货日先后分配客户仓库在手，看 name 这张单够不够。
+
+    → (还差 {pid: qty}, 该单是否在 pending 里)。
+    """
+    left = dict(onhand)
+    for _, so_name, need in pending:
+        short = {}
+        for pid, q in need.items():
+            have = left.get(pid, 0)
+            if so_name == name and have + EPS < q:
+                short[pid] = q - max(have, 0)
+            left[pid] = have - q
+        if so_name == name:
+            return short, True
+    return {}, False
+
+
+def cmd_ready(name, out):
+    od = connect()
+    so = od.execute("sale.order", "search_read", [[["name", "=", name]]], {"fields": ["client_order_ref", "state"]})
+    if len(so) != 1:
+        raise InputError(f"Odoo 里找不到 SO {name}")
+    m = DAILY_RE.match(so[0]["client_order_ref"] or "")
+    if not m:
+        raise StopError(f"{name} 不是每日发货 SO（Customer Reference「{so[0]['client_order_ref'] or ''}」）")
+    master = m[1]
+    mso, batches = load_master(od, master)
+    daily, _, _ = load_children(od, master)
+    pending = undelivered(daily)
+    onhand, _ = stock_available(od, mso["stock_loc"])
+    short, found = ready_status(pending, name, onhand)
+    code_of = {b["product_id"]: f"{b['pzn']} {b['code']}" for b in batches}
+    if not found:
+        msg = [f"{name}（{so[0]['state']}）没有未交付的量，不需要 ready"]
+        return [], msg
+    earlier = [n for k, n, _ in pending if n != name and (k < next(k2 for k2, n2, _ in pending if n2 == name))]
+    msg = [f"{name}（{so[0]['state']}）" + (f"；排在它前面还没出库的每日 SO：{', '.join(earlier)}" if earlier else "")]
+    if short:
+        msg += [f"⚠ 还差：{code_of.get(pid, pid)} {fmt_q(q)} 件" for pid, q in short.items()]
+    else:
+        msg.append(f"✓ {mso['stock_loc_name']} 在手够这张单（已先扣掉排在前面的单），可以确认 → 验证出库")
+    gfiles, gmsg = gap_output(od, mso, batches, daily, None, out, f"{name}_补",
+                              f"{name} 补调入 {mso['stock_loc_name'].split('/')[0]}")
+    return gfiles, msg + ["—— 全部未出库每日 SO 的库存 ——"] + gmsg
 
 
 # --------------------------------------------------------------------------
@@ -728,6 +939,9 @@ def main(argv=None):
     a.add_argument("--date", help="发货日 YYYY-MM-DD（默认今天）")
     b = sub.add_parser("month", help="当月每日 SO 的包裹数 → 月度包裹费 SO 导入表")
     b.add_argument("month", help="YYYY-MM")
+    r = sub.add_parser("ready", help="确认前只读查：客户仓库够不够这张每日 SO；有缺口顺带出调拨导入表")
+    r.add_argument("so", help="每日 SO 号，如 LX20261211-47")
+    r.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
     c = sub.add_parser("check", help="只读核对一张每日 / 月度 SO：已确认、出库、开票都对")
     c.add_argument("so", help="SO 号，如 S04215")
     d = sub.add_parser("ledger", help="结余台账：主单 − 每日 SO = 应剩，对仓库在手；每日 SO 与包裹费状态")
@@ -745,6 +959,8 @@ def main(argv=None):
             files, lines = cmd_so(args.shipments, args.master, d_, args.out)
         elif args.cmd == "month":
             files, lines = cmd_month(args.month, args.master, args.out)
+        elif args.cmd == "ready":
+            files, lines = cmd_ready(args.so, args.out)
         elif args.cmd == "check":
             files, lines, code = cmd_check(args.so)
         else:

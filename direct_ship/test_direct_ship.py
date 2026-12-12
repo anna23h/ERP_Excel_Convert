@@ -59,8 +59,8 @@ def test_plan_daily_splits_across_batches_and_warns():
     lines, rows, stops, warns = D.plan_daily({"11111111": 37, "33333333": 1}, bs, {}, {10: 43, 11: 0})
     assert stops == []
     assert [(l["qty"], l["price"]) for l in lines] == [(6, 10.0), (31, 12.0), (1, 7.0)]
-    assert any("跨批" in w for w in warns) and any("可用 0" in w for w in warns)
-    assert rows[-1][-1]                     # 缺货行带提示
+    assert any("跨批" in w for w in warns)
+    assert not any("可用" in w for w in warns)   # 库存够不够改由 gap_plan 判断（[直邮代发] D）
 
 
 def test_plan_daily_stops_on_unknown_or_exceeding():
@@ -118,3 +118,27 @@ def test_custom_so_names():
     for n in ("S04209", "LX20261211-47", "LX202612-PACK"):
         assert PC.SO_RE.match(n)
     assert not PC.SO_RE.match("INV/2026/11/0069")
+
+
+def test_gap_rows_moves_what_wh_has_and_lists_rest():
+    rows = D.gap_rows({10: 74, 11: 5, 12: 3}, onhand={10: 43, 11: 5, 12: 0}, incoming={12: 1}, wh_free={10: 20})
+    by = {r["pid"]: r for r in rows}
+    assert set(by) == {10, 12}                       # 11 在手够
+    assert (by[10]["gap"], by[10]["move"], by[10]["short"]) == (31, 20, 11)
+    assert (by[12]["gap"], by[12]["move"], by[12]["short"]) == (2, 0, 2)   # 在途 1 已抵扣
+
+
+def test_undelivered_and_ready_status_respect_ship_date_order():
+    daily = [
+        dict(id=2, name="LX20261212-5", ship_date="2026-12-12",
+             lines=[dict(product_id=[10, "x"], product_uom_qty=5, qty_delivered=0)]),
+        dict(id=1, name="LX20261211-47", ship_date="2026-12-11",
+             lines=[dict(product_id=[10, "x"], product_uom_qty=37, qty_delivered=0),
+                    dict(product_id=[11, "y"], product_uom_qty=2, qty_delivered=2)]),
+    ]
+    pend = D.undelivered(daily)
+    assert [n for _, n, _ in pend] == ["LX20261211-47", "LX20261212-5"]
+    assert pend[0][2] == {10: 37}                    # 已交付完的行不算
+    assert D.ready_status(pend, "LX20261211-47", {10: 40}) == ({}, True)
+    assert D.ready_status(pend, "LX20261212-5", {10: 40}) == ({10: 2}, True)   # 前一天先占 37
+    assert D.ready_status(pend, "LX99999999-1", {10: 40}) == ({}, False)
