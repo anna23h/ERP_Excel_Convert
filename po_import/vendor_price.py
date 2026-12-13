@@ -175,7 +175,7 @@ def group_items(lines, tmpl_of, archived=()):
 def odoo_fetch(po_xmlid, product_ids):
     """Odoo 只读 → (供应商 ids 元组(PO 供应商 + 其所属公司), 新行写的供应商 id, 供应商名, {产品 id: 模板 id},
     supplierinfo 行, 已归档模板 id 集合)。"""
-    from po_import.po_from_pdf import _odoo
+    from common.odoo_query import connect as _odoo
     od = _odoo()
     mod, name = po_xmlid.split(".", 1)
     x = od.execute("ir.model.data", "search_read", [[["model", "=", "purchase.order"], ["module", "=", mod],

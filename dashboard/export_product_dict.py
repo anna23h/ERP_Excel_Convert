@@ -53,7 +53,7 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from odoo_api.odoo_client import Odoo, m2o_id  # noqa: E402
-from reorder.reorder_helper import norm_pzn as _norm_pzn  # noqa: E402
+from common.pzn import norm_pzn as _norm_pzn  # noqa: E402
 
 CJK = re.compile(r"[一-鿿]")
 
@@ -96,7 +96,7 @@ def _clean_key(s):
 
 
 def norm_pzn(v):
-    """PZN 归一。**复用 `reorder/reorder_helper.norm_pzn`**——那边已经处理过
+    """PZN 归一。**复用 `common.pzn.norm_pzn`**（原 reorder_helper.norm_pzn）——那边已经处理过
     `前缀_PZN(x件装)` / 显式 `PZN-` / 整格 7~8 位数字三种形态并补零到 8 位，
     没必要在这里另写一套（两套归一规则迟早会漂）。
     差别只有一处：先去零宽字符，否则 `norm_pzn` 里的 `fullmatch` 会被隐形字符打掉。

@@ -54,6 +54,7 @@ for _stream in (sys.stdout, sys.stderr):
 from openpyxl import Workbook, load_workbook  # noqa: E402
 from openpyxl.styles import Font, PatternFill  # noqa: E402
 
+from common.errors import StopError  # noqa: E402
 from common.xlsx import unique_path  # noqa: E402
 
 PACKING_CODE = "Service_Packing"
@@ -90,10 +91,6 @@ EPS = 1e-6
 
 
 class InputError(Exception):
-    pass
-
-
-class StopError(Exception):
     pass
 
 

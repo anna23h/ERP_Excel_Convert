@@ -50,12 +50,16 @@ from common.po import _po_base_sku  # noqa: E402
 from common.vendor import is_noise_vendor  # noqa: E402
 from common.xlsx import style_sheet, unique_path, write_df  # noqa: E402
 from odoo_api.odoo_client import Odoo, OdooError, m2o_id, m2o_name  # noqa: E402
-from odoo_api.stock_report import (pull_in_transit, pull_qty_available,  # noqa: E402
-                                   read_violations, resolve_excluded_vendors, say)
+from odoo_api.stock_report import read_violations  # noqa: E402
+from common.kits import explode, roll_sales  # noqa: E402,F401  转发：原定义已移到 common（ISSUES [整理] B）
+from common.log import say  # noqa: E402
+from common.odoo_query import (SOLD_STATES, RETAIL_PREFIXES, pull_codes, pull_in_transit,  # noqa: E402,F401
+                               pull_kit_map, pull_qty_available, prefix_domain,
+                               resolve_excluded_vendors)
+from common.tax import ensure_taxes, unit_net  # noqa: E402
 
-SOLD_STATES = ["sale", "done"]
 PO_STATES = ["purchase", "done"]
-PREFIXES = ("VO", "GW")
+PREFIXES = RETAIL_PREFIXES
 RECENT_DAYS = 28                 # 近 4 周（基数、趋势）
 LAST_DAYS = 7                    # 近 7 天（下降判定）
 
@@ -71,20 +75,6 @@ COL_LOW_LAST = "近期该家最近净价"        # 该家窗口内最近一次�
 # --------------------------------------------------------------------------
 # 纯计算（不连 Odoo，单测覆盖）
 # --------------------------------------------------------------------------
-def explode(pid, kit_map):
-    """产品 → [(基础品 id, 系数)]。非套件返回 [(pid, 1.0)]。"""
-    return kit_map.get(pid) or [(pid, 1.0)]
-
-
-def roll_sales(rows, kit_map):
-    """sale.report 按 (product, week) 的行 [(pid, 周标签, 件数)] → {基础品: {周标签: 件数}}。"""
-    out = defaultdict(lambda: defaultdict(float))
-    for pid, wk, q in rows:
-        for base, k in explode(pid, kit_map):
-            out[base][wk] += (q or 0) * k
-    return out
-
-
 def sales_stats(weeks_qty, recent_qty, n_days, recent_days=RECENT_DAYS):
     """单个基础品 → dict(销量, 峰值周销量, 有销周数, 周均销量, 近4周周均, 趋势)。
 
@@ -297,42 +287,6 @@ def quote_vendors(df):
 # --------------------------------------------------------------------------
 # Odoo 拉数
 # --------------------------------------------------------------------------
-def prefix_domain(prefixes=PREFIXES):
-    """订单号前缀（OR）。`=like` 才是前缀匹配；`like` 会自动包成 %…% 变子串。"""
-    terms = [("name", "=like", f"{p}%") for p in prefixes]
-    return ["|"] * (len(terms) - 1) + terms
-
-
-def pull_kit_map(od):
-    """phantom BoM → {套件 product id: [(组件 product id, 系数)]}，系数 = 组件数量 ÷ BoM 产出数量。
-
-    BoM 挂在模板上（product_id 为空）时，模板下所有变体都按它折；挂在具体变体上则只管那个变体。
-    """
-    boms = od.search_read_all("mrp.bom", [("type", "=", "phantom")],
-                              ["product_tmpl_id", "product_id", "product_qty"])
-    if not boms:
-        return {}
-    lines = od.search_read_all("mrp.bom.line", [("bom_id", "in", [b["id"] for b in boms])],
-                               ["bom_id", "product_id", "product_qty"])
-    comps = defaultdict(list)
-    for l in lines:
-        comps[m2o_id(l["bom_id"])].append((m2o_id(l["product_id"]), l["product_qty"] or 0))
-    tmpls = sorted({m2o_id(b["product_tmpl_id"]) for b in boms if not b.get("product_id")})
-    by_tmpl = defaultdict(list)
-    for p in (od.search_read_all("product.product", [("product_tmpl_id", "in", tmpls)],
-                                 ["product_tmpl_id"]) if tmpls else []):
-        by_tmpl[m2o_id(p["product_tmpl_id"])].append(p["id"])
-    out = {}
-    for b in sorted(boms, key=lambda b: b["id"]):        # 同一产品多条 BoM：取 id 最小那条（Odoo 默认顺序）
-        targets = [m2o_id(b["product_id"])] if b.get("product_id") else by_tmpl[m2o_id(b["product_tmpl_id"])]
-        per = b["product_qty"] or 1
-        for t in targets:
-            if t not in out and comps[b["id"]]:
-                out[t] = [(c, q / per) for c, q in comps[b["id"]]]
-    say(f"  组合装: {len(boms)} 条 phantom BoM → {len(out)} 个套件产品按 BoM 折回基础品")
-    return out
-
-
 def pull_retail_sales(od, since, until, recent_since, last_since):
     """VO/GW 零售销量 → ([(pid, 周, 件)], {pid: 近 4 周件数}, {pid: 近 7 天件数})。"""
     dom = [("date", ">=", since), ("date", "<=", until), ("state", "in", SOLD_STATES)] + prefix_domain()
@@ -356,7 +310,6 @@ def pull_purchases(od, since, until, exclude_ids, kit_map):
     数量按产品计量单位（product_uom_qty，没有则 product_qty）；净价按 price_check 口径去税，
     再折到产品计量单位（× product_qty ÷ product_uom_qty），套件采购再 ÷ BoM 系数折到基础品单件。
     """
-    from procure.price_check import ensure_taxes, unit_net
     have = od.fields_of("purchase.order.line")
     uq = "product_uom_qty" if "product_uom_qty" in have else "product_qty"
     fields = ["product_id", "partner_id", "product_qty", uq, "price_unit", "taxes_id", "date_order", "order_id"]
@@ -384,15 +337,6 @@ def pull_purchases(od, since, until, exclude_ids, kit_map):
             out[base].append({"date": r["date_order"], "vendor": vendor.strip(), "qty": qty_u * k,
                               "net": net / k if k else net, "po": m2o_name(r.get("order_id")) or ""})
     say(f"  采购行: {len(rows)} 行（剔除噪声供应商 {n_noise} 行）→ {len(out)} 个基础品有采购记录")
-    return out
-
-
-def pull_codes(od, pids):
-    out = {}
-    ids = sorted(pids)
-    for i in range(0, len(ids), 1000):
-        for r in od.execute("product.product", "read", [ids[i:i + 1000], ["default_code", "name"]]):
-            out[r["id"]] = {"code": (r.get("default_code") or "").strip(), "name": (r.get("name") or "").strip()}
     return out
 
 

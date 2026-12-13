@@ -45,7 +45,7 @@ from odoo_api.restock import (COL_LOW_VENDOR, COL_QUOTE_VENDOR, COL_SUGGEST,  # 
                               MAIN_SHEET, quote_rows, rfq_vendors)
 from po_import.po_from_pdf import (TAX_FULL, TAX_REDUCED, blank_reason,  # noqa: E402
                                    odoo_po_status, read_template)
-from so_import.so_from_pdf import StopError  # noqa: E402
+from common.errors import StopError  # noqa: E402
 
 STALE_DAYS = 7
 
@@ -105,7 +105,7 @@ def tax_of(names):
 
 def odoo_products(pids):
     """Odoo 只读：产品 id → dict(xmlid, code, taxes 名称元组)。"""
-    from po_import.po_from_pdf import _odoo
+    from common.odoo_query import connect as _odoo
     od = _odoo()
     prods = od.execute("product.product", "read", [sorted(pids)],
                        {"fields": ["default_code", "supplier_taxes_id"]})

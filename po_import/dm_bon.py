@@ -231,7 +231,7 @@ def match_names(lines, mapping):
 
 def odoo_products(xmlids):
     """Odoo 只读：外部 ID → (品名, Internal Reference, active, 默认进项税名称元组, 数据库 ID, PZN)。查不到的不在结果里。"""
-    from po_import.po_from_pdf import _odoo
+    from common.odoo_query import connect as _odoo
     od = _odoo()
     pairs = [x.split(".", 1) for x in xmlids if "." in x]
     recs = od.execute("ir.model.data", "search_read",

@@ -42,6 +42,7 @@ from openpyxl.utils import get_column_letter
 from common.vendor import is_noise_vendor
 from common.xlsx import style_sheet, unique_path
 from odoo_api.odoo_client import Odoo, OdooError, m2o_id, m2o_name
+from common.tax import ensure_taxes, unit_net  # noqa: F401  转发：原定义已移到 common（ISSUES [整理] B）
 
 #: S 序号单 + 直邮代发自定义单号 LXYYYYMMDD-N / LXYYYYMM-PACK（ISSUES [直邮代发] C）
 SO_RE = re.compile(r"^(S\d+|LX\d{8}-\d+|LX\d{6}-PACK)$")
@@ -71,25 +72,6 @@ def pzn_of(prod):
         return p
     m = PZN_TAIL.search(prod.get("default_code") or "")
     return m.group(1) if m else (prod.get("default_code") or "")
-
-
-def unit_net(price_unit, discount, tax_ids, taxes, subtotal=None, qty=None):
-    """单行 → 去税净单价。
-
-    按单价算（price_unit × (1 − 折扣) ÷ (1 + 含税税率之和)），**不用 price_subtotal ÷ 数量**：
-    后者在行级先四舍五入到分，同一个单价在 192 件和 40 件上除出来会差 0.01，
-    SO 与发票数量不同就满表假 ⚠（2026-11-06 第一版实测）。
-    税里有非百分比类型（固定金额等）时公式不成立，退回 subtotal ÷ qty。
-    """
-    base = (price_unit or 0.0) * (1 - (discount or 0.0) / 100)
-    rate = 0.0
-    for t in tax_ids:
-        tx = taxes.get(t)
-        if tx is None or tx.get("amount_type", "percent") != "percent":
-            return subtotal / qty if qty else base
-        if tx["price_include"]:
-            rate += tx["amount"] / 100
-    return base / (1 + rate)
 
 
 def tax_label(tax_ids, taxes):
@@ -261,15 +243,6 @@ def build_invoice(od, inv, taxes, since=None):
             f"{inv['name']}：产品行净额合计 {total:.2f} ≠ 发票不含税金额 {inv['amount_untaxed']:.2f}。"
             f"不带产品的金额行：{detail}。比出来的合计不可信，先查明再跑。")
     return rows
-
-
-def ensure_taxes(od, taxes, ids):
-    """把 ids 里还没读过的税读进 taxes（就地）。税率与含不含税一律现查，不硬编码。"""
-    need = sorted({t for t in ids if t not in taxes})
-    if not need:
-        return
-    for t in od.execute("account.tax", "read", [need, ["name", "amount", "amount_type", "price_include"]]):
-        taxes[t["id"]] = {"label": f"{t['amount']:g}%", **t}
 
 
 # --------------------------------------------------------------------------

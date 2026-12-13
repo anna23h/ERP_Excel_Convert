@@ -154,7 +154,7 @@ def test_assemble_kits_and_order(tmp_path, kits):
 def test_load_kits_missing(tmp_path, monkeypatch):
     with pytest.raises(R.InputError, match="不存在"):
         R.load_kits(str(tmp_path / "nope.csv"))
-    monkeypatch.setattr(R.SD, "find_kits_file", lambda dirs=None: None)
+    monkeypatch.setattr(R.KF, "find_kits_file", lambda dirs=None: None)
     with pytest.raises(R.InputError, match="找不到"):
         R.load_kits()
     assert R.load_kits(required=False)[0] == {}
@@ -295,7 +295,7 @@ def test_po_full_flow(tmp_path, kits):
 
 
 def test_po_extra_by_sku_and_by_sheet_pzn(tmp_path, kits, monkeypatch):
-    monkeypatch.setattr(R.SD, "find_kits_file", lambda dirs=None: None)
+    monkeypatch.setattr(R.KF, "find_kits_file", lambda dirs=None: None)
     def edit(ws, i):
         _fill_ok(ws, i, extra_pzn="1599 4609")             # 同一点货表里的产品 → 认得出（只比数字）
     sheet = _fill(_make_sheet(tmp_path, kits), tmp_path / "f.xlsx", edit)

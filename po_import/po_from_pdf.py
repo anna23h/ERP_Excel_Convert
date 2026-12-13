@@ -69,7 +69,10 @@ from openpyxl import load_workbook
 
 from common.xlsx import unique_path
 from common.po import _po_base_sku
-from so_import.so_from_pdf import StopError, apply_exclude, de_num, pzn8, read_pdf
+from common.errors import StopError
+from common.odoo_query import connect as _odoo
+from common.pdfdoc import apply_exclude, de_num, read_pdf
+from common.pzn import pzn8
 
 HEAD_COLS = ("ID", "Order Reference", "Vendor")
 COL_VREF = "Vendor Reference"
@@ -389,11 +392,6 @@ def match(lines, candidates, pick):
         else:
             problems.append((l, base))
     return problems
-
-
-def _odoo():
-    from odoo_api.odoo_client import Odoo
-    return Odoo.connect(context={"active_test": False}, verbose=False)
 
 
 def odoo_candidates(pzns):

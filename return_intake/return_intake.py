@@ -41,10 +41,8 @@ from openpyxl.worksheet.datavalidation import DataValidation  # noqa: E402
 
 from common.xlsx import unique_path  # noqa: E402
 
-try:
-    from vo_orders import safety_dynamic as SD  # noqa: E402
-except ImportError:                              # 打包 exe 里 vo_orders/ 在 path 上、不一定当包认
-    import safety_dynamic as SD  # noqa: E402
+from common import kits as KF  # noqa: E402
+from common.errors import StopError  # noqa: E402
 
 
 def _load_lot_entry():
@@ -116,10 +114,6 @@ BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 
 class InputError(Exception):
     """输入文件 / 参数不对 → 退出码 1。"""
-
-
-class StopError(Exception):
-    """护栏：数据对不上，不出表 → 退出码 2。"""
 
 
 def say(*a):
@@ -262,7 +256,7 @@ def find_kits(path=None):
         if not os.path.isfile(path):
             raise InputError(f"套件对照表 {path} 不存在")
         return path
-    return SD.find_kits_file(SD.kits_file_dirs() + [os.path.join(ROOT, "output")])
+    return KF.find_kits_file(KF.kits_file_dirs() + [os.path.join(ROOT, "output")])
 
 
 def load_kits(path=None, required=True, skus=None):
@@ -270,11 +264,11 @@ def load_kits(path=None, required=True, skus=None):
     p = find_kits(path)
     if not p:
         if required:
-            raise InputError(f"找不到 {SD.KITS_FILE}（放在程序旁，或用 --kits 指定）——套件要靠它折回基础品，"
+            raise InputError(f"找不到 {KF.KITS_FILE}（放在程序旁，或用 --kits 指定）——套件要靠它折回基础品，"
                              f"请找 Anna 要一份")
-        return {}, set(), f"没有 {SD.KITS_FILE}，多出产品只按点货表里的 SKU 认 PZN"
+        return {}, set(), f"没有 {KF.KITS_FILE}，多出产品只按点货表里的 SKU 认 PZN"
     try:
-        kits, info, _, known = SD.load_kits(p, skus)
+        kits, info, _, known = KF.load_kits(p, skus)
     except ValueError as e:
         raise InputError(str(e))
     return kits, known, "套件映射用" + info
@@ -488,7 +482,7 @@ def cmd_sheet(paths, start, dest=None, kits_path=None):
     skus = {ln["sku"] for b in batches for o in b["orders"] for ln in o["lines"]}
     kits, known, info = load_kits(kits_path, skus=skus)
     lines = [info]
-    miss = SD.kit_like_missing(skus, known)
+    miss = KF.kit_like_missing(skus, known)
     if miss:
         lines.append(f"⚠ {len(miss)} 个 SKU 名字像套件、对照表里没有（对照表过期？按原 SKU 点货、建 PO）："
                      + ", ".join(miss))

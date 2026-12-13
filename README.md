@@ -15,7 +15,6 @@
 | `sales_insight/safety_writeback.py` | **安全库存直写**（运营的表 + 产品主数据 → `Safety Stock` 回写表，**不要销售数据**） | `ERP回写-Mac.command` →「安全库存直写」页；或 `python3 sales_insight/safety_writeback.py <安全库存表.xlsx> --products <product.product.xlsx>` | [sales_insight/README.md](sales_insight/README.md) | 在用 |
 | `vo_orders/export_kits.py` | **套件对照表导出**（Odoo 只读 BoM → `套件对照表.csv`，同事不连 Odoo 也能让面单按货聚合把套件归到基础品，ISSUES [拣货面单] S） | `python3 vo_orders/export_kits.py [-o 路径]`（开发机跑，文件发给同事放程序旁） | [产出文件](#产出文件) 段的「套件对照表（离线）」 + 脚本 docstring | 在用 |
 | `vo_orders/fs_writeback.py` | **FS 回写**（采购单 → 供应商代号写回产品主数据 `FS`） | `ERP回写-Mac.command` →「FS 回写」页；或 `python3 vo_orders/fs_writeback.py <purchase.order.xlsx> <product.product.xlsx>` | [下方章节](#erp-回写三条销售分析--安全库存直写--fs-回写) + 脚本 docstring | 在用 |
-| `vo_orders/jd_packing_review.py` | **京东装箱复核瘦身表**（京东后台 45 列导出 → 打印给仓库核对的 7 列瘦表，同单合并、A4 横向压一页） | `python3 vo_orders/jd_packing_review.py <xlsx 或 目录>`（2026-10-19 起不再进 VOTool） | [下方章节](#京东装箱复核瘦身表) + 脚本 docstring | 在用 |
 | `po_reconcile/` | **采购对账**（采购 PO ↔ 财务 PO，算未到货量） | `python3 po_reconcile/po_reconcile.py <purchase.order.xlsx> --buyer P… --finance P…` | [po_reconcile/README.md](po_reconcile/README.md) | 算法就绪，待真实干净数据验证 |
 | `po_frequency/` | **采购数量与频次**（指定供应商采购导出 → 每产品次数/数量 + 逐笔明细，纯整理不下结论） | `python3 po_frequency/po_frequency.py <purchase.order.xlsx> [--vendor …]` | [po_frequency/README.md](po_frequency/README.md) | 在用 |
 | `odoo_api/restock.py` | **备货汇总（每周三）**（Odoo **只读**：VO/GW 零售销量按 BoM 折回基础品 → 常销品的建议数量 / 最近一次与最低价供应商 / 询价单供应商，launchd 周三自动跑） | `python3 odoo_api/restock.py` | [下方章节](#备货汇总每周三odoo_apirestockpy--quote_fillpy) + [odoo_api/README.md](odoo_api/README.md) | 在用（2026-11-08 起） |
@@ -25,7 +24,6 @@
 | `lot_entry/` | **入库批次录入**（Odoo 入库单导出 → 操作员录入表 → 批次/效期/数量导回 Odoo 的导入表 + 核对清单；一个入口按文件内容自动分流） | VO 拉单 GUI 的「入库批次」标签页；拖 xlsx 到 `Lot-Entry-Windows.bat` / 双击 `Lot-Entry-Mac.command`；或 `python3 lot_entry/lot_entry.py <xlsx>` | [lot_entry/README.md](lot_entry/README.md) | 建设中（2026-10-11 起，待仓库实测） |
 | `return_intake/` | **天猫退货入库**（ECMS 异常拦截订单导出 → 汇总表 + 点货表 + 退款 Credit 导入表；仓库拆包时**一次点货**填实收 / 不可售 / 批次 / MHD → 差异清单 + 按实收建退货 PO 的导入表 → PO 确认后入库单导出 + 点货表 → Lot_Import；**全程不连 Odoo**（套件靠 `套件对照表.csv`），**数据对不上整表不出**） | `python -m return_intake.return_intake sheet <导出…> --start N` → `po <点货表…>` → `lot <入库单导出> <点货表…>`；VOTool「退货入库」标签页同三步；有 skill | [下方章节](#天猫退货入库ecms-退货包裹--一次点货) + 脚本 docstring | 建设中（2026-11-27 起，点货 / lot 待仓库实测） |
 | `make_labels.py` | **储位标签生成**（储位编码 → 每码一页 QR + 人眼可读文字标签 PDF；尺寸驱动、热敏点阵对齐）；`--code128` 出 **Code128 条码贴纸**（条码在上、数字在下） | `python3 make_labels.py <储位.xlsx / codes.txt>`；`python3 make_labels.py --code128 <号码…>` | 脚本 docstring | 在用 |
-| `vo_orders/jd_export.py` | **京东选列导出**（京东后台导出 → 按预设选列） | 无（原 GUI 标签页已移除） | 脚本 docstring | **已下架，代码保留** |
 | `dashboard/` | **采购订单跟踪表**（销售 ↔ 采购，询价与在途阶段不进 ERP）：一个工作簿两张脸——`录入` 照搬 Jürgen 的转置模板、`总览` 行式只读且公式实时联动；另有从 Odoo **只读**离线导出的产品查找表。看板版 `make_board_xlsx.py` 与 artifact 版 `board.html` **均已挂起，代码保留** | `python3 dashboard/make_order_sheet.py`；字典 `python3 dashboard/export_product_dict.py` | [下方章节](#采购订单跟踪表销售--采购) + 脚本 docstring | 建设中 |
 | `procure/` | **采购缺口 + 报价比较**（销售单 → 每产品缺多少 × 曾在哪几家买过 → 产品 × 供应商的报价比较；询价/分配/已下单量手填，重跑不冲掉） | `python3 -m procure.gap_report S04018 S04029`（无 GUI，需 Odoo 凭据） | [下方章节](#采购缺口--报价比较销售单驱动) + 脚本 docstring | 建设中 |
 | `procure/po_price.py` | **采购价格收集表**（销售单 → 一品一行摊开它 SO 创建日前 N 个月的每一笔采购；**纯收集，成本列留空由人填**） | `python3 -m procure.po_price S04041 S04042`（无 GUI，需 Odoo 凭据） | [下方章节](#采购价格收集表成本核算用) + 脚本 docstring | 在用 |
@@ -38,7 +36,7 @@
 | `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill。一次性：`python3 -m so_import.backfill_ref <PDF 文件夹>` 给旧 SO 回填 Bestellung 号 | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
 | `po_import/` | **PO 导入表**（批发商 Rechnung/Lieferschein PDF → 填进 Odoo 导出的空 purchase.order 模板 → 可直接导入的 PO 表；认三家批发商版式 + dm 小票扫描件（OCR + 品名对照表）；单价 AEP 净价、税按税码分 7%/19%，PZN 经 Odoo API 精确匹配，**匹配异常 / 合计对不上 / 单号已录过 整表不出**；出表后顺带出**采购价更新表**（发票价 vs 产品 Purchase 页供应商价，product.supplierinfo 导入表）；`supplierinfo_cleanup` 一次性清理多条生效价） | `python3 -m po_import.po_from_pdf <PDF> <purchase.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill | [下方章节](#po-导入表批发商-rechnunglieferschein-pdf--odoo-采购单) + 脚本 docstring | 建设中（2026-10-20 起，待首张真模板导入验证） |
 | `sad_export/` | **JD 问题包裹 SAD 归类**（荷兰出口申报单批次 → 挑出没有出境确认的问题包裹 + 每单一份 Exit Confirmed 正常件 + 填好的 POE 用 Export statement；源文件夹只读，**任一异常整批不出**） | `python3 -m sad_export.sad_batch verify …` → `run <源文件夹> <输出目录>`（无 GUI，需系统 `pdftotext`）；有 skill | [下方章节](#jd-问题包裹-sad-归类荷兰出口申报单--poe-声明) + 脚本 docstring | 在用（2026-10-16 起） |
-| `common/` | 跨流水线共享层（Excel 排版 / 供应商简称 / 采购画像 / Supply Remark 分段） | 不单独运行 | — | — |
+| `common/` | 跨流水线共享层（Excel 排版 / 供应商简称 / 采购画像 / Supply Remark 分段 / 本地 config；2026-12-13 起另有 Odoo 只读查询原语 `odoo_query`、套件折算与对照表 `kits`、PZN 归一 `pzn`、去税净价 `tax`、PDF 读取 `pdfdoc`、`StopError`、进度输出 `log`）。**流水线之间不互相 import，被第二条流水线用到的函数搬进这里** | 不单独运行 | — | — |
 
 双击运行脚本一律留在**仓库根目录**（同事的使用习惯），内部指向各流水线入口。
 
@@ -425,28 +423,9 @@ python3 vo_orders/stage2.py --erp <ERP导出> --cancel-list <取消订单清单>
 
 **`--so` 直连 Odoo + 预估**（2026-11-18，ISSUES [箱单] E，只 CLI、不进 VOTool）：`python3 packing_list/packing_list.py --so S04162 [S04163 …]`，不用导出，走 `odoo_api/odoo_client.py` 只读读出库单（订购量 / 预留批次 / 效期，效期 UTC→柏林再取日期；没有出库单就按 SO 行，批次留空），再按产品主数据 `carton_pieces` / `carton_dimensions` / `carton_weight` 预估：箱数按**订购量**，120×80 托、托高含托盘 ≤160cm，同一 SO 内逐层拼托（不同 SO 不拼），填箱号（`托N: a-b`，尾数单列尾箱）/ 箱规 / 箱数 / 毛重公式（含 25kg 空托）/ 托尺寸 / 体积重（÷6000），浅蓝斜体；只有箱规、没有整箱尺寸或重量的产品单独成托、毛重按单件 weight 粗估标红、托高留 `?`；没有箱规的不估。表末合计行 + 口径说明，文件名带 `(预估)`。主数据是自由文本，解析规则（kg/g/纯数字、mm/cm、`1,000`、`200盒/箱`…）在 `packing_list/estimate.py`，单测 `packing_list/test_estimate.py`。
 
-## 京东装箱复核瘦身表
+## ~~京东装箱复核瘦身表~~（已删除）
 
-`vo_orders/jd_packing_review.py`。京东后台导出的「装箱复核历史查询」45 列，仓库现场只看 5 列 +
-一个序号。入口：`python3 vo_orders/jd_packing_review.py <xlsx 或 目录>`
-（VOTool 的「京东复核」标签页 2026-10-19 已去掉，脚本本身不变）。产出列：
-序号 | 运单号（随单）| 商品编号 | 商品条码 | 商品名称 | 复核数量 | 备注（留白给现场手写）。
-
-**在原文件副本上删列 + 插列，不新建工作簿**：边框、字体、条码列的文本格式原样保留。
-条码带前导 `-`、商品编号 12 位，一旦重写成新表极易被 Excel 当数字吃掉精度。
-
-**一个运单 = 一个包裹 = 一个序号**，一单多品时序号列与运单号列**纵向合并单元格**——
-合并前只是留空、靠视觉挂在上一行下面，打印出来容易看串。分组**按连续段**而不是按值去重：
-不相邻的同号只会各自成一单、最多多一个序号，而按值去重会把远处那行的运单号抹掉、
-让它挂到毫不相干的上一行下面（且不报错）。
-
-**产出直接是打印形态**，打印前不用再调版：A4 横向 + 窄边距 + 7 列压一页宽 + 页脚页码 +
-表头每页重复。7 列合计 152.83 字符宽 = 11.50 英寸，窄边距下可打印 11.19——不缩放的话
-「备注」一列会单独甩到第 2 页（打出一张几乎全空的手写栏），`fit_width` 缩到 97% 解决。
-**列名行的底色是主动去掉的**：京东给的是深色实心底，整行打出来费墨粉又没多少信息量。
-
-GUI 走共用输出目录，命令行则就地放在原文件旁边（操作员一次下载一批，转完在同一个文件夹里
-对着看最省事）。两处都会跳过已经转过的 `…new…` 文件——它只剩 7 列，再转一次会撞「原始表缺少列」。
+（2026-12-13 删除，ISSUES [整理] B：京东相关两个脚本 `vo_orders/jd_packing_review.py`、`vo_orders/jd_export.py` 已从仓库删除，需要时从 git 历史恢复。）
 
 ## ERP 回写三条（销售分析 / 安全库存直写 / FS 回写）
 
@@ -971,7 +950,7 @@ Python + pandas + openpyxl。
 - [x] **运单扫码回流**（选用，替代纸质勾选+手工转录）：阶段一 `build_excel.py` 产 `YYYY年MM月DD日{店}{n}单 扫码清单.csv`（订单级白名单，与拣货表+面单同源）；单文件 `扫码/扫码回流.html` 零安装扫 LP 校验四态（首次绿+确认音 / 重复红拒 / 名单外黄屏记录 / 非 LP 红拒），多店清单可一起载入，声音为主、红态挂到下次成功、持久化三层降级（localStorage→IndexedDB→仅内存，顶栏常驻标识）+ 白名单入库**刷新自动恢复**（红色「清空」键彻底清空白名单+存档，作载错清单的换清单逃生口）+ 30 天自动清理，导出**单个 zip**（内含 `有货清单{店}{n}单.csv` + `未知来源运单{n}单.csv`，规避 Chrome 多文件拦截，解压后投）；`stage2.load_shipped_map` 加 `_read_tables` 兼容 `.csv` 投「有货订单清单」入口。走单号集合绕开留空报警；上线须以收工计数对账替代失效护栏。
 - [x] **订货辅助工具**（`reorder_helper.py` + 全英文 `reorder_gui.py`）：需求清单 × purchase order → 一行一品订货决策表；PZN 按模式抽取（支持销售分析 `[前缀_PZN]` 嵌入 + 金额列不误判 + 无 PZN 报错护栏）；选填 product.product 主数据富化干净身份字段（PZN/Name/Barcode/Internal Reference/库存），双键索引桥接 PZN 更新错位；连接键 Product ID 优先（数字/External ID 归一互通）+ 逐行回退 PZN，绕开官方 PZN 空白/脏值。启动器 `Reorder-Windows.bat`/`Reorder-Mac.command` + 打包 `build_reorder_exe.bat`。
 - [x] **重构：按流水线拆目录**（`vo_orders/` / `reorder/` / `packing_list/`）+ 抽最小 `common/`（`xlsx` 排版 / `vendor` 供应商简称 / `po` 采购画像 / `remark` Supply Remark 分段）。
-- [x] **出口箱单**（`packing_list/packing_list.py`）：SO 行明细 → Packing List 半成品，机器可知的列填好、现场才知道的留空，`Quantity total` 预填 SO 订购量 + P 列 `=箱规×箱数` 对拍、J5 写 SO 号（2026-08-29）；接进 VO 拉单 GUI「箱单」标签页（同批下架了京东标签页，`jd_export.py` 代码保留）。
+- [x] **出口箱单**（`packing_list/packing_list.py`）：SO 行明细 → Packing List 半成品，机器可知的列填好、现场才知道的留空，`Quantity total` 预填 SO 订购量 + P 列 `=箱规×箱数` 对拍、J5 写 SO 号（2026-08-29）；接进 VO 拉单 GUI「箱单」标签页（同批下架了京东标签页，`jd_export.py` 2026-12-13 已删除，ISSUES [整理] B）。
   - 2026-10-16：也吃出库单 `stock.picking` 详细操作导出（按表头自动认），批次号 / 保质期（`MM.YYYY`）由 ERP 预留批次带出、一个批次一行；SO 读法产出逐格不变。
   - 2026-10-16：出库单改用「箱单」导出模板（`Stock Moves` 往下导）：数量取 `Demand`，没预留的 SO 行不再漏，预留 ≠ 订购标黄；S04097+4098 十个产品数量与仓库成品箱单逐个相等。
   - 2026-11-18：`--so` 直连 Odoo（只读）出箱单，并按箱规主数据预估箱号 / 拼托（≤160cm）/ 毛重 / 体积重，文件名带 `(预估)`；只 CLI（ISSUES [箱单] E）。单测 10。

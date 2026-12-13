@@ -43,8 +43,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.xlsx import style_sheet, unique_path, write_df  # noqa: E402
 from odoo_api.odoo_client import Odoo, OdooError, m2o_id, m2o_name  # noqa: E402
-from odoo_api.restock import pull_kit_map  # noqa: E402
-from odoo_api.stock_report import pull_in_transit, resolve_excluded_vendors, say  # noqa: E402
+from common.log import say  # noqa: E402
+from common.odoo_query import pull_in_transit, pull_kit_map, resolve_excluded_vendors  # noqa: E402
 
 PAID_TAG = "可以打包"
 RETAIL_PREFIXES = ("VO", "GW")

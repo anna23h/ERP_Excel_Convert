@@ -50,7 +50,7 @@ def to_sku_pending(skus, prod_map, kit_lines, inc, out):
 def pull_pending(skus, today_refs, days=WINDOW_DAYS, timeout=60):
     """→ ({sku: (待出库, 在途)}, 说明文字)。拉不到时抛异常，由调用方降级。"""
     from odoo_api.odoo_client import Odoo, m2o_id
-    from odoo_api.stock_report import resolve_excluded_vendors, pull_in_transit
+    from common.odoo_query import resolve_excluded_vendors, pull_in_transit
 
     od = Odoo.connect(timeout=timeout, verbose=False)
     since = (date.today() - timedelta(days=days)).isoformat()

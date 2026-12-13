@@ -76,7 +76,7 @@ def plan(sinfos, vendor_ids, last_po, today, archived=frozenset()):
 
 def odoo_fetch(months, today):
     """Odoo 只读 → (supplierinfo 行, 纳入的供应商 id 集合, 最近 PO 单价表)。"""
-    from po_import.po_from_pdf import _odoo
+    from common.odoo_query import connect as _odoo
     od = _odoo()
     since = (today - dt.timedelta(days=round(months * 30.44))).isoformat()
     lines = od.execute("purchase.order.line", "search_read",

@@ -61,7 +61,10 @@ for _stream in (sys.stdout, sys.stderr):
 
 from openpyxl import load_workbook
 
+from common.errors import StopError
+from common.pdfdoc import apply_exclude, de_num, read_pdf  # noqa: F401
 from common.po import _po_base_sku
+from common.pzn import pzn8
 from common.xlsx import unique_path
 
 STD_RATE = Decimal("19")   # 只用于核对表提示「非标准税率」，不参与计价
@@ -77,20 +80,6 @@ ROW_RE = re.compile(r"^(\d{6,8}) (.+?) (\d{1,3}(?:\.\d{3})*,\d{2,4}) € (\d+) (
 SUM_RE = re.compile(r"^Summe (\d{1,3}(?:\.\d{3})*,\d{2}) €")
 #: 抬头的 Bestellung 号（独占一行；同页还有 `BGA-Nummer:`，所以锚行首）
 ORDER_NO_RE = re.compile(r"^Nummer:\s*(\d{6,10})\s*$")
-
-
-class StopError(Exception):
-    """要停下来交给用户裁决的情况：不出表，退出码 2。"""
-
-
-def de_num(s):
-    """德式数字 `2.262,53` → Decimal('2262.53')。"""
-    return Decimal(s.replace(".", "").replace(",", "."))
-
-
-def pzn8(v):
-    s = str(v).strip()
-    return s.zfill(8) if s.isdigit() else s
 
 
 OWN_COMPANY = "IHTCT"
@@ -210,25 +199,6 @@ def true_netto(l):
         raise StopError(f"{l['pzn']} {l['name']}：Nettosumme {l['nsum']} ÷ {l['qty']} = {q.normalize()}，"
                         f"与印的单价 {l['netto']} 对不上，PDF 自相矛盾，不出表。")
     l["printed"], l["netto"] = l["netto"], q.normalize()
-
-
-def read_pdf(path):
-    try:
-        import pdfplumber
-    except ImportError:
-        sys.exit("缺 pdfplumber：pip install -r requirements-pdf.txt")
-    with pdfplumber.open(path) as pdf:
-        return [pg.extract_text() for pg in pdf.pages]
-
-
-def apply_exclude(lines, exclude):
-    """剔除用户指定的 PZN；指定了 PDF 里没有的 PZN 视为笔误，停下。"""
-    exclude = {pzn8(p) for p in exclude}
-    unknown = exclude - {l["pzn"] for l in lines}
-    if unknown:
-        raise StopError(f"--exclude 里的 PZN 不在 PDF 上：{sorted(unknown)}")
-    return ([l for l in lines if l["pzn"] not in exclude],
-            [l for l in lines if l["pzn"] in exclude])
 
 
 def not_base(hit):

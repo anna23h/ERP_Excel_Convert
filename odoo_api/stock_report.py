@@ -60,6 +60,8 @@ from common.xlsx import write_simple  # noqa: E402
 from odoo_api.discover import (AMOUNT_FIELD_CANDIDATES, NBR_FIELD_CANDIDATES,  # noqa: E402
                                QTY_FIELD_CANDIDATES, SAFETY_LABELS)
 from odoo_api.odoo_client import Odoo, OdooError, m2o_id  # noqa: E402
+from common.log import say  # noqa: E402,F401  转发：原定义已移到 common（ISSUES [整理] B）
+from common.odoo_query import pull_in_transit, pull_qty_available, resolve_excluded_vendors  # noqa: E402,F401  转发：原定义已移到 common（ISSUES [整理] B）
 
 SOLD_STATES = ["sale", "done"]
 
@@ -85,10 +87,6 @@ STOCK_VIOLATION_WIDE = STOCK_VIOLATION_NARROW + [
 STOCK_VIOLATION_TYPES = STOCK_VIOLATION_NARROW   # 默认口径
 V_SHEET = "供应商违规数据"
 V_SKU, V_TYPE, V_FEE, V_TIME = "vo_sku", "违规类型", "处罚金额(结算币)", "处罚时间"
-
-
-def say(msg=""):
-    print(msg, flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -198,101 +196,6 @@ def pull_kits(od):
     ids = od.execute("product.product", "search", [[("product_tmpl_id", "in", tmpls)]])
     say(f"  套件: {len(boms)} 条 phantom BoM，涉及 {len(ids)} 个 product")
     return set(ids)
-
-
-def pull_qty_available(od, pids, label="在手(qty_available)"):
-    """按 id 批量读 `qty_available`。
-
-    这是与手工导出 `Quantity On Hand` **同源**的口径，也是唯一对套件正确的口径。
-    是计算字段，比 quant 的 read_group 贵，但实测 400 个 0.9s、全量约 25s，可接受。
-    """
-    out, ids = {}, sorted(pids)
-    for i in range(0, len(ids), 1000):
-        for r in od.execute("product.product", "read", [ids[i:i + 1000], ["qty_available"]]):
-            out[r["id"]] = r["qty_available"] or 0.0
-        if od.verbose:
-            print(f"  {label}: {len(out)} 个…", end="\r", flush=True)
-    if od.verbose:
-        print(f"  {label}: {len(out)} 个  ")
-    return out
-
-
-def resolve_excluded_vendors(od, names):
-    """供应商名子串 → partner id 列表。找不到就告警，不静默当成"没有要排除的"。"""
-    if not names:
-        return []
-    dom = ["|"] * (len(names) - 1) + [("name", "ilike", n) for n in names]
-    rows = od.search_read_all("res.partner", dom, ["name"])
-    if not rows:
-        say(f"  ⚠ 按名字找不到要排除的供应商 {names}，未做任何排除。")
-        return []
-    say("  排除供应商: " + "、".join(f"{r['name']}(id={r['id']})" for r in rows))
-    return [r["id"] for r in rows]
-
-
-def pull_in_transit(od, exclude_ids, since=None, exclude_origins=()):
-    """未完成的进/出库 move → ({pid: 在途入库}, {pid: 待出库})。
-
-    since（'YYYY-MM-DD'，选填）：只认该日起创建的 move——老的残单/死单不算（补货预判用，
-    2026-10-27 实测未完成入库 88 张里 54 张超过 8 天、未完成出库最老到 2022 年）。
-    exclude_origins（选填）：待出库剔除这些 origin（= SO 名）——补货预判的今日批次
-    已算在「今日需求」里，不剔会重复计算。周报两者都不传，行为不变。
-
-    ⚠ 必须能排除**不会真的收货的技术性采购单**（某些系统集成会用确认状态的 PO 建映射），
-    否则这两列是垃圾：2026-08-23 实测全局 7460 条未完成入库里 **7350 条（98.5%）**
-    来自单一供应商的这类单，真实在途只剩 105 条。不排除的话 6482 个产品都显示有在途，
-    实际只有 88 个有。哪些供应商属于此类是**业务知识**，配在 config.py，不写死在代码里。
-
-    用 `purchase_line_id.order_id.partner_id` 精确切分，**不要用 `origin` 字符串匹配**
-    （PO 号可能撞）。排除条件必须带 `purchase_line_id = False` 这一支，
-    否则调拨/退货等非采购来源的 move 会被一并滤掉。
-    """
-    pending = [("state", "not in", ["done", "cancel", "draft"])]
-    if since:
-        pending.append(("create_date", ">=", since))
-    inc = pending + [("location_id.usage", "in", ["supplier", "transit"]),
-                     ("location_dest_id.usage", "=", "internal")]
-    out = pending + [("location_id.usage", "=", "internal"),
-                     ("location_dest_id.usage", "in", ["customer", "transit"])]
-    if exclude_origins:
-        out.append(("origin", "not in", list(exclude_origins)))
-    skip = []
-    if exclude_ids:
-        n_all = od.count("stock.move", inc)
-        # 光靠 purchase_line_id 会漏：实测有 move 的 purchase_line_id 是空的、
-        # 只有 origin 还写着被排除 PO 的单号（2026-08-23 实测 5 条 / 5 个产品 / 2100 件，
-        # 都是几年前的旧单，链大概是历史迁移中断的）。所以两条路都要堵：
-        #   链得到 PO 行 → 看它的供应商；链不到 → 拿 origin 对测试 PO 的单号表。
-        # 还有第三条路：有人往测试入库单上**手工加行**，新行既没 PO 行、自己的 origin 也是空的，
-        # 只有所在 picking 还挂着测试供应商（2026-10-27 实测 WH/IN/10779 上 3 行 310 件）。
-        # 所以再按 picking 整单排除：picking 的供应商或 origin 命中测试单的，单上所有行都不算。
-        po_names = [o["name"] for o in od.search_read_all(
-            "purchase.order", [("partner_id", "in", exclude_ids)], ["name"])]
-        bad_picks = od.execute("stock.picking", "search", [[
-            "|", ("partner_id", "in", exclude_ids), ("origin", "in", po_names or [""])]])
-        skip = [("picking_id", "not in", bad_picks),
-                "|",
-                "&", ("purchase_line_id", "!=", False),
-                ("purchase_line_id.order_id.partner_id", "not in", exclude_ids),
-                "&", ("purchase_line_id", "=", False),
-                "|", ("origin", "=", False), ("origin", "not in", po_names)]
-        n_keep = od.count("stock.move", inc + skip)
-        say(f"  在途: 未完成入库 {n_all} 条，排除测试供应商（{len(po_names)} 张 PO / "
-            f"{len(bad_picks)} 张入库单）后剩 "
-            f"{n_keep} 条（滤掉 {n_all - n_keep} 条）")
-        n_done = od.count("stock.move", [("state", "=", "done"),
-                                         ("location_dest_id.usage", "=", "internal"),
-                                         ("purchase_line_id.order_id.partner_id", "in", exclude_ids)])
-        if n_done:
-            say(f"  ⚠ 被排除的供应商还有 {n_done} 条**已完成**入库——那部分已经真的进了在手库存，"
-                "本层不做修正（要改得动 quant，属 ERP 数据订正）。")
-
-    def agg(domain):
-        return {m2o_id(r["product_id"]): r["product_uom_qty"] or 0
-                for r in od.read_group_all("stock.move", domain,
-                                           ["product_uom_qty:sum"], ["product_id"])
-                if m2o_id(r.get("product_id")) is not None}
-    return agg(inc + skip), agg(out)
 
 
 def pull_weekly_peak(od, since, until, states, extra=None):

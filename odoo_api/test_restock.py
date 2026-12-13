@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from odoo_api import quote_fill as Q  # noqa: E402
 from odoo_api import restock as R  # noqa: E402
-from so_import.so_from_pdf import StopError  # noqa: E402
+from common.errors import StopError  # noqa: E402
 
 
 def test_prefix_domain_is_prefix_match():

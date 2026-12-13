@@ -95,7 +95,7 @@ def load_tmall(paths, start, end):
 # ---------------------------------------------------------------- 2. Odoo 只读
 def pull_odoo(skus, scps, start, end):
     from odoo_api.odoo_client import Odoo, m2o_id
-    from odoo_api.restock import pull_kit_map
+    from common.odoo_query import pull_kit_map
 
     od = Odoo.connect(verbose=False)
     D = {}
