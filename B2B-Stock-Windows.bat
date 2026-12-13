@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 REM ============================================
-REM B2B available stock (odoo_api/b2b_stock.py) - Windows entry + daily schedule
+REM B2B available stock (b2b_stock/b2b_stock.py) - Windows entry + daily schedule
 REM ISSUES [B2B-available] A, 2026-11-15. Odoo is READ-ONLY for this script.
 REM
 REM   B2B-Stock-Windows.bat            run once now (double-click), window stays open
@@ -63,13 +63,13 @@ if not exist "%VPY%" (
 
 if /i "%MODE%"=="run" (
   >>"%LOG%" echo ===== !DATE! !TIME! B2B stock start =====
-  "%VPY%" odoo_api\b2b_stock.py >>"%LOG%" 2>&1
+  "%VPY%" b2b_stock\b2b_stock.py >>"%LOG%" 2>&1
   set "RC=!errorlevel!"
   >>"%LOG%" echo ===== !DATE! !TIME! B2B stock end, exit code !RC! =====
   exit /b !RC!
 )
 
-"%VPY%" odoo_api\b2b_stock.py
+"%VPY%" b2b_stock\b2b_stock.py
 if errorlevel 1 echo. & echo The script exited abnormally. Please send the error text above to the developer.
 pause
 exit /b 0

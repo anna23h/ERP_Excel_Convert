@@ -10,7 +10,7 @@
     在手取基础品的 qty_available。
   - 运营的安全库存表不定期，不参与。
 
-口径与备货汇总（odoo_api/restock.py）同一套：订单号 `=like 'VO%' / 'GW%'`、state sale/done、
+口径与备货汇总（restock/restock.py）同一套：订单号 `=like 'VO%' / 'GW%'`、state sale/done、
 phantom BoM 折算（与 restock 共用 common 的 pull_kit_map / roll_sales），周均按窗口天数折周。
 窗口截止**昨天**（今天的单还没收完）。
 

@@ -1,10 +1,10 @@
-"""procure/invoice_reprice 单测（纯文件，不连 Odoo）。样例数据是合成的，不含真实客户 / 价格。"""
+"""invoice/invoice_reprice 单测（纯文件，不连 Odoo）。样例数据是合成的，不含真实客户 / 价格。"""
 import datetime as dt
 
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from procure import invoice_reprice as ir
+from invoice import invoice_reprice as ir
 
 D = dt.date
 

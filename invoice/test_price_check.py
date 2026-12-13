@@ -1,9 +1,9 @@
-"""procure/price_check 纯函数单测（不连 Odoo）。"""
+"""invoice/price_check 纯函数单测（不连 Odoo）。"""
 import pytest
 
 import argparse
 
-from procure.price_check import build_row, po_domain, pzn_of, since_date, strip_code, totals, unit_net
+from invoice.price_check import build_row, po_domain, pzn_of, since_date, strip_code, totals, unit_net
 
 #: 本库实况：销售税含税价，采购税不含税（2026-11-06 现查）
 TAXES = {

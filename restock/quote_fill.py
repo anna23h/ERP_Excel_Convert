@@ -1,9 +1,9 @@
 """询价单回填：Anna 从 Odoo 导出的空询价单（purchase.order）+ 本周备货汇总 → 可导入的询价单表。
 
-    python3 odoo_api/quote_fill.py <空询价单.xlsx>                  # 自动用 output/ 下最新一份备货汇总
-    python3 odoo_api/quote_fill.py T.xlsx --summary output/20261111/备货汇总-20261111.xlsx
-    python3 odoo_api/quote_fill.py T.xlsx --po P12400               # 模板含多张 PO 时指定
-    python3 odoo_api/quote_fill.py T.xlsx -o /tmp/x                 # 输出目录（默认 output/YYYYMMDD）
+    python3 restock/quote_fill.py <空询价单.xlsx>                  # 自动用 output/ 下最新一份备货汇总
+    python3 restock/quote_fill.py T.xlsx --summary output/20261111/备货汇总-20261111.xlsx
+    python3 restock/quote_fill.py T.xlsx --po P12400               # 模板含多张 PO 时指定
+    python3 restock/quote_fill.py T.xlsx -o /tmp/x                 # 输出目录（默认 output/YYYYMMDD）
 
 流程（ISSUES [备货提醒] A，2026-11-08 用户定）：Odoo 对脚本**只读**——
 ① Anna 在 Odoo 建询价单、选好供应商、不加行，导出 Excel → ② 本脚本按汇总补产品行、填数量与单价 →
@@ -41,7 +41,7 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.xlsx import unique_path  # noqa: E402
-from odoo_api.restock import (COL_LOW_VENDOR, COL_QUOTE_VENDOR, COL_SUGGEST,  # noqa: E402
+from restock.restock import (COL_LOW_VENDOR, COL_QUOTE_VENDOR, COL_SUGGEST,  # noqa: E402
                               MAIN_SHEET, quote_rows, rfq_vendors)
 from po_import.po_from_pdf import (TAX_FULL, TAX_REDUCED, blank_reason,  # noqa: E402
                                    odoo_po_status, read_template)
@@ -55,7 +55,7 @@ def latest_summary(root="output"):
     hits = sorted(glob.glob(os.path.join(root, "*", "备货汇总-*.xlsx")),
                   key=lambda p: (os.path.basename(p), p))
     if not hits:
-        raise StopError("output/ 下找不到 备货汇总-*.xlsx，先跑 python3 odoo_api/restock.py，或用 --summary 指定")
+        raise StopError("output/ 下找不到 备货汇总-*.xlsx，先跑 python3 restock/restock.py，或用 --summary 指定")
     return hits[-1]
 
 

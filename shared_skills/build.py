@@ -36,7 +36,7 @@ MARKER = ".generated-by-shared_skills-build"     # 有它才允许整目录重�
 #: skill 名 → {skill 内路径: 仓库内源路径}
 SKILLS = {
     "invoice-reprice": {
-        "scripts/invoice_reprice.py": "procure/invoice_reprice.py",
+        "scripts/invoice_reprice.py": "invoice/invoice_reprice.py",
         "scripts/common/__init__.py": "common/__init__.py",
         "scripts/common/xlsx.py": "common/xlsx.py",
     },

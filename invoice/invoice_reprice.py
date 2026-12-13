@@ -5,9 +5,9 @@
 
 用法：
     # 1) 出导入表 + 核对表
-    python3 -m procure.invoice_reprice build <发票导出.xlsx> <价格表导出.xlsx> [-o 输出目录]
+    python3 -m invoice.invoice_reprice build <发票导出.xlsx> <价格表导出.xlsx> [-o 输出目录]
     # 2) 在 Odoo 发票列表里导入「导入表」，再用同一个导出模板导出一次，然后比对
-    python3 -m procure.invoice_reprice verify <改前导出.xlsx> <改后导出.xlsx> [--expect 导入表.xlsx]
+    python3 -m invoice.invoice_reprice verify <改前导出.xlsx> <改后导出.xlsx> [--expect 导入表.xlsx]
 
 两份输入都用 Odoo「普通导出」（不勾导入兼容），字段见 README 对应章节：
   发票：Status / ID(外部 ID) / Invoice/Bill Date / Date / Partner / Untaxed Amount / Total /

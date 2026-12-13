@@ -1,7 +1,7 @@
 """天猫真实销售业绩 vs Odoo 采购成本（ISSUES: [天猫业绩] A / B）。
 
 用法：
-    python3 -m procure.tmall_margin <天猫履约单导出.xlsx> [更多导出 …] \\
+    python3 -m tmall_margin.tmall_margin <天猫履约单导出.xlsx> [更多导出 …] \\
         --start 2026-01-01 --end 2026-12-10 [-o 输出目录]
 
 输入：天猫后台「履约单」导出（70 列，一行一个履约单 × SKU；可多份，跨份重复自动去重）。

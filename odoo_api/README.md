@@ -1,5 +1,8 @@
 # odoo_api — Odoo XML-RPC 只读拉数层
 
+> **2026-12-13 起本目录只放客户端**（ISSUES [整理] B）：`odoo_client.py` / `discover.py` / 搁置的 `stock_report.py`。
+> 备货汇总与询价单回填已迁到 `restock/`，B2B 可用库存迁到 `b2b_stock/`；多条流水线共用的查询原语（在手 / 在途 / 排除供应商 / 套件映射）在 `common/odoo_query.py`，违规表读取在 `common/violations.py`。下文保留历史口径说明。
+
 **只读。本层不写 ERP。** Safety Stock 回写继续走 `sales_insight` 产的人工导入表，
 保留人工过目、出错能中断（沿用 SPEC「第二档 Odoo API 暂不自动化」的判断，本次只放开读）。
 写操作在 `odoo_client.Odoo.ALLOWED_METHODS` 里被客户端直接拦下，不指望服务端权限兜底。
@@ -15,10 +18,10 @@ ISSUES `[备货提醒] A`。库存周报搁置后合并改造成**每周三的�
 
 | 入口 | 用途 |
 |---|---|
-| `restock.py` | 备货汇总（launchd 周三 08:30） |
-| `quote_fill.py` | 空询价单 + 备货汇总 → 可导入的询价单表 |
-| `b2b_stock.py` | B2B 可用库存 + 按SO（整单库存 / 付款）+ 待打包 + 冲突（Windows 任务计划程序工作日 09:00，经根目录 `B2B-Stock-Windows.bat install`；ISSUES `[B2B可用] A`，口径见根 README 同名一节） |
-| `stock_report.py` | 旧三合一库存周报，搁置；`restock.py` 复用它的 `pull_qty_available` / `pull_in_transit` / `resolve_excluded_vendors` / `read_violations` |
+| `restock/restock.py` | 备货汇总（launchd 周三 08:30） |
+| `restock/quote_fill.py` | 空询价单 + 备货汇总 → 可导入的询价单表 |
+| `b2b_stock/b2b_stock.py` | B2B 可用库存 + 按SO（整单库存 / 付款）+ 待打包 + 冲突（Windows 任务计划程序工作日 09:00，经根目录 `B2B-Stock-Windows.bat install`；ISSUES `[B2B可用] A`，口径见根 README 同名一节） |
+| `stock_report.py` | 旧三合一库存周报，搁置；它原有的 `pull_qty_available` / `pull_in_transit` / `resolve_excluded_vendors` / `read_violations` 已移到 `common/`，此处保留转发 |
 | `discover.py` | 环境探针 |
 
 与 `stock_report` 口径**刻意不同**的两处：

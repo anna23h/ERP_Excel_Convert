@@ -5,38 +5,47 @@
 
 ## 仓库结构
 
+按业务域分组（2026-12-13 ISSUES [整理] B）。目录仍是一条流水线一个顶层目录；**流水线之间不互相 import**，被第二条流水线用到的函数放 `common/`（GUI 外壳 `vo_orders/gui.py`、`sales_insight/erp_writeback_gui.py` 组合多条流水线除外；`restock/quote_fill.py` 复用 `po_import` 的 PO 导入模板读写，同属采购，暂列例外）。
+
 | 目录 | 流水线 | 入口 | 详细文档 | 状态 |
 |---|---|---|---|---|
+| **一、天猫 B2C 履约** | | | | |
 | `vo_orders/` | **VO 拉单**（天猫 B2C 履约，本文档主体） | `Mac双击运行.command` / `Windows双击运行.bat` → `vo_orders/gui.py` | 本文档 + [SPEC.md](SPEC.md) | 在用 |
-| `reorder/` | **订货辅助**（需求清单 × purchase order → 订货决策表） | `Reorder-Mac.command` / `Reorder-Windows.bat` → `reorder/reorder_gui.py` | [订货辅助输入说明](启动说明/订货辅助输入说明.md) | 在用 |
-| `packing_list/` | **出口箱单**（B2B，SO 或出库单导出 → Packing List 半成品；出库单带批次/效期；`--so` 直连 Odoo 并按箱规主数据预估箱号/托盘/毛重/体积） | VO 拉单 GUI 的「箱单」标签页；或 `python3 packing_list/packing_list.py <sale.order.xlsx 或 stock.picking.xlsx>`；或 `python3 packing_list/packing_list.py --so S04162 [S…]`（只 CLI） | [下方章节](#出口箱单b2b) | 在用 |
 | `扫码/` | **运单扫码回流**——**非独立流水线**：VO 拉单阶段一↔阶段二之间的可选替换段（单文件 HTML，零依赖，跑在仓库机） | 浏览器打开 `扫码/扫码回流.html` | [扫码/README.md](扫码/README.md) + [下方章节](#运单扫码回流替代纸质勾选--手工转录) | 在用 |
-| `sales_insight/` | **销售分析 + 安全库存提醒 + Safety Stock 回写 ERP** | `ERP回写-Mac.command` → `erp_writeback_gui.py`「销售分析」页；或 `python3 sales_insight/sales_insight.py <销售数据.xlsx> --products <product.product.xlsx>` | [sales_insight/README.md](sales_insight/README.md) | 在用 |
-| `sales_insight/safety_writeback.py` | **安全库存直写**（运营的表 + 产品主数据 → `Safety Stock` 回写表，**不要销售数据**） | `ERP回写-Mac.command` →「安全库存直写」页；或 `python3 sales_insight/safety_writeback.py <安全库存表.xlsx> --products <product.product.xlsx>` | [sales_insight/README.md](sales_insight/README.md) | 在用 |
 | `vo_orders/export_kits.py` | **套件对照表导出**（Odoo 只读 BoM → `套件对照表.csv`，同事不连 Odoo 也能让面单按货聚合把套件归到基础品，ISSUES [拣货面单] S） | `python3 vo_orders/export_kits.py [-o 路径]`（开发机跑，文件发给同事放程序旁） | [产出文件](#产出文件) 段的「套件对照表（离线）」 + 脚本 docstring | 在用 |
-| `vo_orders/fs_writeback.py` | **FS 回写**（采购单 → 供应商代号写回产品主数据 `FS`） | `ERP回写-Mac.command` →「FS 回写」页；或 `python3 vo_orders/fs_writeback.py <purchase.order.xlsx> <product.product.xlsx>` | [下方章节](#erp-回写三条销售分析--安全库存直写--fs-回写) + 脚本 docstring | 在用 |
-| `po_reconcile/` | **采购对账**（采购 PO ↔ 财务 PO，算未到货量） | `python3 po_reconcile/po_reconcile.py <purchase.order.xlsx> --buyer P… --finance P…` | [po_reconcile/README.md](po_reconcile/README.md) | 算法就绪，待真实干净数据验证 |
-| `po_frequency/` | **采购数量与频次**（指定供应商采购导出 → 每产品次数/数量 + 逐笔明细，纯整理不下结论） | `python3 po_frequency/po_frequency.py <purchase.order.xlsx> [--vendor …]` | [po_frequency/README.md](po_frequency/README.md) | 在用 |
-| `odoo_api/restock.py` | **备货汇总（每周三）**（Odoo **只读**：VO/GW 零售销量按 BoM 折回基础品 → 常销品的建议数量 / 最近一次与最低价供应商 / 询价单供应商，launchd 周三自动跑） | `python3 odoo_api/restock.py` | [下方章节](#备货汇总每周三odoo_apirestockpy--quote_fillpy) + [odoo_api/README.md](odoo_api/README.md) | 在用（2026-11-08 起） |
-| `odoo_api/quote_fill.py` | **询价单回填**（Anna 导出的空询价单 + 本周备货汇总 → 可导入的询价单表：该家的独家需补品 + 近 3 个月最低价是该家的需补品） | `python3 odoo_api/quote_fill.py <空询价单.xlsx>` | 同上 | 在用（2026-11-08 起，待首张真实询价单） |
-| `odoo_api/b2b_stock.py` | **B2B 可用库存（每天）**（Odoo **只读**：WH/Stock 在手 × 出库预留按 天猫 / 已付款（SO 标签 `可以打包`）/ 未付款 分类 → 两列可用、占用明细带客户别称（SO 标签）；按 SO 一单一筛（整单缺货 + 标签付款 / 发票付款）；仓库待打包清单；已付款单缺货时的冲突提示） | Windows：双击 `B2B-Stock-Windows.bat`（`install` 注册工作日 09:00 定时）；或 `python3 odoo_api/b2b_stock.py` | [下方章节](#b2b-可用库存每天odoo_apib2b_stockpy) + [odoo_api/README.md](odoo_api/README.md) | 在用（2026-11-15 起，Windows 定时待装） |
-| `odoo_api/stock_report.py` | **库存周报**（销量 × 在手 × 安全库存 三合一）——**已搁置**，2026-11-08 起周频定时改跑 `restock.py`；拉数函数仍被它复用 | `python3 odoo_api/discover.py`（环境探针）→ `python3 odoo_api/stock_report.py` | [odoo_api/README.md](odoo_api/README.md) | 搁置 |
-| `lot_entry/` | **入库批次录入**（Odoo 入库单导出 → 操作员录入表 → 批次/效期/数量导回 Odoo 的导入表 + 核对清单；一个入口按文件内容自动分流） | VO 拉单 GUI 的「入库批次」标签页；拖 xlsx 到 `Lot-Entry-Windows.bat` / 双击 `Lot-Entry-Mac.command`；或 `python3 lot_entry/lot_entry.py <xlsx>` | [lot_entry/README.md](lot_entry/README.md) | 建设中（2026-10-11 起，待仓库实测） |
 | `return_intake/` | **天猫退货入库**（ECMS 异常拦截订单导出 → 汇总表 + 点货表 + 退款 Credit 导入表；仓库拆包时**一次点货**填实收 / 不可售 / 批次 / MHD → 差异清单 + 按实收建退货 PO 的导入表 → PO 确认后入库单导出 + 点货表 → Lot_Import；**全程不连 Odoo**（套件靠 `套件对照表.csv`），**数据对不上整表不出**） | `python -m return_intake.return_intake sheet <导出…> --start N` → `po <点货表…>` → `lot <入库单导出> <点货表…>`；VOTool「退货入库」标签页同三步；有 skill | [下方章节](#天猫退货入库ecms-退货包裹--一次点货) + 脚本 docstring | 建设中（2026-11-27 起，点货 / lot 待仓库实测） |
-| `make_labels.py` | **储位标签生成**（储位编码 → 每码一页 QR + 人眼可读文字标签 PDF；尺寸驱动、热敏点阵对齐）；`--code128` 出 **Code128 条码贴纸**（条码在上、数字在下） | `python3 make_labels.py <储位.xlsx / codes.txt>`；`python3 make_labels.py --code128 <号码…>` | 脚本 docstring | 在用 |
-| `dashboard/` | **采购订单跟踪表**（销售 ↔ 采购，询价与在途阶段不进 ERP）：一个工作簿两张脸——`录入` 照搬 Jürgen 的转置模板、`总览` 行式只读且公式实时联动；另有从 Odoo **只读**离线导出的产品查找表。看板版 `make_board_xlsx.py` 与 artifact 版 `board.html` **均已挂起，代码保留** | `python3 dashboard/make_order_sheet.py`；字典 `python3 dashboard/export_product_dict.py` | [下方章节](#采购订单跟踪表销售--采购) + 脚本 docstring | 建设中 |
+| **二、B2B 销售与出口** | | | | |
+| `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill。一次性：`python3 -m so_import.backfill_ref <PDF 文件夹>` 给旧 SO 回填 Bestellung 号 | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
+| `packing_list/` | **出口箱单**（B2B，SO 或出库单导出 → Packing List 半成品；出库单带批次/效期；`--so` 直连 Odoo 并按箱规主数据预估箱号/托盘/毛重/体积） | VO 拉单 GUI 的「箱单」标签页；或 `python3 packing_list/packing_list.py <sale.order.xlsx 或 stock.picking.xlsx>`；或 `python3 packing_list/packing_list.py --so S04162 [S…]`（只 CLI） | [下方章节](#出口箱单b2b) | 在用 |
+| `direct_ship/` | **直邮代发**（To B 客户直邮小包：主单 = 永不确认的报价单（客户订货 + 单价，仓库 = 客户专属仓库）；每日发货表 → 当日发货 SO 导入表（单号 `LXYYYYMMDD-N`），**单价按主单产品行先进先出**、跨批拆行写死单价；包裹费一月一结 → 月度包裹费 SO `LXYYYYMM-PACK`（阶梯价写在 config.py 的 `DIRECT_SHIP_PACKING`）；同时按「所有未出库每日 SO − 客户仓库在手 − 在途」出 WH → 客户仓库的调拨导入表，WH 也不够的列「先补收货」+ 未完成收货单；主单加了客户新订单后 `stock` 出备货调拨表 + 补货清单（近一月最低净价供应商，无则历史最近一次）；`ready` 确认前查够不够；只读核对单张 SO 的确认 / 出库 / 开票；结余台账：主单 − 每日 SO = 应剩，对仓库在手、对单价。**只读 Odoo**，公开库不写客户名，主单号由参数给） | `python3 -m direct_ship.direct_ship so <发货表.xlsx> --master <主单> [--date YYYY-MM-DD]` / `month YYYY-MM --master <主单>` / `report --master <主单>`（给客户的库存表：下单 − 寄出，不含内部库存状态，`so` 顺带出）/ `stock --master <主单>`（主单加新单后：调拨 + 补货清单）/ `ready <SO>` / `check <SO>` / `ledger --master <主单>`；有 skill | [启动说明/运行指令.md](启动说明/运行指令.md) 二十四 + 脚本 docstring | 在用（2026-12-12 起） |
+| `b2b_stock/b2b_stock.py` | **B2B 可用库存（每天）**（Odoo **只读**：WH/Stock 在手 × 出库预留按 天猫 / 已付款（SO 标签 `可以打包`）/ 未付款 分类 → 两列可用、占用明细带客户别称（SO 标签）；按 SO 一单一筛（整单缺货 + 标签付款 / 发票付款）；仓库待打包清单；已付款单缺货时的冲突提示） | Windows：双击 `B2B-Stock-Windows.bat`（`install` 注册工作日 09:00 定时）；或 `python3 b2b_stock/b2b_stock.py` | [下方章节](#b2b-可用库存每天odoo_apib2b_stockpy) + [odoo_api/README.md](odoo_api/README.md) | 在用（2026-11-15 起，Windows 定时待装） |
+| `invoice/price_check.py` | **发票比价核对**（客户发票 / 销售单 → 逐行 SO 净价 × 开票净价 × 发票日前最近一张 PO 价 → 单件毛利与毛利率；**两边一律比去税净价**，首列 PZN；开票价 ≠ SO 价、税码不一致、毛利 ≤ 0 标 ⚠） | `python3 -m invoice.price_check INV/2026/11/0069 S04094 [--since 2026-10-01]`（无 GUI，需 Odoo 凭据）；有 skill | [下方章节](#发票比价核对售价-vs-采购价) + 脚本 docstring | 在用（2026-11-06 起） |
+| `invoice/invoice_reprice.py` | **草稿发票批量改价**（Odoo 导出的单张草稿客户发票 + 一张价格表 → 可直接导入的改价表（3 列）+ 核对表 + 改前快照；按完整产品编码匹配、取发票日有效价；导入后 `verify` 比对改前 / 改后导出，只允许单价与由它重算的金额变化；**纯文件进出，不连 Odoo**） | `python3 -m invoice.invoice_reprice build <发票导出> <价格表导出>` → Odoo 导入 → `verify <改前> <改后> --expect <导入表>`；有 skill | [下方章节](#草稿发票批量改价按价格表) + 脚本 docstring | 在用（2026-11-17 起） |
+| `sad_export/` | **JD 问题包裹 SAD 归类**（荷兰出口申报单批次 → 挑出没有出境确认的问题包裹 + 每单一份 Exit Confirmed 正常件 + 填好的 POE 用 Export statement；源文件夹只读，**任一异常整批不出**） | `python3 -m sad_export.sad_batch verify …` → `run <源文件夹> <输出目录>`（无 GUI，需系统 `pdftotext`）；有 skill | [下方章节](#jd-问题包裹-sad-归类荷兰出口申报单--poe-声明) + 脚本 docstring | 在用（2026-10-16 起） |
+| **三、采购与入库** | | | | |
+| `po_import/` | **PO 导入表**（批发商 Rechnung/Lieferschein PDF → 填进 Odoo 导出的空 purchase.order 模板 → 可直接导入的 PO 表；认三家批发商版式 + dm 小票扫描件（OCR + 品名对照表）；单价 AEP 净价、税按税码分 7%/19%，PZN 经 Odoo API 精确匹配，**匹配异常 / 合计对不上 / 单号已录过 整表不出**；出表后顺带出**采购价更新表**（发票价 vs 产品 Purchase 页供应商价，product.supplierinfo 导入表）；`supplierinfo_cleanup` 一次性清理多条生效价） | `python3 -m po_import.po_from_pdf <PDF> <purchase.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill | [下方章节](#po-导入表批发商-rechnunglieferschein-pdf--odoo-采购单) + 脚本 docstring | 建设中（2026-10-20 起，待首张真模板导入验证） |
+| `restock/restock.py` | **备货汇总（每周三）**（Odoo **只读**：VO/GW 零售销量按 BoM 折回基础品 → 常销品的建议数量 / 最近一次与最低价供应商 / 询价单供应商，launchd 周三自动跑） | `python3 restock/restock.py` | [下方章节](#备货汇总每周三odoo_apirestockpy--quote_fillpy) + [odoo_api/README.md](odoo_api/README.md) | 在用（2026-11-08 起） |
+| `restock/quote_fill.py` | **询价单回填**（Anna 导出的空询价单 + 本周备货汇总 → 可导入的询价单表：该家的独家需补品 + 近 3 个月最低价是该家的需补品） | `python3 restock/quote_fill.py <空询价单.xlsx>` | 同上 | 在用（2026-11-08 起，待首张真实询价单） |
+| `reorder/` | **订货辅助**（需求清单 × purchase order → 订货决策表） | `Reorder-Mac.command` / `Reorder-Windows.bat` → `reorder/reorder_gui.py` | [订货辅助输入说明](启动说明/订货辅助输入说明.md) | 在用 |
 | `procure/` | **采购缺口 + 报价比较**（销售单 → 每产品缺多少 × 曾在哪几家买过 → 产品 × 供应商的报价比较；询价/分配/已下单量手填，重跑不冲掉） | `python3 -m procure.gap_report S04018 S04029`（无 GUI，需 Odoo 凭据） | [下方章节](#采购缺口--报价比较销售单驱动) + 脚本 docstring | 建设中 |
 | `procure/po_price.py` | **采购价格收集表**（销售单 → 一品一行摊开它 SO 创建日前 N 个月的每一笔采购；**纯收集，成本列留空由人填**） | `python3 -m procure.po_price S04041 S04042`（无 GUI，需 Odoo 凭据） | [下方章节](#采购价格收集表成本核算用) + 脚本 docstring | 在用 |
-| `procure/price_check.py` | **发票比价核对**（客户发票 / 销售单 → 逐行 SO 净价 × 开票净价 × 发票日前最近一张 PO 价 → 单件毛利与毛利率；**两边一律比去税净价**，首列 PZN；开票价 ≠ SO 价、税码不一致、毛利 ≤ 0 标 ⚠） | `python3 -m procure.price_check INV/2026/11/0069 S04094 [--since 2026-10-01]`（无 GUI，需 Odoo 凭据）；有 skill | [下方章节](#发票比价核对售价-vs-采购价) + 脚本 docstring | 在用（2026-11-06 起） |
-| `procure/tmall_margin.py` | **天猫真实业绩 vs 采购成本**（天猫后台履约单导出 → 按天猫结算供货价算销售额，扣退货 credit，按窗口内采购加权均价算成本 → 毛利；另比 Odoo VO_/GW_ 销售单净价偏差；另出 Odoo 待调价清单） | `python3 -m procure.tmall_margin <导出…> --start 2026-01-01 --end 2026-12-10`（无 GUI，需 Odoo 凭据） | [下方章节](#天猫真实业绩-vs-采购成本) + 脚本 docstring | 在用（2026-12-12 起） |
-| `procure/invoice_reprice.py` | **草稿发票批量改价**（Odoo 导出的单张草稿客户发票 + 一张价格表 → 可直接导入的改价表（3 列）+ 核对表 + 改前快照；按完整产品编码匹配、取发票日有效价；导入后 `verify` 比对改前 / 改后导出，只允许单价与由它重算的金额变化；**纯文件进出，不连 Odoo**） | `python3 -m procure.invoice_reprice build <发票导出> <价格表导出>` → Odoo 导入 → `verify <改前> <改后> --expect <导入表>`；有 skill | [下方章节](#草稿发票批量改价按价格表) + 脚本 docstring | 在用（2026-11-17 起） |
 | `phoenix_lookup/` | **Phoenix / GEHE 查价 + 比价**（GEHE POINT 用 `gehe_runner.js`：每个 PZN 一个只读详情页，取 AEP / Sonderpreis / 可订数量 / 效期 / 送达日 / 替代 PZN；两家结果一起给就出比价表。Phoenix：一组 PZN / 带 PZN 的表 → 在已登录的 Phoenix Apothekenportal 页面里后台查：商品搜索 + 详情页取 AEP / 阶梯价 / 库存状态 / 销售状态，数字助手取效期 / 1 件净进价 / 缺货原因 / 入库日期 → 结果 JSON 下载 → 与原表合成一张表；**只读，脚本拦截一切下单指令**，用户本人登录，不连 Odoo） | `python -m phoenix_lookup.phoenix_lookup pzns <xlsx 或 PZN…>` → 浏览器里跑 `phoenix_lookup/runner.js` / `gehe_runner.js` → `xlsx <phoenix_src_….json> <结果.json…>`；有 skill | [启动说明/运行指令.md](启动说明/运行指令.md) 二十三 + 脚本 docstring | 在用（2026-12-11 起） |
-| `direct_ship/` | **直邮代发**（To B 客户直邮小包：主单 = 永不确认的报价单（客户订货 + 单价，仓库 = 客户专属仓库）；每日发货表 → 当日发货 SO 导入表（单号 `LXYYYYMMDD-N`），**单价按主单产品行先进先出**、跨批拆行写死单价；包裹费一月一结 → 月度包裹费 SO `LXYYYYMM-PACK`（阶梯价写在 config.py 的 `DIRECT_SHIP_PACKING`）；同时按「所有未出库每日 SO − 客户仓库在手 − 在途」出 WH → 客户仓库的调拨导入表，WH 也不够的列「先补收货」+ 未完成收货单；主单加了客户新订单后 `stock` 出备货调拨表 + 补货清单（近一月最低净价供应商，无则历史最近一次）；`ready` 确认前查够不够；只读核对单张 SO 的确认 / 出库 / 开票；结余台账：主单 − 每日 SO = 应剩，对仓库在手、对单价。**只读 Odoo**，公开库不写客户名，主单号由参数给） | `python3 -m direct_ship.direct_ship so <发货表.xlsx> --master <主单> [--date YYYY-MM-DD]` / `month YYYY-MM --master <主单>` / `report --master <主单>`（给客户的库存表：下单 − 寄出，不含内部库存状态，`so` 顺带出）/ `stock --master <主单>`（主单加新单后：调拨 + 补货清单）/ `ready <SO>` / `check <SO>` / `ledger --master <主单>`；有 skill | [启动说明/运行指令.md](启动说明/运行指令.md) 二十四 + 脚本 docstring | 在用（2026-12-12 起） |
-| `shared_skills/` | **共享版 skill 打包**（给同事的英文 skill：仓库源 SKILL.md + 原样复制的脚本 → 仓库外的 skill 文件夹 + zip + 中英使用说明 + 合成样例；校验 frontmatter、拒绝连 Odoo / 绝对路径，冒烟跑通才出 zip）。目前只有 `invoice-reprice` | `python3 shared_skills/build.py [-o <仓库外目录>]` | [启动说明/运行指令.md](启动说明/运行指令.md) 二十一 + 脚本 docstring | 在用（2026-11-18 起） |
-| `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill。一次性：`python3 -m so_import.backfill_ref <PDF 文件夹>` 给旧 SO 回填 Bestellung 号 | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
-| `po_import/` | **PO 导入表**（批发商 Rechnung/Lieferschein PDF → 填进 Odoo 导出的空 purchase.order 模板 → 可直接导入的 PO 表；认三家批发商版式 + dm 小票扫描件（OCR + 品名对照表）；单价 AEP 净价、税按税码分 7%/19%，PZN 经 Odoo API 精确匹配，**匹配异常 / 合计对不上 / 单号已录过 整表不出**；出表后顺带出**采购价更新表**（发票价 vs 产品 Purchase 页供应商价，product.supplierinfo 导入表）；`supplierinfo_cleanup` 一次性清理多条生效价） | `python3 -m po_import.po_from_pdf <PDF> <purchase.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill | [下方章节](#po-导入表批发商-rechnunglieferschein-pdf--odoo-采购单) + 脚本 docstring | 建设中（2026-10-20 起，待首张真模板导入验证） |
-| `sad_export/` | **JD 问题包裹 SAD 归类**（荷兰出口申报单批次 → 挑出没有出境确认的问题包裹 + 每单一份 Exit Confirmed 正常件 + 填好的 POE 用 Export statement；源文件夹只读，**任一异常整批不出**） | `python3 -m sad_export.sad_batch verify …` → `run <源文件夹> <输出目录>`（无 GUI，需系统 `pdftotext`）；有 skill | [下方章节](#jd-问题包裹-sad-归类荷兰出口申报单--poe-声明) + 脚本 docstring | 在用（2026-10-16 起） |
+| `lot_entry/` | **入库批次录入**（Odoo 入库单导出 → 操作员录入表 → 批次/效期/数量导回 Odoo 的导入表 + 核对清单；一个入口按文件内容自动分流） | VO 拉单 GUI 的「入库批次」标签页；拖 xlsx 到 `Lot-Entry-Windows.bat` / 双击 `Lot-Entry-Mac.command`；或 `python3 lot_entry/lot_entry.py <xlsx>` | [lot_entry/README.md](lot_entry/README.md) | 建设中（2026-10-11 起，待仓库实测） |
+| `dashboard/` | **采购订单跟踪表**（销售 ↔ 采购，询价与在途阶段不进 ERP）：一个工作簿两张脸——`录入` 照搬 Jürgen 的转置模板、`总览` 行式只读且公式实时联动；另有从 Odoo **只读**离线导出的产品查找表。看板版 `make_board_xlsx.py` 与 artifact 版 `board.html` **均已挂起，代码保留** | `python3 dashboard/make_order_sheet.py`；字典 `python3 dashboard/export_product_dict.py` | [下方章节](#采购订单跟踪表销售--采购) + 脚本 docstring | 建设中 |
+| `po_reconcile/` | **采购对账**（采购 PO ↔ 财务 PO，算未到货量） | `python3 po_reconcile/po_reconcile.py <purchase.order.xlsx> --buyer P… --finance P…` | [po_reconcile/README.md](po_reconcile/README.md) | 算法就绪，待真实干净数据验证 |
+| `po_frequency/` | **采购数量与频次**（指定供应商采购导出 → 每产品次数/数量 + 逐笔明细，纯整理不下结论） | `python3 po_frequency/po_frequency.py <purchase.order.xlsx> [--vendor …]` | [po_frequency/README.md](po_frequency/README.md) | 在用 |
+| **四、主数据回写与标签** | | | | |
+| `sales_insight/` | **销售分析 + 安全库存提醒 + Safety Stock 回写 ERP** | `ERP回写-Mac.command` → `sales_insight/erp_writeback_gui.py`「销售分析」页；或 `python3 sales_insight/sales_insight.py <销售数据.xlsx> --products <product.product.xlsx>` | [sales_insight/README.md](sales_insight/README.md) | 在用 |
+| `sales_insight/safety_writeback.py` | **安全库存直写**（运营的表 + 产品主数据 → `Safety Stock` 回写表，**不要销售数据**） | `ERP回写-Mac.command` →「安全库存直写」页；或 `python3 sales_insight/safety_writeback.py <安全库存表.xlsx> --products <product.product.xlsx>` | [sales_insight/README.md](sales_insight/README.md) | 在用 |
+| `vo_orders/fs_writeback.py` | **FS 回写**（采购单 → 供应商代号写回产品主数据 `FS`） | `ERP回写-Mac.command` →「FS 回写」页；或 `python3 vo_orders/fs_writeback.py <purchase.order.xlsx> <product.product.xlsx>` | [下方章节](#erp-回写三条销售分析--安全库存直写--fs-回写) + 脚本 docstring | 在用 |
+| `labels/make_labels.py` | **储位标签生成**（储位编码 → 每码一页 QR + 人眼可读文字标签 PDF；尺寸驱动、热敏点阵对齐）；`--code128` 出 **Code128 条码贴纸**（条码在上、数字在下） | `python3 labels/make_labels.py <储位.xlsx / codes.txt>`；`python3 labels/make_labels.py --code128 <号码…>` | 脚本 docstring | 在用 |
+| **五、分析** | | | | |
+| `tmall_margin/tmall_margin.py` | **天猫真实业绩 vs 采购成本**（天猫后台履约单导出 → 按天猫结算供货价算销售额，扣退货 credit，按窗口内采购加权均价算成本 → 毛利；另比 Odoo VO_/GW_ 销售单净价偏差；另出 Odoo 待调价清单） | `python3 -m tmall_margin.tmall_margin <导出…> --start 2026-01-01 --end 2026-12-10`（无 GUI，需 Odoo 凭据） | [下方章节](#天猫真实业绩-vs-采购成本) + 脚本 docstring | 在用（2026-12-12 起） |
+| `odoo_api/stock_report.py` | **库存周报**（销量 × 在手 × 安全库存 三合一）——**已搁置**，2026-11-08 起周频定时改跑 `restock.py`；拉数函数仍被它复用 | `python3 odoo_api/discover.py`（环境探针）→ `python3 odoo_api/stock_report.py` | [odoo_api/README.md](odoo_api/README.md) | 搁置 |
+| **六、底座（不单独运行）** | | | | |
 | `common/` | 跨流水线共享层（Excel 排版 / 供应商简称 / 采购画像 / Supply Remark 分段 / 本地 config；2026-12-13 起另有 Odoo 只读查询原语 `odoo_query`、套件折算与对照表 `kits`、PZN 归一 `pzn`、去税净价 `tax`、PDF 读取 `pdfdoc`、`StopError`、进度输出 `log`）。**流水线之间不互相 import，被第二条流水线用到的函数搬进这里** | 不单独运行 | — | — |
+| `odoo_api/` | **Odoo 只读客户端**（`odoo_client.py`：XML-RPC、只读白名单在客户端挡写；`discover.py` 字段探查）。2026-12-13 起只放客户端，业务流水线已迁出 | 不单独运行 | [odoo_api/README.md](odoo_api/README.md) | 在用 |
+| `shared_skills/` | **共享版 skill 打包**（给同事的英文 skill：仓库源 SKILL.md + 原样复制的脚本 → 仓库外的 skill 文件夹 + zip + 中英使用说明 + 合成样例；校验 frontmatter、拒绝连 Odoo / 绝对路径，冒烟跑通才出 zip）。目前只有 `invoice-reprice` | `python3 shared_skills/build.py [-o <仓库外目录>]` | [启动说明/运行指令.md](启动说明/运行指令.md) 二十一 + 脚本 docstring | 在用（2026-11-18 起） |
 
 双击运行脚本一律留在**仓库根目录**（同事的使用习惯），内部指向各流水线入口。
 
@@ -84,7 +93,7 @@ C 端口径（`--ref-contains VO,GW`）算出来 **45 个**——口径混用会
 **入库批次录入是「同事不碰 ERP 回写」的有意例外**（2026-10-11 用户定）：它产 Odoo 导入表，但导入仍由人在 Odoo 里手工点——脚本不直写 ERP。原定独立启动器、不进 VOTool；2026-10-19 用户改为**也进 VOTool**（「入库批次」标签页，ISSUES R8），独立启动器保留给仓库操作员拖拽用。
 
 **两个 GUI 是刻意分开的，不是忘了合并**：`vo_orders/gui.py`（VOTool）给办公室同事用，
-里面**没有任何 ERP 回写入口**；`erp_writeback_gui.py` 是个人月频维护工具，产 ERP 导入文件。
+里面**没有任何 ERP 回写入口**；`sales_insight/erp_writeback_gui.py` 是个人月频维护工具，产 ERP 导入文件。
 同事没有入口就不会误触回写（2026-07-08 决定，2026-08-01 加 GUI 时复核维持）。
 后者只在 Mac 上跑源码，不打包 exe。
 
@@ -429,7 +438,7 @@ python3 vo_orders/stage2.py --erp <ERP导出> --cancel-list <取消订单清单>
 
 ## ERP 回写三条（销售分析 / 安全库存直写 / FS 回写）
 
-这三条共用入口 `ERP回写-Mac.command` → `erp_writeback_gui.py`，是**个人月频维护工具**，
+这三条共用入口 `ERP回写-Mac.command` → `sales_insight/erp_writeback_gui.py`，是**个人月频维护工具**，
 产出的是给 Odoo 导入界面用的文件——**上传一律保持人工**，脚本不碰 ERP。
 
 | | 销售分析 · 安全库存 | 安全库存直写 | FS 回写 |
@@ -550,7 +559,7 @@ VO Test Order 是虚拟库存映射测试单，单价恒为 0，不剔会把最�
 
 ## 发票比价核对（售价 vs 采购价）
 
-`procure/price_check.py`。给定若干客户发票号（或 SO 号，取其下已过账的客户发票）→ 每张发票一张表，
+`invoice/price_check.py`。给定若干客户发票号（或 SO 号，取其下已过账的客户发票）→ 每张发票一张表，
 逐行对上 SO 价和最近一张采购价，确认售价、毛利是不是都对。聊天里打印 Markdown 表，同时落
 `output/YYYYMMDD/比价-<参数>-YYYYMMDD.xlsx`（每张发票一个 sheet，冻结 PZN + 品名）。跑法见
 [运行指令 · 十七](启动说明/运行指令.md)。
@@ -581,7 +590,7 @@ VO Test Order 是虚拟库存映射测试单，单价恒为 0，不剔会把最�
 
 ## 天猫真实业绩 vs 采购成本
 
-`procure/tmall_margin.py`（ISSUES [天猫业绩] A，2026-12-12）。Odoo 里天猫 VO_ / GW_ 销售单的单价不准，
+`tmall_margin/tmall_margin.py`（ISSUES [天猫业绩] A，2026-12-12）。Odoo 里天猫 VO_ / GW_ 销售单的单价不准，
 以天猫后台「履约单」导出的真实结算价算业绩，与 Odoo 采购价比毛利。跑法见 [运行指令 · 二十五](启动说明/运行指令.md)。
 
 口径（2026-12-12 用户定）：
@@ -601,7 +610,7 @@ VO Test Order 是虚拟库存映射测试单，单价恒为 0，不剔会把最�
 
 ## 草稿发票批量改价（按价格表）
 
-`procure/invoice_reprice.py`（ISSUES [发票改价] A）。把一张**草稿**客户发票的产品单价批量改成某张 Odoo 价格表上的价。
+`invoice/invoice_reprice.py`（ISSUES [发票改价] A）。把一张**草稿**客户发票的产品单价批量改成某张 Odoo 价格表上的价。
 **纯文件进出、不连 Odoo、不读 `config.py`**——账号 key 有写权限，数据一律由人从 Odoo 界面导出（2026-11-17 用户定）。
 跑法见 [运行指令 · 二十](启动说明/运行指令.md)。
 
@@ -795,14 +804,14 @@ Claude 侧流程见 `.claude/skills/SAD水印归类/SKILL.md`。
 一旦出现「财务单已收 > 订购量」说明前提被破，脚本**拒绝生成回写导入表并以退出码 2 中止**——
 负的未到量在满足前提的数据上不可能发生，此时回写只会把错误写进 ERP。
 
-## B2B 可用库存（每天，`odoo_api/b2b_stock.py`）
+## B2B 可用库存（每天，`b2b_stock/b2b_stock.py`）
 
 ISSUES `[B2B可用] A`（2026-11-15）。Odoo 的 Available Quantity = Quantity − Reserved，而预留是**先到先得、全自动**的
 （确认 SO 时、入库确认的同一事务里、每天 OdooBot 定时任务），没付款的批发单也照样占着货；SO 上的客户是开票主体，
 销售看不出是哪位客户。这张表把占用按付款状态拆开，并带上销售维护的客户别称。Odoo 对脚本**只读**，不改任何配置。
 
 ```bash
-python3 odoo_api/b2b_stock.py              # → output/YYYYMMDD/B2B可用库存-YYYYMMDD.xlsx（config.py 配了 B2B_STOCK_OUTDIR 就写那里）
+python3 b2b_stock/b2b_stock.py              # → output/YYYYMMDD/B2B可用库存-YYYYMMDD.xlsx（config.py 配了 B2B_STOCK_OUTDIR 就写那里）
 ```
 
 **定时跑在 Windows 上**（销售和仓库在那边看）：根目录 `B2B-Stock-Windows.bat`——双击 = 立即跑一次；`B2B-Stock-Windows.bat install` = 注册任务计划程序（周一至周五 09:00，排在天猫 08:00 批量确认之后；机器当时没开会在开机后补跑一次）；`uninstall` 删除。前提：Windows 上装好 Python、`config.py` 配好 `ODOO`（只读 key）和 `ODOO_EXCLUDE_VENDORS`、能连上 Odoo。日志追加到 `output\odoo_api.log`。
@@ -824,15 +833,15 @@ python3 odoo_api/b2b_stock.py              # → output/YYYYMMDD/B2B可用库存
 | `待打包` | 带 `可以打包` 的单逐行：状态（货齐可打包 / 等货 / 需先确认 SO）/ SO / 别称 / 销售员 / SKU / 产品 / 需求 / 已预留 / 缺口 / 本单货齐 / 出库单 |
 | `冲突` | 已付款单缺货时：同品有空闲库存没预留上（点 Check Availability）、或被未付款单预留着（人工 Unreserve 后再 Check Availability）|
 
-## 备货汇总（每周三，`odoo_api/restock.py` + `quote_fill.py`）
+## 备货汇总（每周三，`restock/restock.py` + `quote_fill.py`）
 
 ISSUES `[备货提醒] A`（2026-11-08）。每周三固定出一张备货汇总，每条提醒自带现成方案：
 **建议数量、供应商、上次采购价**。Odoo 对脚本**只读**：询价单由 Anna 在 Odoo 建好导出，
 脚本补行写数，Anna 核对后手动导入——ERP 数据不干净，写权限会增加复杂度且责任难界定。
 
 ```bash
-python3 odoo_api/restock.py                          # → output/YYYYMMDD/备货汇总-YYYYMMDD.xlsx
-python3 odoo_api/quote_fill.py <空询价单.xlsx>       # → output/YYYYMMDD/<PO号>_询价单回填.xlsx
+python3 restock/restock.py                          # → output/YYYYMMDD/备货汇总-YYYYMMDD.xlsx
+python3 restock/quote_fill.py <空询价单.xlsx>       # → output/YYYYMMDD/<PO号>_询价单回填.xlsx
 ```
 
 口径（逐条与用户对齐）：
@@ -958,18 +967,18 @@ Python + pandas + openpyxl。
 - [x] **补货预判清单 动态安全库存 + 套件并入基础品**（`vo_orders/safety_dynamic.py`，2026-11-08，ISSUES 安全库存 A）：ERP 静态 `Safety Stock` 不再读；出表时 Odoo 只读现拉 12 周 VO/GW 零售周均（BoM 折算），安全库存 = 周均 × 2、周均 < 10 不设；组合装并进基础品一行（今日需求按 BoM 系数、在手取基础品、`含套件` 列注明；Barcode / Name / Picking Name / FS / Supply Remark 也取基础品自己的，当天只有套件订单也不会空，2026-12-10 ISSUES 补货预判 F）；拉不到则降级。单测 7。
 - [x] **安全库存直写**（`sales_insight/safety_writeback.py`，2026-09-22）：运营的表 + 产品主数据 → `Safety Stock` 回写表，**不需要销售数据**；以安全库存表为 SKU 全集（`sales_insight` 是以销售导出为全集，表里有、导出里没有的会被丢掉）。**不写 `Supply Remark`**——源表没有备注列，列整个不出现 Odoo 就不碰该字段。四条「宁可报错也不出表」：值为 0/空/负数/小数、源表重复 SKU、产品主数据同 SKU 多行、值列命中多个口径。构造数据测试 28 项。
 - [x] **FS 回写**（`vo_orders/fs_writeback.py`）：采购画像 → 供应商**代号**写回产品主数据 `FS`；`--sample N` 按覆盖面挑试水样本；人写的采购判断整行跳过；滤掉测试单与费用类 SKU；**只写 FS，不碰 `Supply Remark`**（那字段属于运营）。
-- [x] **ERP 回写 GUI**（`erp_writeback_gui.py`）：销售分析 / 安全库存直写 / FS 回写三页，个人月频维护用。**与 VOTool 刻意分开**——同事界面里没有任何 ERP 回写入口就不会误触（2026-07-08 决定，2026-08-01 复核维持）；只在 Mac 跑源码，不打包 exe。
+- [x] **ERP 回写 GUI**（`sales_insight/erp_writeback_gui.py`）：销售分析 / 安全库存直写 / FS 回写三页，个人月频维护用。**与 VOTool 刻意分开**——同事界面里没有任何 ERP 回写入口就不会误触（2026-07-08 决定，2026-08-01 复核维持）；只在 Mac 跑源码，不打包 exe。
 - [x] **前两条回写首次真正导入 ERP 并反向复核**（2026-08-02）：FS 1569/1569 一致；人写值与费用类 SKU 两道保护实证生效；`Supply Remark` 重跑替换而非堆叠、人写原文保住。产品主数据导出条件由此写死为**只勾 `can be sold`**。
 - [x] **采购数量+频次**（`po_frequency/po_frequency.py`）：单一供应商 purchase.order 行式导出 → `Summary`（每产品：采购频次/总量/均·最·大 per purchase/首末采购/跨度/平均间隔）+ `Details` 两 sheet 英文表头；`--vendor` 子串过滤、`--out` 可覆盖默认落位。复用 `common/po` 归一 + `common/xlsx` 排版（Details 上万行走轻量表头样式，27s→3.3s）。纯数量+频次、不掺结论/分析列。
 - [x] **SKU 归一统一**（`common/po._po_base_sku`）：口径统一为 `([xX]\d+|\*\d+|_VO|_GW)+$`，全仓一套；修掉 `x2_GW` 组合后缀旧规则脱不掉的漏匹配；三调用方（po_frequency / 补货预判 / FS 回写）对称受益。
-- [x] **储位标签生成**（`make_labels.py`）：储位编码 → 每码一页「QR + 人眼可读文字」标签 PDF，尺寸驱动、几何全部吸附打印头点阵（得力 DL720C 40×20mm@203dpi），QR 版本锁定 + 模块边长硬下限校验（低于扫描枪规格直接拒绝），可选退化回测 `--verify` 与 1-bit PNG `--png`。输入吃 Excel（默认 `储位编码` 列，`-c` 可改）或 txt（每行一个），去重保序；产出落 `output/labels/`（`储位标签_QR.pdf` + `储位编码.csv`）。依赖不在主 requirements 里，按需 `pip install -r requirements-labels.txt`。UTF-8 控制台兜底免去 Windows cp1252 崩溃。打印须选「实际大小 / 100%」，否则模块宽被缩放。早期 Code128 三变体版 `make_bin_labels.py` **已删除**（2026-08-15）：其 QR 变体是本脚本的劣化版（模块 0.375mm、位置不吸附点阵、无版本锁定/下限校验、文字按 7 位硬切），独有的 Code128 与 20×40 竖版现场未采用；将来若要，做成本脚本的开关复用同一套点阵吸附与校验，不再另起脚本。
-- [x] **Code128 条码贴纸**（`make_labels.py --code128`，2026-10-26，ISSUES [标签] L1）：照上条约定做成开关而非新脚本。位置参数可多个，**已存在的文件**照旧读（txt / Excel + `-c`），**否则当字面编码**（形如 `.txt/.csv/.xlsx` 但不存在的直接报错，防打错路径被印成条码）。reportlab 自带 Code128（自动 C/B 子集，奇数位数字自动切 B），不加依赖。模块宽 = 放得下「条码 + 两侧各 ≥10 模块静区」的最大整数 dot，低于 0.25mm（2 dot）拒绝；40mm 宽下 12 位数字 25.3mm、15 位 33.5mm，都是 2 dot。条高 11.5mm、数字 Helvetica-Bold 居中在条下，PDF 为矢量矩形且坐标吸附点阵。产出 `output/labels/条码标签_Code128.pdf`（每码一页），`--png` 另出 `png/<编码>.png`；不写 `储位编码.csv`。`--verify` 需 numpy + opencv（可选 pyzbar），不在就跳过。
+- [x] **储位标签生成**（`labels/make_labels.py`）：储位编码 → 每码一页「QR + 人眼可读文字」标签 PDF，尺寸驱动、几何全部吸附打印头点阵（得力 DL720C 40×20mm@203dpi），QR 版本锁定 + 模块边长硬下限校验（低于扫描枪规格直接拒绝），可选退化回测 `--verify` 与 1-bit PNG `--png`。输入吃 Excel（默认 `储位编码` 列，`-c` 可改）或 txt（每行一个），去重保序；产出落 `output/labels/`（`储位标签_QR.pdf` + `储位编码.csv`）。依赖不在主 requirements 里，按需 `pip install -r requirements-labels.txt`。UTF-8 控制台兜底免去 Windows cp1252 崩溃。打印须选「实际大小 / 100%」，否则模块宽被缩放。早期 Code128 三变体版 `make_bin_labels.py` **已删除**（2026-08-15）：其 QR 变体是本脚本的劣化版（模块 0.375mm、位置不吸附点阵、无版本锁定/下限校验、文字按 7 位硬切），独有的 Code128 与 20×40 竖版现场未采用；将来若要，做成本脚本的开关复用同一套点阵吸附与校验，不再另起脚本。
+- [x] **Code128 条码贴纸**（`labels/make_labels.py --code128`，2026-10-26，ISSUES [标签] L1）：照上条约定做成开关而非新脚本。位置参数可多个，**已存在的文件**照旧读（txt / Excel + `-c`），**否则当字面编码**（形如 `.txt/.csv/.xlsx` 但不存在的直接报错，防打错路径被印成条码）。reportlab 自带 Code128（自动 C/B 子集，奇数位数字自动切 B），不加依赖。模块宽 = 放得下「条码 + 两侧各 ≥10 模块静区」的最大整数 dot，低于 0.25mm（2 dot）拒绝；40mm 宽下 12 位数字 25.3mm、15 位 33.5mm，都是 2 dot。条高 11.5mm、数字 Helvetica-Bold 居中在条下，PDF 为矢量矩形且坐标吸附点阵。产出 `output/labels/条码标签_Code128.pdf`（每码一页），`--png` 另出 `png/<编码>.png`；不写 `储位编码.csv`。`--verify` 需 numpy + opencv（可选 pyzbar），不在就跳过。
 - [ ] **采购对账**（`po_reconcile/`）：算法与前提校验已实现、构造数据测试通过；**等真实干净数据验证后再上线**。
-- [x] **备货汇总 + 询价单回填**（`odoo_api/restock.py` / `quote_fill.py`，2026-11-08，ISSUES [备货提醒] A）：VO/GW 前缀零售销量按 phantom BoM 折回基础品 → 常销品（≥6/13 周有销）建议数量 = ⌈备货基数 × 备货周数 − 在手 − 在途⌉（基数 = 近 4 周周均 ×1.2，近期下降用近 4 周周均，周均 <3 有单再补，[备货提醒] B），备货周数按大单量占比分 3 / 1 周；最近一次 + 最低价供应商（去税净价）；单一供应商 → 询价单供应商，`quote_fill.py` 往 Anna 导出的空询价单补行。launchd 改为周三跑它。单测 11；实跑 241 品 / 需补 173 / 询价单供应商 7 家，7 家回填均跑通（合成模板）。
-- [x] **B2B 可用库存**（`odoo_api/b2b_stock.py`，2026-11-15，ISSUES [B2B可用] A）：WH/Stock quant × 未完成出库预留按 天猫 / 已付款（标签 `可以打包`）/ 未付款 分类，两列可用 + 占用明细（别称取 SO 标签）+ 待打包 + 冲突；报价意向按 BoM 折回基础品。2026-11-16 加 `按SO` sheet 与发票付款列（ISSUES [B2B可用] B），单测 11。原单测 9；实跑 1759 品（有 B2B 占用或意向的 221 个），合计 Odoo可用 = 在手 − quant 预留 对平；发现 2 个产品 Odoo 预留账不一致，已进备注。定时放 Windows（`B2B-Stock-Windows.bat install` 注册任务计划程序，周一至周五 09:00），**待在 Windows 上安装并实测**；输出先落 `output/`。
+- [x] **备货汇总 + 询价单回填**（`restock/restock.py` / `quote_fill.py`，2026-11-08，ISSUES [备货提醒] A）：VO/GW 前缀零售销量按 phantom BoM 折回基础品 → 常销品（≥6/13 周有销）建议数量 = ⌈备货基数 × 备货周数 − 在手 − 在途⌉（基数 = 近 4 周周均 ×1.2，近期下降用近 4 周周均，周均 <3 有单再补，[备货提醒] B），备货周数按大单量占比分 3 / 1 周；最近一次 + 最低价供应商（去税净价）；单一供应商 → 询价单供应商，`quote_fill.py` 往 Anna 导出的空询价单补行。launchd 改为周三跑它。单测 11；实跑 241 品 / 需补 173 / 询价单供应商 7 家，7 家回填均跑通（合成模板）。
+- [x] **B2B 可用库存**（`b2b_stock/b2b_stock.py`，2026-11-15，ISSUES [B2B可用] A）：WH/Stock quant × 未完成出库预留按 天猫 / 已付款（标签 `可以打包`）/ 未付款 分类，两列可用 + 占用明细（别称取 SO 标签）+ 待打包 + 冲突；报价意向按 BoM 折回基础品。2026-11-16 加 `按SO` sheet 与发票付款列（ISSUES [B2B可用] B），单测 11。原单测 9；实跑 1759 品（有 B2B 占用或意向的 221 个），合计 Odoo可用 = 在手 − quant 预留 对平；发现 2 个产品 Odoo 预留账不一致，已进备注。定时放 Windows（`B2B-Stock-Windows.bat install` 注册任务计划程序，周一至周五 09:00），**待在 Windows 上安装并实测**；输出先落 `output/`。
 - [x] **询价单放宽到近 3 个月最低价供应商**（2026-11-12，ISSUES [备货提醒] D）：汇总加 近期最低价供应商 / 近期最低净价 / 近期该家最近净价 三列，新 CLI `--low-months`；需补品近期最低价是哪家就进哪家的询价单（所有供应商通用，并列不算），单价取该家近期最近一次净价。单测 14 → 16；P12591（Bären）实跑 1 → 13 行。
 - [x] **共享版 skill 打包**（`shared_skills/build.py`，2026-11-18，ISSUES [发票改价] C）：英文 `invoice-reprice` skill → 仓库外 `../shared-skills/` 的文件夹 + zip + 中英使用说明 + 合成样例；校验 frontmatter / 拒绝连 Odoo 与绝对路径；冒烟在仓库外用样例跑 build + verify。**待同事在 claude.ai 实测一次。**
-- [x] **天猫真实业绩 vs 采购成本**（`procure/tmall_margin.py`，2026-12-12，ISSUES [天猫业绩] A）：天猫履约单导出 + Odoo 只读（credit / 销售单 / 采购单 / BoM）→ 11 sheet 业绩表（退货只扣订单在导出内的部分）。2026-01-01～12-10 两份导出实跑：成本覆盖 99.9%，与原始导出合计一致，三个 SKU 的加权均价独立复算一致。同日加 Odoo 待调价清单（[天猫业绩] B）：154 个 SKU 不一致（偏高 142 / 偏低 12）。
-- [x] **草稿发票批量改价**（`procure/invoice_reprice.py`，2026-11-17，ISSUES [发票改价] A）：发票导出 + 价格表导出 → 3 列改价导入表 + 核对表 + 改前快照，`verify` 比对改前 / 改后导出；纯文件进出不连 Odoo。单测 11；47306 真实导出实跑（001 价格表，2 行改价，取价日退到记账日期），`verify` 用模拟的改后导出验证通过 / 能抓出被改的 Label。**待第一张真实单导入后跑 verify 实测。**
+- [x] **天猫真实业绩 vs 采购成本**（`tmall_margin/tmall_margin.py`，2026-12-12，ISSUES [天猫业绩] A）：天猫履约单导出 + Odoo 只读（credit / 销售单 / 采购单 / BoM）→ 11 sheet 业绩表（退货只扣订单在导出内的部分）。2026-01-01～12-10 两份导出实跑：成本覆盖 99.9%，与原始导出合计一致，三个 SKU 的加权均价独立复算一致。同日加 Odoo 待调价清单（[天猫业绩] B）：154 个 SKU 不一致（偏高 142 / 偏低 12）。
+- [x] **草稿发票批量改价**（`invoice/invoice_reprice.py`，2026-11-17，ISSUES [发票改价] A）：发票导出 + 价格表导出 → 3 列改价导入表 + 核对表 + 改前快照，`verify` 比对改前 / 改后导出；纯文件进出不连 Odoo。单测 11；47306 真实导出实跑（001 价格表，2 行改价，取价日退到记账日期），`verify` 用模拟的改后导出验证通过 / 能抓出被改的 Label。**待第一张真实单导入后跑 verify 实测。**
 - [ ] **库存周报**（`odoo_api/stock_report.py`，**2026-11-08 起搁置**，由备货汇总取代）：XML-RPC **只读**拉数替掉三份手工导出——`sale.report` 自定义窗口销量（默认近 4 周，不用周期写死 12 个月的 `sales_count`）× `stock.quant` 内部库位在手 × 安全库存两路并列（产品自定义字段 vs `orderpoint.product_min_qty`，后者已滤 `trigger=manual` 临时建议）→ `库存周报.xlsx/.csv` + `安全库存不一致.csv`；产品范围取并集（`sale_ok` ∪ 有销量 ∪ 有库存 ∪ 有规则），避免漏掉已下架但仍在卖的货；`discover.py` 环境探针先跑、`test_stock_report.py` 构造数据 21 项断言通过；`launchd` 周一 08:30。**代码就绪，待用真实凭据跑通并与手工导出逐列对拍**。
 - [ ] **采购缺口 + 报价比较**（`procure/gap_report.py`）：销售单 → 缺口（需求 − max(0, 在手 − 他单占用)，四个中间量各占一列可复核）× 采购历史（3 个月内每家的次数/最近日期/单价/数量，窗口为空回落历史最近一次并标灰）→ 汇总对账 + 每单一张备货进度 + 询价录入（长表，一行一个「产品×供应商」，**唯一录入口**，可自己加行问新供应商）+ 报价比较（3+N 列**只读派生**，SUMIFS 从长表实时取）+ 缺口明细，共 6 张 sheet；汇总对账另有 已报价家数/最低报价（从长表实时取）与 未下单/剩余 两条口径不同的差额列（一家一张的「询价-x」底稿 2026-08-30 删除）。走 `odoo_api` 只读。重跑按 `产品代码 (+供应商)` 回收上一版六类手填内容（报价/可供/保质期/交期、分给本单、已下单量），`--fresh` 关掉。**已下单量刻意不从 Odoo PO 取**——本库 PO 是到货后才建的（2026-08-27 实测近 90 天 707 张 PO，95% 已 done、86% 的行全额收货），当下单进度用滞后一个采购周期。**S04018+S04029 实测跑通（2026-08-30 复跑：23 产品 / 17 有缺口 / 询价录入 33 行 / 6 家供应商），等实际询价一轮后再校准。**

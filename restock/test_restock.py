@@ -1,6 +1,6 @@
 """备货汇总 + 询价单回填：构造数据单测，不连 Odoo。
 
-    python3 -m pytest odoo_api/test_restock.py
+    python3 -m pytest restock/test_restock.py
 """
 import os
 import sys
@@ -11,8 +11,8 @@ from openpyxl import Workbook, load_workbook
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from odoo_api import quote_fill as Q  # noqa: E402
-from odoo_api import restock as R  # noqa: E402
+from restock import quote_fill as Q  # noqa: E402
+from restock import restock as R  # noqa: E402
 from common.errors import StopError  # noqa: E402
 
 

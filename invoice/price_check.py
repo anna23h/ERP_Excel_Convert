@@ -1,10 +1,10 @@
 """发票售价 vs 采购价比价表：逐张客户发票，每个产品行对上 SO 价和最近一张采购价。
 
 用法：
-    python3 -m procure.price_check INV/2026/11/0069 INV/2026/11/0070
-    python3 -m procure.price_check S04084 S04094          # 取该 SO 下已过账的客户发票
-    python3 -m procure.price_check S04084 -o /tmp/x
-    python3 -m procure.price_check S04084 --since 2026-10-01   # 只认这天起的 PO
+    python3 -m invoice.price_check INV/2026/11/0069 INV/2026/11/0070
+    python3 -m invoice.price_check S04084 S04094          # 取该 SO 下已过账的客户发票
+    python3 -m invoice.price_check S04084 -o /tmp/x
+    python3 -m invoice.price_check S04084 --since 2026-10-01   # 只认这天起的 PO
 
 固定口径（2026-11-06 用户定，ISSUES [比价]）：
   1. **两边一律比去税后的净价。**本库销售税（19% / 7% Umsatzsteuer）是

@@ -114,7 +114,7 @@ def test_balance_rows_flags_stock_and_price_mismatch():
 def test_custom_so_names():
     assert D.daily_name(date(2026, 12, 11), 47) == "LX20261211-47"
     assert D.month_name("2026-12") == "LX202612-PACK"
-    from procure import price_check as PC
+    from invoice import price_check as PC
     for n in ("S04209", "LX20261211-47", "LX202612-PACK"):
         assert PC.SO_RE.match(n)
     assert not PC.SO_RE.match("INV/2026/11/0069")

@@ -1,8 +1,8 @@
 """备货汇总（每周三）：VO/GW 零售销量 → 建议数量 + 供应商 + 上次采购价（Odoo XML-RPC 只读）。
 
-    python3 odoo_api/restock.py                         # 默认口径，产出 output/YYYYMMDD/备货汇总-YYYYMMDD.xlsx
-    python3 odoo_api/restock.py --until 2026-11-04      # 指定截止日
-    python3 odoo_api/restock.py --violations 供应商违规数据.xlsx   # 多出一列 缺货罚款EUR
+    python3 restock/restock.py                         # 默认口径，产出 output/YYYYMMDD/备货汇总-YYYYMMDD.xlsx
+    python3 restock/restock.py --until 2026-11-04      # 指定截止日
+    python3 restock/restock.py --violations 供应商违规数据.xlsx   # 多出一列 缺货罚款EUR
 
 取代 `stock_report.py` 成为周频定时入口（ISSUES [备货提醒] A，2026-11-08 用户定：库存周报已搁置，
 合并改造后纳入使用；它原来的三张附表不再出）。拉数函数直接复用 stock_report。
@@ -50,7 +50,7 @@ from common.po import _po_base_sku  # noqa: E402
 from common.vendor import is_noise_vendor  # noqa: E402
 from common.xlsx import style_sheet, unique_path, write_df  # noqa: E402
 from odoo_api.odoo_client import Odoo, OdooError, m2o_id, m2o_name  # noqa: E402
-from odoo_api.stock_report import read_violations  # noqa: E402
+from common.violations import read_violations  # noqa: E402
 from common.kits import explode, roll_sales  # noqa: E402,F401  转发：原定义已移到 common（ISSUES [整理] B）
 from common.log import say  # noqa: E402
 from common.odoo_query import (SOLD_STATES, RETAIL_PREFIXES, pull_codes, pull_in_transit,  # noqa: E402,F401

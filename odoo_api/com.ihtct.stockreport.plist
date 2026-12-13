@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 样例：每周三 08:30 跑一次备货汇总（odoo_api/restock.py，经 run_weekly.sh）。
+<!-- 样例：每周三 08:30 跑一次备货汇总（restock/restock.py，经 run_weekly.sh）。
      周三而不是周一：周频供应商周二到货，周三跑时在手已含这批（ISSUES [备货提醒] A，2026-11-08 用户定）。
      Label / 文件名沿用旧库存周报的，已装过的机器 unload 后重新 cp + load 即可。
      安装：改下面两处路径 → cp 到 ~/Library/LaunchAgents/ → launchctl load。

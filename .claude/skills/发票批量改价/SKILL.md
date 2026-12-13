@@ -1,12 +1,12 @@
 ---
 name: 发票批量改价
-description: 把一张草稿客户发票（账单）的产品单价按某张 Odoo 价格表批量改掉时用。用户说「批量改账单价格」「按价格表改发票价格」「草稿发票改价」「账单改价导入表」，并给出 Odoo 导出的 account.move*.xlsx（单张草稿发票）和 product.pricelist*.xlsx（一张价格表）时触发；导入后用户给「改后」导出要核对时也走这里。流程：跑 procure/invoice_reprice.py build → 原样交终端表 + 三个文件路径、只就 ⚠ 行说明 → 用户在 Odoo 导入 → 用同一模板再导出 → 跑 verify。纯文件进出，绝不连 Odoo。
+description: 把一张草稿客户发票（账单）的产品单价按某张 Odoo 价格表批量改掉时用。用户说「批量改账单价格」「按价格表改发票价格」「草稿发票改价」「账单改价导入表」，并给出 Odoo 导出的 account.move*.xlsx（单张草稿发票）和 product.pricelist*.xlsx（一张价格表）时触发；导入后用户给「改后」导出要核对时也走这里。流程：跑 invoice/invoice_reprice.py build → 原样交终端表 + 三个文件路径、只就 ⚠ 行说明 → 用户在 Odoo 导入 → 用同一模板再导出 → 跑 verify。纯文件进出，绝不连 Odoo。
 ---
 
 # 发票批量改价
 
 用户要把一张**草稿**客户发票的单价整单改成某张价格表上的价。
-**`procure/invoice_reprice.py` 已按用户定的口径做完全部逻辑，本流程不改代码、不临场写脚本、不连 Odoo。**
+**`invoice/invoice_reprice.py` 已按用户定的口径做完全部逻辑，本流程不改代码、不临场写脚本、不连 Odoo。**
 
 ## 为什么绝不连 Odoo
 
@@ -28,7 +28,7 @@ API 写入与界面操作在 Odoo 里记的是同一个 uid，事后分不清谁
 文件齐了就直接跑，不必先问：
 
 ```bash
-python3 -m procure.invoice_reprice build "<发票导出.xlsx>" "<价格表导出.xlsx>"
+python3 -m invoice.invoice_reprice build "<发票导出.xlsx>" "<价格表导出.xlsx>"
 ```
 
 产出落 `output/YYYYMMDD/`：`发票改价_导入表_<id>.xlsx`、`发票改价_核对表_<id>.xlsx`、`发票改价_改前快照_<id>.xlsx`。
@@ -67,7 +67,7 @@ python3 -m procure.invoice_reprice build "<发票导出.xlsx>" "<价格表导出
 用户给了改后导出就跑：
 
 ```bash
-python3 -m procure.invoice_reprice verify "<改前快照.xlsx>" "<改后导出.xlsx>" --expect "<导入表.xlsx>"
+python3 -m invoice.invoice_reprice verify "<改前快照.xlsx>" "<改后导出.xlsx>" --expect "<导入表.xlsx>"
 ```
 
 - 退出码 0 →「除单价和由它重算的小计 / 合计外，没有别的字段变化」，原样转达即可。
@@ -98,6 +98,6 @@ python3 -m procure.invoice_reprice verify "<改前快照.xlsx>" "<改后导出.x
 
 ## 背景（要改脚本时才需要读）
 
-- 设计与口径：`procure/invoice_reprice.py` 的 docstring、根 `README.md`「草稿发票批量改价」一节、
+- 设计与口径：`invoice/invoice_reprice.py` 的 docstring、根 `README.md`「草稿发票批量改价」一节、
   `启动说明/运行指令.md` 二十
 - 立项与经过：`ISSUES.md` 的 `[发票改价]`、`docs/journal/2026-11-17.md`

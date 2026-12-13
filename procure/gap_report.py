@@ -44,7 +44,7 @@ import sys
 from collections import defaultdict
 
 # Windows 控制台默认 cp936/cp1252，打印 ⚠ · — 这类符号会 UnicodeEncodeError 直接崩，
-# 强制 UTF-8（同 make_labels.py 的做法）。公司 Windows 上跑本脚本时必需。
+# 强制 UTF-8（同 labels/make_labels.py 的做法）。公司 Windows 上跑本脚本时必需。
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8")
@@ -56,7 +56,7 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from common import localconf
 from common.vendor import is_noise_vendor, short_vendor
 from common.xlsx import style_sheet, unique_path
-from odoo_api import stock_report as sr
+from common import odoo_query as sr
 from odoo_api.odoo_client import Odoo, OdooError, m2o_id, m2o_name
 
 # 采购单里不是真实进货的对手方，整行剔除：判定走 `common/vendor.is_noise_vendor()`，

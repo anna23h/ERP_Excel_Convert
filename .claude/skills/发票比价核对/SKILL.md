@@ -1,19 +1,19 @@
 ---
 name: 发票比价核对
-description: 核对客户发票/销售单的售价和采购价对不对时用。用户给出发票号（INV/2026/11/0069）或 SO 号（S04084），说「比对下采购价和销售价」「看看价格对不对」「发票比价」「核对售价和进价」「毛利对不对」时触发。流程：跑 procure/price_check.py → 把脚本打印的 Markdown 表原样交出 + xlsx 路径 → 只就 ⚠ 行说明。两边一律比去税净价，表第一列 PZN。
+description: 核对客户发票/销售单的售价和采购价对不对时用。用户给出发票号（INV/2026/11/0069）或 SO 号（S04084），说「比对下采购价和销售价」「看看价格对不对」「发票比价」「核对售价和进价」「毛利对不对」时触发。流程：跑 invoice/price_check.py → 把脚本打印的 Markdown 表原样交出 + xlsx 路径 → 只就 ⚠ 行说明。两边一律比去税净价，表第一列 PZN。
 ---
 
 # 发票比价核对
 
 用户给一组发票号或 SO 号，要确认「售价和采购价是不是都对」。
-**`procure/price_check.py` 已经按用户定的口径做完全部计算，本流程不改代码、不临场写脚本。**
+**`invoice/price_check.py` 已经按用户定的口径做完全部计算，本流程不改代码、不临场写脚本。**
 
 ## 第一步：直接跑，不必先问
 
 ```bash
-python3 -m procure.price_check INV/2026/11/0069 INV/2026/11/0070
-python3 -m procure.price_check S04084 S04094          # SO 号也行，可与发票号混用
-python3 -m procure.price_check S04084 --since 2026-10-01   # 用户限定采购日期起点时
+python3 -m invoice.price_check INV/2026/11/0069 INV/2026/11/0070
+python3 -m invoice.price_check S04084 S04094          # SO 号也行，可与发票号混用
+python3 -m invoice.price_check S04084 --since 2026-10-01   # 用户限定采购日期起点时
 ```
 
 - 给 SO 号 → 取它下面**已过账**的客户发票；草稿/退款单不计入，脚本会打印出来。
@@ -65,6 +65,6 @@ python3 -m procure.price_check S04084 --since 2026-10-01   # 用户限定采购�
 
 ## 背景（要改脚本时才需要读）
 
-- 设计与口径：`procure/price_check.py` 的 docstring、根 `README.md`「发票比价核对」一节、
+- 设计与口径：`invoice/price_check.py` 的 docstring、根 `README.md`「发票比价核对」一节、
   `启动说明/运行指令.md` 十七
 - 立项与经过：`ISSUES.md` 的 `[比价]`、`docs/journal/2026-11-06.md`

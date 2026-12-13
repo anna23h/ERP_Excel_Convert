@@ -1,13 +1,13 @@
 """B2B 可用库存：构造数据单测，不连 Odoo。
 
-    python3 -m pytest odoo_api/test_b2b_stock.py
+    python3 -m pytest b2b_stock/test_b2b_stock.py
 """
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from odoo_api import b2b_stock as B  # noqa: E402
+from b2b_stock import b2b_stock as B  # noqa: E402
 
 SOS = {
     1: {"name": "S09001", "tags": ["可以打包", "客户甲"], "salesperson": "销售甲", "state": "sale"},

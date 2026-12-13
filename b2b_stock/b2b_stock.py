@@ -1,7 +1,7 @@
 """B2B 可用库存 + 仓库待打包清单（每天定时；Odoo XML-RPC 只读）。
 
-    python3 odoo_api/b2b_stock.py                    # 产出 output/YYYYMMDD/B2B可用库存-YYYYMMDD.xlsx
-    python3 odoo_api/b2b_stock.py -o /共享/目录       # 指定输出目录（也可在 config.py 配 B2B_STOCK_OUTDIR）
+    python3 b2b_stock/b2b_stock.py                    # 产出 output/YYYYMMDD/B2B可用库存-YYYYMMDD.xlsx
+    python3 b2b_stock/b2b_stock.py -o /共享/目录       # 指定输出目录（也可在 config.py 配 B2B_STOCK_OUTDIR）
 
 为什么要有它（ISSUES [B2B可用] A，2026-11-15 与用户对齐）：
   Odoo 的 Available Quantity = Quantity − Reserved Quantity，而预留是**先到先得、全自动**的——

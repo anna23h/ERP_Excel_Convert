@@ -10,7 +10,7 @@
 上传前请看产出里的对照信息复核。
 
 Mac 上跑源码即可（个人工具，不打包 Windows exe）：
-    python3 erp_writeback_gui.py
+    python3 sales_insight/erp_writeback_gui.py
 或双击 `ERP回写-Mac.command`。
 """
 import os
@@ -24,7 +24,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from tkinter import font as tkfont
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 仓库根（2026-12-13 移入 sales_insight/）
 sys.path.insert(0, BASE_DIR)                          # common/ 与两个包
 from sales_insight import sales_insight as si  # noqa: E402
 from sales_insight import safety_writeback as sw  # noqa: E402

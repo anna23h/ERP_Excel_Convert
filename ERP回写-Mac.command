@@ -25,4 +25,4 @@ if [ ! -d "$VENV" ]; then
   "$VPY" -m pip install -r requirements.txt || echo "⚠ 依赖安装失败(检查网络/代理)。仍尝试启动；若出现 ImportError 请把报错发给开发者。"
 fi
 
-"$VPY" erp_writeback_gui.py
+"$VPY" sales_insight/erp_writeback_gui.py

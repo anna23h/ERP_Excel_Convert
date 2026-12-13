@@ -38,7 +38,7 @@ import sys
 from collections import defaultdict
 
 # Windows 控制台默认 cp936/cp1252，打印 ⚠ · — 这类符号会 UnicodeEncodeError 直接崩，
-# 强制 UTF-8（同 gap_report.py / make_labels.py 的做法）。
+# 强制 UTF-8（同 gap_report.py / labels/make_labels.py 的做法）。
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8")

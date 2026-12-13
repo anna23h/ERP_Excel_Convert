@@ -11,6 +11,6 @@ LOG="$REPO/output/odoo_api.log"
 mkdir -p "$REPO/output"
 {
   echo "===== $(date '+%F %T') 开始 ====="
-  "$VPY" "$REPO/odoo_api/restock.py" "$@"
+  "$VPY" "$REPO/restock/restock.py" "$@"
   echo "===== $(date '+%F %T') 结束 退出码=$? ====="
 } >>"$LOG" 2>&1

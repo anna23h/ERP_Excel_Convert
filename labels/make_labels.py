@@ -9,13 +9,13 @@
   3. 模块边长有硬下限校验,低于扫描枪规格直接拒绝生成。
 
 用法:
-  python3 make_labels.py codes.txt              # 生成 PDF
-  python3 make_labels.py codes.txt --png        # 额外生成 1-bit PNG(最高保真)
-  python3 make_labels.py codes.txt --verify     # 打印前退化回测
+  python3 labels/make_labels.py codes.txt              # 生成 PDF
+  python3 labels/make_labels.py codes.txt --png        # 额外生成 1-bit PNG(最高保真)
+  python3 labels/make_labels.py codes.txt --verify     # 打印前退化回测
 
   # Code128 条码贴纸(条码在上、数字在下);参数不是已存在的文件就当字面编码
-  python3 make_labels.py --code128 100022077514 165616487602734
-  python3 make_labels.py --code128 号码.txt --png
+  python3 labels/make_labels.py --code128 100022077514 165616487602734
+  python3 labels/make_labels.py --code128 号码.txt --png
 """
 from __future__ import annotations
 import sys, math, argparse, os
