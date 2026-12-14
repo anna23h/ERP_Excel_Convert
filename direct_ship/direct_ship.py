@@ -10,10 +10,11 @@
     (低价 − 基础价)，负数），没超就不出。阈值与两档单价是商业条款，写在 config.py（已 gitignore）的 DIRECT_SHIP_PACKING。
   - 实物常常先寄走、系统后补收货（ISSUES [直邮代发] D）。每日顺序：补收货进 WH（录真实批次）→ 导入调拨
     WH/Stock → 客户仓库 → `ready` 确认够了 → 确认 SO → 验证出库 → 开票 → `check`。
-  - 主单新加客户订单后跑 `stock`（ISSUES [直邮代发] E / H）：主单上下单的货都应调进客户仓库，**只算一批**
-    （主单上「N月N日下单」注释行以下，`--batch MM-DD`，默认最后一批）；客户仓库现有的货属于其他行、不抵本批，
-    只抵「已为本批调过」（在手 + 在途 − 其他行未发，重复跑不重复调）。待调 = 本批未发 − 已为本批调过；
-    WH 可用（在手 − 他单待出库）够的部分出调拨导入表，余下出补货清单（近一个月最低净价供应商，无则回落历史最近一次）。
+  - 主单只追加、不改已有行（ISSUES [直邮代发] L）：下单 = 注释行「N月N日下单」+ 正数行；确定不供 = 注释行
+    「N月N日 取消」+ 负数行（单价 = 被取消批的单价），按同产品同单价从最近一批往前冲减下单量。
+  - 主单加了新单 / 取消后跑 `stock`（ISSUES [直邮代发] E / L）：按产品看全部待补——客户仓库应有 = 主单未发 +
+    未出库每日 SO，待补 = 应有 − 在手 − 在途；WH 可用（在手 − 他单待出库）够的部分出调拨导入表，余下进固定一张
+    补货清单（近一个月最低净价供应商，无则回落历史最近一次），用户在上面填 ERP 外已订，重跑按 PZN 保留。
   - 给客户的每日库存表（ISSUES [直邮代发] G）：剩余 = 主单下单 − 每日发货 SO 件数，**不读 Odoo 库存**，
     内部没及时收货 / 调拨 / 出库都不体现；`so` 每次顺带出一份（含当天、哪怕还没导入 Odoo）。
     `so` / `ready` 按「所有未出库每日 SO 件数 − 客户仓库在手 − 在途调入」算缺口：WH 可用够的部分出调拨导入表，
@@ -24,7 +25,7 @@
 用法：
     python3 -m direct_ship.direct_ship so <发货表.xlsx> --master S04209 [--date 2026-12-11]
     python3 -m direct_ship.direct_ship month 2026-12 --master S04209
-    python3 -m direct_ship.direct_ship stock --master S04209 [--batch 12-14]   # 主单加了客户新订单后手动跑
+    python3 -m direct_ship.direct_ship stock --master S04209   # 主单加了新单 / 取消后手动跑
     python3 -m direct_ship.direct_ship report --master S04209 [--sheet 发货表.xlsx …]   # 给客户的库存表
     python3 -m direct_ship.direct_ship ready <SO号>
     python3 -m direct_ship.direct_ship check <SO号>
@@ -332,6 +333,66 @@ def _id(v):
     return v[0] if isinstance(v, (list, tuple)) and v else None
 
 
+BATCH_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*下单")
+CANCEL_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*取消")
+
+
+def split_master(lines):
+    """纯计算（ISSUES [直邮代发] L）。lines: 主单全部行按 sequence 排，dict(id, display_type, name, qty, service)。
+
+    注释行「N月N日下单」开一个下单批；「N月N日 取消」开一段取消。产品行：正数 = 下单（带所在批的标签 'MM-DD'，
+    第一个注释行之前的为 None），负数 = 取消（必须写在取消注释行下面），取消注释行下面不许有正数行。服务行跳过。
+    → ({line_id: 批标签}, {line_id: 取消标签}, 问题列表)。
+    """
+    order_tag, cancel_tag, probs = {}, {}, []
+    mode, tag = "order", None
+    for l in lines:
+        if l.get("display_type"):
+            m = BATCH_RE.search(l["name"] or "")
+            c = CANCEL_RE.search(l["name"] or "")
+            if m:
+                mode, tag = "order", f"{int(m[1]):02d}-{int(m[2]):02d}"
+            elif c:
+                mode, tag = "cancel", f"{int(c[1]):02d}-{int(c[2]):02d}"
+            continue
+        if l.get("service"):
+            continue
+        first = (l["name"] or "").strip().split("\n")[0]
+        if l["qty"] < -EPS:
+            if mode != "cancel":
+                probs.append(f"负数行「{first}」不在「N月N日 取消」注释行下面")
+            cancel_tag[l["id"]] = tag
+        elif l["qty"] > EPS:
+            if mode == "cancel":
+                probs.append(f"正数行「{first}」写在「{tag} 取消」注释行下面——新下单先加「N月N日下单」注释行")
+            order_tag[l["id"]] = tag
+    return order_tag, cancel_tag, probs
+
+
+def apply_cancels(batches, cancels):
+    """纯计算（ISSUES [直邮代发] L）。cancels: [dict(product_id, price, qty>0, name)]，按主单先后。
+
+    每条取消按「同产品 + 同单价」从最近一批往前冲减下单量（b['qty'] 减、b['cancelled'] 加），冲不完就记问题。
+    → 问题列表。
+    """
+    probs = []
+    for c in cancels:
+        left = c["qty"]
+        cands = [b for b in batches if b["product_id"] == c["product_id"] and abs(b["price"] - c["price"]) < 0.0001]
+        for b in reversed(cands):
+            t = min(left, b["qty"])
+            if t > EPS:
+                b["qty"] -= t
+                b["cancelled"] = b.get("cancelled", 0) + t
+                left -= t
+        if left > EPS:
+            prices = sorted({round(b["price"], 4) for b in batches if b["product_id"] == c["product_id"]})
+            probs.append(f"取消行「{c['name']}」{fmt_q(c['qty'])} × {c['price']:.2f}：" +
+                         (f"同单价的下单只剩 {fmt_q(c['qty'] - left)} 件可冲" if cands else
+                          "主单没有同产品同单价的下单行" + (f"（有：{', '.join(f'{x:.2f}' for x in prices)}）" if prices else "")))
+    return probs
+
+
 def load_master(od, master):
     so = od.execute("sale.order", "search_read", [[["name", "=", master]]],
                     {"fields": ["id", "name", "state", "company_id"] + HEAD_FIELDS})
@@ -343,24 +404,36 @@ def load_master(od, master):
                         "确认过的主单会占预留、挂待开票，先处理主单再跑。")
     if not so["warehouse_id"]:
         raise StopError(f"主单 {master} 没有仓库")
-    lines = od.search_read_all("sale.order.line", [["order_id", "=", so["id"]], ["display_type", "=", False]],
-                               ["id", "sequence", "product_id", "name", "product_uom_qty", "product_uom",
-                                "price_unit", "discount", "tax_id"], order="sequence,id")
-    if any(l["discount"] for l in lines):
+    lines = od.search_read_all("sale.order.line", [["order_id", "=", so["id"]]],
+                               ["id", "sequence", "display_type", "product_id", "name", "product_uom_qty",
+                                "product_uom", "price_unit", "discount", "tax_id"], order="sequence,id")
+    if any(l["discount"] for l in lines if not l["display_type"]):
         raise StopError(f"主单 {master} 有带折扣的行，工具不处理折扣（单价请直接写净价）")
     pids = sorted({_id(l["product_id"]) for l in lines if l["product_id"]})
     prods = {p["id"]: p for p in od.execute("product.product", "read", [pids, ["pzn", "default_code", "type"]])}
-    batches = []
+    for l in lines:
+        l["qty"] = l["product_uom_qty"]
+        l["service"] = not l["display_type"] and (not l["product_id"] or prods[_id(l["product_id"])]["type"] == "service")
+    order_tag, cancel_tag, probs = split_master(lines)
+    batches, cancels = [], []
     for l in lines:
         pid = _id(l["product_id"])
-        if pid is None or prods[pid]["type"] == "service":
+        if l["id"] in cancel_tag:
+            cancels.append(dict(product_id=pid, price=l["price_unit"], qty=-l["qty"],
+                                name=l["name"].strip().split("\n")[0]))
+            continue
+        if l["id"] not in order_tag:
             continue
         p = prods[pid]
         batches.append(dict(line_id=l["id"], product_id=pid, pzn=pzn8(p.get("pzn") or ""),
-                            code=p.get("default_code") or "", name=l["name"], qty=l["product_uom_qty"],
+                            code=p.get("default_code") or "", name=l["name"], qty=l["qty"], ordered=l["qty"],
+                            cancelled=0.0, tag=order_tag[l["id"]],
                             uom=_id(l["product_uom"]), price=l["price_unit"], tax=list(l["tax_id"])))
     if not batches:
         raise StopError(f"主单 {master} 没有产品行")
+    probs += apply_cancels(batches, cancels)
+    if probs:
+        raise StopError(f"主单 {master} 的取消行有问题（[直邮代发] L）：\n  " + "\n  ".join(probs))
     wh = od.execute("stock.warehouse", "read", [[_id(so["warehouse_id"])], ["lot_stock_id", "code"]])[0]
     so["stock_loc"] = _id(wh["lot_stock_id"])
     so["stock_loc_name"] = wh["lot_stock_id"][1]
@@ -695,7 +768,7 @@ def cheapest(lines, cut):
 
 
 def po_history(od, pids):
-    """→ ({pid: [采购行]}, {pid: [未到货 PO 描述]})。只读 purchase.order.line。"""
+    """→ ({pid: [采购行]}, {pid: [未到货 dict(po, left, date, vendor)]})。只读 purchase.order.line。"""
     from common.vendor import is_noise_vendor
     rows = od.search_read_all("purchase.order.line", [["product_id", "in", sorted(pids)],
                                                       ["state", "in", ["purchase", "done"]]],
@@ -709,144 +782,271 @@ def po_history(od, pids):
         pid, po = _id(r["product_id"]), _po_code(r["order_id"][1] if r["order_id"] else "")
         left = r["product_qty"] - r["qty_received"]
         if left > EPS:
-            open_[pid].append(f"{po} 余 {fmt_q(left)}（{r['date_order'][:10]}，{vendor}）")
+            open_[pid].append(dict(po=po, left=left, date=r["date_order"][:10], vendor=vendor))
         if (r["price_unit"] or 0) > 0:
             hist[pid].append(dict(vendor=vendor, price=r["price_unit"], qty=r["product_qty"],
                                   date=r["date_order"][:10], po=po))
     return dict(hist), dict(open_)
 
 
-BATCH_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*下单")
+def tag_date(tag, today):
+    """'MM-DD' → 不晚于 today 的那个日期（主单注释行不写年份）；None → None。"""
+    if not tag:
+        return None
+    m, d = (int(x) for x in tag.split("-"))
+    try:
+        x = date(today.year, m, d)
+        return x if x <= today else date(today.year - 1, m, d)
+    except ValueError:
+        return None
 
 
-def pick_batch(lines, want=None):
-    """纯计算。lines: 主单全部行（含注释行，按 sequence 排）dict(id, display_type, name)；
-    want: 'MM-DD' / 'M月D日' / None（= 最后一个「N月N日下单」注释行）。
-    → (批次标签 'MM-DD', 该注释行到下一个注释 / 段落行之间的行 id 集合)。找不到 → InputError。
+def stock_rows(rem_by_pid, undeliv, onhand, incoming, wh_free):
+    """纯计算（ISSUES [直邮代发] L）：按产品看全部待补。
+
+    客户仓库应有 = 主单未发（下单 − 取消 − 每日 SO 已开）+ 未出库每日 SO（已开 SO 但货还在客户仓库）；
+    待补 = 应有 − 在手 − 在途调入；本次调拨 = min(待补, WH 可用)；缺口 = 待补 − 本次调拨。
+    → (待补 > 0 的行 dict(pid, rem, undeliv, onhand, incoming, gap, wh, move, short), 客户仓库多出 {pid: qty})。
     """
-    marks = []
-    for i, l in enumerate(lines):
-        m = BATCH_RE.search(l["name"] or "") if l.get("display_type") else None
-        if m:
-            marks.append((i, f"{int(m.group(1)):02d}-{int(m.group(2)):02d}"))
-    if not marks:
-        raise InputError("主单上没有「N月N日下单」注释行，分不出批次")
-    if want:
-        w = re.findall(r"\d+", want)
-        if len(w) != 2:
-            raise InputError(f"--batch 写成 MM-DD（如 12-14），收到「{want}」")
-        tag = f"{int(w[0]):02d}-{int(w[1]):02d}"
-        hit = [x for x in marks if x[1] == tag]
-        if not hit:
-            raise InputError(f"主单上没有「{int(w[0])}月{int(w[1])}日下单」注释行；有：{'、'.join(t for _, t in marks)}")
-        start, tag = hit[-1]
-    else:
-        start, tag = marks[-1]
-    ids = set()
-    for l in lines[start + 1:]:
-        if l.get("display_type"):
-            break
-        ids.add(l["id"])
-    return tag, ids
-
-
-def batch_buy_rows(batch_need, earlier_rem, onhand, incoming, wh_free):
-    """纯计算（ISSUES [直邮代发] H）。batch_need: 本批未发 {pid: qty}；earlier_rem: 主单其他行未发 {pid: qty}。
-
-    本批下单的货都应调进客户仓库；客户仓库现有的货属于主单其他行，不抵本批。只有在手 + 在途扣完其他行
-    剩余后还多出来的部分（已为本批调过 / 正在调）才抵，所以重复跑不会重复调拨。
-    待调 = 本批 − 多出；本次调拨 = min(待调, WH 可用)；建议补货 = 待调 − 本次调拨。
-    → 每个产品 dict(pid, need, earlier, onhand, incoming, extra, gap, wh, move, short)。
-    """
-    out = []
-    for pid, q in batch_need.items():
-        extra = min(max(onhand.get(pid, 0) + incoming.get(pid, 0) - earlier_rem.get(pid, 0), 0), q)
-        gap = q - extra
+    rows, surplus = [], {}
+    for pid in sorted(set(rem_by_pid) | set(undeliv) | set(onhand) | set(incoming)):
+        owe = rem_by_pid.get(pid, 0) + undeliv.get(pid, 0)
+        have = onhand.get(pid, 0) + incoming.get(pid, 0)
+        gap = owe - have
+        if gap < -EPS:
+            surplus[pid] = -gap
+        if gap <= EPS:
+            continue
         wh = max(wh_free.get(pid, 0), 0)
         mv = min(gap, wh)
-        out.append(dict(pid=pid, need=q, earlier=earlier_rem.get(pid, 0), onhand=onhand.get(pid, 0),
-                        incoming=incoming.get(pid, 0), extra=extra, gap=gap, wh=wh, move=mv, short=gap - mv))
+        rows.append(dict(pid=pid, rem=rem_by_pid.get(pid, 0), undeliv=undeliv.get(pid, 0), onhand=onhand.get(pid, 0),
+                         incoming=incoming.get(pid, 0), gap=gap, wh=wh, move=mv, short=gap - mv))
+    return rows, surplus
+
+
+def gap_tags(batches, rem, pid, gap):
+    """纯计算：待补量从最近一批往前摊到各批的未发量上 → 涉及的批标签（早 → 晚；None = 第一个注释行之前的早期行）。"""
+    tags, left = [], gap
+    for b in reversed([b for b in batches if b["product_id"] == pid]):
+        if left <= EPS:
+            break
+        t = min(left, rem.get(b["line_id"], 0))
+        if t > EPS:
+            tags.append(b.get("tag"))
+            left -= t
+    out = []
+    for t in reversed(tags):
+        if t not in out:
+            out.append(t)
     return out
 
 
-def cmd_stock(master, out, batch=None):
+REG_USER = ["已订数量（填）", "供应商（填）", "下单日期（填）", "备注（填）"]
+#: 补货清单主表（ISSUES [直邮代发] M）：只留做采购决定要看的；计算过程与采购参考在「明细」页
+REG_HEADS = ["PZN", "品名", "批次", "已等天数", "缺口"] + REG_USER + ["还须下单", "参考价"]
+DETAIL_HEADS = ["PZN", "品名", "主单未发", "未出库每日 SO", "客户仓库在手", "在途调入", "待补", "WH 可用", "本次调拨", "缺口",
+                "最低价供应商", "净单价", "当时数量", "采购日期", "PO", "口径", "近一月其他供应商", "近 7 天未到货 PO（不扣）"]
+OPEN_PO_DAYS = 7           # 未到货 PO 只列近 7 天下的（用户 2026-12-14 定，更早的多是陈账）
+USER_FILL = PatternFill("solid", fgColor="DDEBF7")
+
+
+def register_path(master, out):
+    """固定一张（不带日期）：用户在上面记 ERP 外的已订，下次重跑要读回来。"""
+    return os.path.join(out or os.path.join(ROOT, "output", "direct_ship"), f"直邮补货清单_{master}.xlsx")
+
+
+def read_register(path):
+    """读回用户在补货清单里填的列 → {pzn: {列名: 值}}；没有文件 → {}。已订数量必须是数字。"""
+    if not os.path.exists(path):
+        return {}
+    try:
+        wb = load_workbook(path, data_only=True)
+    except Exception as e:
+        raise StopError(f"补货清单 {path} 打不开：{e}")
+    rows = list(wb.worksheets[0].iter_rows(values_only=True))
+    if not rows:
+        return {}
+    head = [str(h).strip() if h is not None else "" for h in rows[0]]
+    if "PZN" not in head:
+        raise StopError(f"补货清单 {path} 第一行找不到 PZN 列，别改表头")
+    ip = head.index("PZN")
+    cols = {c: head.index(c) for c in REG_USER if c in head}
+    out, bad = {}, []
+    for k, r in enumerate(rows[1:], start=2):
+        if ip >= len(r) or r[ip] in (None, ""):
+            continue
+        vals = {c: (r[i] if i < len(r) else None) for c, i in cols.items()}
+        q = vals.get(REG_USER[0])
+        if q in (None, ""):
+            vals[REG_USER[0]] = None
+        else:
+            try:
+                vals[REG_USER[0]] = float(q)
+            except (TypeError, ValueError):
+                bad.append(f"第 {k} 行 已订数量「{q}」不是数字")
+                continue
+        if any(v not in (None, "") for v in vals.values()):
+            out[pzn8(r[ip])] = vals
+    if bad:
+        raise StopError(f"补货清单 {path} 有看不懂的已订数量：\n  " + "\n  ".join(bad))
+    return out
+
+
+def public_name(name):
+    """去掉内部编码前缀「[xxx_PZN] 」，只留第一行。"""
+    return re.sub(r"^\s*\[[^\]]*\]\s*", "", (name or "").strip().split("\n")[0]).strip()
+
+
+def ref_price(best, basis, today):
+    """纯计算：参考价一格——「<供应商简称> <净价>（MM-DD）」；历史价带年份并标「旧」；无记录 →「无采购记录」。"""
+    if not best:
+        return "无采购记录"
+    from common.vendor import short_vendor
+    d = best["date"]
+    when = d[5:] if d[:4] == str(today.year) and basis == "近一月" else d
+    return f"{short_vendor(best['vendor'], alias=False)} {best['price']:.2f}（{when}" + ("，旧）" if basis != "近一月" else "）")
+
+
+def buy_rows_with_orders(buy, reg):
+    """纯计算：把用户填的已订并进缺口行 → 每行加 user（四个填写列的值）、ordered、need_order、tip。"""
+    for r in buy:
+        u = reg.get(r["pzn"], {})
+        r["user"] = [u.get(c) for c in REG_USER]
+        ordered = u.get(REG_USER[0]) or 0
+        r["ordered"] = ordered
+        r["need_order"] = max(r["short"] - ordered, 0)
+        tips = []
+        if ordered and r["move"] > EPS:
+            tips.append(f"本次从 WH 调 {fmt_q(r['move'])} 件——若是已订的到货，把已订数量改小")
+        if ordered - r["short"] > EPS:
+            tips.append(f"已订比缺口多 {fmt_q(ordered - r['short'])}")
+        r["tip"] = "；".join(tips)
+    return sorted(p for p in reg if p not in {r["pzn"] for r in buy} and reg[p].get(REG_USER[0]))
+
+
+def cmd_stock(master, out):
+    """看全部待补（ISSUES [直邮代发] L）：WH 够的出调拨表；余下进固定的补货清单，保留用户填的「已订」列。"""
+    today = date.today()
     od = connect()
     mso, batches = load_master(od, master)
-    all_lines = od.search_read_all("sale.order.line", [["order_id", "=", mso["id"]]],
-                                   ["id", "display_type", "name"], order="sequence,id")
-    tag, ids = pick_batch(all_lines, batch)
     daily, _, _ = load_children(od, master)
-    rem, _ = fifo_remaining(batches, consumed_by_product(daily))
-    batch_need, earlier = defaultdict(float), defaultdict(float)
+    rem, over = fifo_remaining(batches, consumed_by_product(daily))
+    rem_by_pid = defaultdict(float)
     for b in batches:
-        (batch_need if b["line_id"] in ids else earlier)[b["product_id"]] += rem[b["line_id"]]
-    batch_need = {p: q for p, q in batch_need.items() if q > EPS}
-    if not batch_need:
-        return [], [f"主单 {master} {tag} 这批没有未发的产品行"]
+        rem_by_pid[b["product_id"]] += rem[b["line_id"]]
+    undeliv = defaultdict(float)
+    for _, _, d in undelivered(daily):
+        for pid, q in d.items():
+            undeliv[pid] += q
+    master_pids = set(rem_by_pid)
     onhand, _ = stock_available(od, mso["stock_loc"])
     incoming, inc_picks = incoming_to(od, mso["stock_loc"])
+    onhand = {p: q for p, q in onhand.items() if p in master_pids}
+    incoming = {p: q for p, q in incoming.items() if p in master_pids}
     wh_loc, int_type = source_wh(od)
-    usable, _, _ = wh_usable(od, wh_loc, set(batch_need))
-    rows = batch_buy_rows(batch_need, earlier, onhand, incoming, usable)
-    info = {b["product_id"]: b for b in batches if b["line_id"] in ids}
+    usable, _, _ = wh_usable(od, wh_loc, master_pids)
+    rows, surplus = stock_rows(dict(rem_by_pid), dict(undeliv), onhand, incoming, usable)
+    info = {}
+    for b in batches:
+        info.setdefault(b["product_id"], b)
     for r in rows:
         b = info[r["pid"]]
         r.update(pzn=b["pzn"], code=b["code"], name=b["name"].strip().split("\n")[0], uom=b["uom"])
+        tags = gap_tags(batches, rem, r["pid"], r["gap"])
+        r["tags"] = ", ".join(t or "早期" for t in tags)
+        dates = [x for x in (tag_date(t, today) for t in tags) if x]
+        r["days"] = (today - min(dates)).days if dates else None
+    rows.sort(key=lambda r: (-(r["days"] if r["days"] is not None else 10 ** 6), r["pzn"]))
     buy = [r for r in rows if r["short"] > EPS]
     moves = [r for r in rows if r["move"] > EPS]
-    done = [r for r in rows if r["gap"] <= EPS]
-    msg = [f"主单 {master} {tag} 下单：{len(rows)} 个产品，{len(moves)} 个从 WH 调拨，{len(buy)} 个 WH 不够要补货"]
-    if done:
-        msg.append("✓ 已在客户仓库 / 在途（为本批调过）：" + "、".join(f"{r['code']} {fmt_q(r['extra'])}" for r in done))
+    reg_path = register_path(master, out)
+    gone = buy_rows_with_orders(buy, read_register(reg_path))
+    msg = [f"主单 {master}：{len(rows)} 个产品待补，{len(moves)} 个可从 WH 调拨，{len(buy)} 个 WH 不够"]
     files = []
-    if moves:
-        dest = unique_path(os.path.join(outdir_for(out),
-                                        f"直邮备货调拨_{master}_{tag.replace('-', '')}批_{date.today().strftime('%Y%m%d')}.xlsx"))
-        write_transfer(dest, moves, wh_loc, mso["stock_loc"], int_type,
-                       f"{master} {tag} 下单 调入 {mso['stock_loc_name'].split('/')[0]}", rows,
-                       ["PZN", "品名", "本批未发", "其他行未发", "客户仓库在手", "在途调入", "已为本批调过",
-                        "待调", "WH 可用", "本表调拨", "建议补货"],
-                       lambda r: [r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["earlier"]), fmt_q(r["onhand"]),
-                                  fmt_q(r["incoming"]), fmt_q(r["extra"]), fmt_q(r["gap"]), fmt_q(r["wh"]),
-                                  fmt_q(r["move"]), fmt_q(r["short"]) or None])
-        files.append(dest)
-        msg.append(f"调拨导入表 {len(moves)} 行 / {fmt_q(sum(r['move'] for r in moves))} 件"
-                   "（Internal Transfers 导入 → 检查可用量 → 验证）："
-                   + "、".join(f"{r['code']} {fmt_q(r['move'])}" for r in moves))
-    if buy:
-        hist, open_po = po_history(od, {r["pid"] for r in buy})
-        cut = (date.today() - timedelta(days=PO_WINDOW_DAYS)).isoformat()
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "补货"
-        heads = ["PZN", "品名", "本批未发", "其他行未发", "客户仓库在手", "在途调入", "已为本批调过", "WH 可用", "本次调拨", "建议补货",
-                 "最低价供应商", "净单价", "当时数量", "采购日期", "PO", "口径", "近一月其他供应商", "未到货 PO（不扣）"]
-        ws.append(heads)
-        for c in ws[1]:
+    # 补货清单先写：正被 Excel 打开就停，免得调拨表出了、清单没更新
+    hist, open_po = po_history(od, {r["pid"] for r in buy}) if buy else ({}, {})
+    cut = (today - timedelta(days=PO_WINDOW_DAYS)).isoformat()
+    po_cut = (today - timedelta(days=OPEN_PO_DAYS)).isoformat()
+    buy.sort(key=lambda r: (r["need_order"] <= EPS, -(r["days"] if r["days"] is not None else 10 ** 6), r["pzn"]))
+    tipped = any(r["tip"] for r in buy)
+    heads = REG_HEADS + (["提示"] if tipped else [])
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "补货"
+    ws.append(heads)
+    dt = wb.create_sheet("明细")
+    dt.append(DETAIL_HEADS)
+    for sh in (ws, dt):
+        for c in sh[1]:
             c.font = Font(bold=True)
-        for r in buy:
-            best, basis, others = cheapest(hist.get(r["pid"], []), cut)
-            ws.append([r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["earlier"]), fmt_q(r["onhand"]),
-                       fmt_q(r["incoming"]), fmt_q(r["extra"]), fmt_q(r["wh"]), fmt_q(r["move"]), fmt_q(r["short"]),
-                       best["vendor"] if best else "无采购记录", best["price"] if best else None,
-                       fmt_q(best["qty"]) if best else None, best["date"] if best else None,
-                       best["po"] if best else None, basis, "; ".join(others), "; ".join(open_po.get(r["pid"], []))])
-            if basis != "近一月":
-                for c in ws[ws.max_row]:
-                    c.fill = WARN_FILL
-            line = f"⚠ 补货 {r['pzn']} {r['code']}：{fmt_q(r['short'])} 件；"
-            line += (f"{'近一月' if basis == '近一月' else '历史最近一次'}最低 {best['vendor']} {best['price']:.2f}"
-                     f"（{fmt_q(best['qty'])} 件，{best['date']}，{best['po']}）") if best else "没有任何采购记录"
-            if open_po.get(r["pid"]):
-                line += f"；未到货 PO {len(open_po[r['pid']])} 笔（只列不扣，见表）"
-            msg.append(line)
-        for i, w in enumerate((11, 40, 9, 9, 11, 9, 11, 9, 9, 9, 26, 9, 9, 11, 9, 7, 40, 50)):
-            ws.column_dimensions[chr(65 + i)].width = w
-        dest = unique_path(os.path.join(outdir_for(out), f"直邮补货清单_{master}_{tag.replace('-', '')}批_{date.today().strftime('%Y%m%d')}.xlsx"))
-        wb.save(dest)
-        files.append(dest)
+    u0 = REG_HEADS.index(REG_USER[0])
+    for c in ws[1][u0:u0 + len(REG_USER)]:
+        c.fill = USER_FILL
+    todo = []
+    for r in buy:
+        best, basis, others = cheapest(hist.get(r["pid"], []), cut)
+        ref = ref_price(best, basis, today)
+        nm = public_name(r["name"])
+        ws.append([r["pzn"], nm, r["tags"], r["days"], fmt_q(r["short"])] + r["user"] +
+                  [fmt_q(r["need_order"]), ref] + ([r["tip"] or None] if tipped else []))
+        row = ws[ws.max_row]
+        if r["need_order"] > EPS:
+            for c in row:
+                c.fill = WARN_FILL
+        for c in row[u0:u0 + len(REG_USER)]:
+            c.fill = USER_FILL
+        recent = [o for o in open_po.get(r["pid"], []) if o["date"] >= po_cut]
+        dt.append([r["pzn"], nm, fmt_q(r["rem"]), fmt_q(r["undeliv"]) or None, fmt_q(r["onhand"]),
+                   fmt_q(r["incoming"]) or None, fmt_q(r["gap"]), fmt_q(r["wh"]), fmt_q(r["move"]) or None,
+                   fmt_q(r["short"]), best["vendor"] if best else "无采购记录", best["price"] if best else None,
+                   fmt_q(best["qty"]) if best else None, best["date"] if best else None, best["po"] if best else None,
+                   basis or None, "; ".join(others) or None,
+                   "; ".join(f"{o['po']} 余 {fmt_q(o['left'])}（{o['date']}，{o['vendor']}）" for o in recent) or None])
+        if r["need_order"] > EPS:
+            todo.append(f"  {r['code']} {fmt_q(r['need_order'])} 件（{ref}）"
+                        + (f"，近 7 天有未到货 PO {len(recent)} 笔" if recent else ""))
+        if r["tip"]:
+            msg.append(f"⚠ {r['code']}：{r['tip']}")
+    for sh, widths in ((ws, (11, 42, 12, 8, 7, 12, 16, 12, 24, 9, 26, 50)),
+                       (dt, (11, 42, 9, 9, 10, 9, 7, 8, 9, 7, 30, 9, 9, 11, 9, 7, 40, 50))):
+        for i, w in enumerate(widths[:sh.max_column]):
+            sh.column_dimensions[sh.cell(1, i + 1).column_letter].width = w
+        sh.freeze_panes = "C2"
+    if todo:
+        msg.append(f"⚠ 还须下单 {len(todo)} 个（补货清单黄色行）：")
+        msg += todo
+    waiting = sum(1 for r in buy if r["need_order"] <= EPS)
+    if waiting:
+        msg.append(f"· 已订等到货 {waiting} 个")
+    os.makedirs(os.path.dirname(reg_path), exist_ok=True)
+    try:
+        wb.save(reg_path)
+    except PermissionError:
+        raise StopError(f"补货清单 {reg_path} 正被 Excel 打开，存不进去——关掉再跑（已填的已订列都在文件里，不会丢）")
+    files.append(reg_path)
+    if gone:
+        msg.append("✓ 这些已订产品的缺口已补齐，从补货清单里移走了：" + "、".join(gone))
+    if moves:
+        dest = unique_path(os.path.join(outdir_for(out), f"直邮备货调拨_{master}_{today.strftime('%Y%m%d')}.xlsx"))
+        write_transfer(dest, moves, wh_loc, mso["stock_loc"], int_type,
+                       f"{master} 备货 调入 {mso['stock_loc_name'].split('/')[0]}", rows,
+                       ["PZN", "品名", "下单批次", "主单未发", "未出库每日 SO", "客户仓库在手", "在途调入", "待补",
+                        "WH 可用", "本表调拨", "缺口"],
+                       lambda r: [r["pzn"], r["name"], r["tags"], fmt_q(r["rem"]), fmt_q(r["undeliv"]),
+                                  fmt_q(r["onhand"]), fmt_q(r["incoming"]), fmt_q(r["gap"]), fmt_q(r["wh"]),
+                                  fmt_q(r["move"]), fmt_q(r["short"]) or None])
+        files.insert(0, dest)
+        msg.insert(1, f"调拨导入表 {len(moves)} 行 / {fmt_q(sum(r['move'] for r in moves))} 件"
+                      "（Internal Transfers 导入 → 检查可用量 → 验证）："
+                      + "、".join(f"{r['code']} {fmt_q(r['move'])}" for r in moves))
+    if not rows:
+        msg.append(f"✓ {mso['stock_loc_name']} 在手 + 在途已够主单全部未发量，不用调拨也不用补货")
+    for pid, q in sorted(surplus.items(), key=lambda x: info[x[0]]["pzn"]):
+        msg.append(f"ℹ 客户仓库比应有多 {fmt_q(q)}：{info[pid]['pzn']} {info[pid]['code']}（多调了？可退回 WH）")
+    for pid, q in over.items():
+        msg.append(f"⚠ {info[pid]['pzn']} {info[pid]['code']}：每日 SO 已发超过主单（下单 − 取消）{fmt_q(q)} 件")
     for pid, ps in inc_picks.items():
-        if pid in batch_need:
+        if pid in {r["pid"] for r in rows}:
             msg.append(f"⚠ {info[pid]['code']}：已有未完成的调入 {', '.join(sorted(ps))}，已算进在途，别重复导入")
     return files, msg
 
@@ -1181,7 +1381,7 @@ def cmd_check(name):
 # ledger
 # --------------------------------------------------------------------------
 def balance_rows(batches, consumed, actual_by_price, onhand):
-    """每产品一组：各批（单价 / 订 / FIFO 已发 / 剩）+ 小计（应剩 vs 在手、单价核对）。→ (行, 提示)。"""
+    """每产品一组：各批（单价 / 订 / 取消 / FIFO 已发 / 剩）+ 小计（应剩 = 订 − 取消 − 已发 vs 在手、单价核对）。→ (行, 提示)。"""
     rem, over = fifo_remaining(batches, consumed)
     rows, warns, seen = [], [], []
     for b in batches:
@@ -1190,11 +1390,13 @@ def balance_rows(batches, consumed, actual_by_price, onhand):
     for pid in seen:
         bs = [b for b in batches if b["product_id"] == pid]
         for b in bs:
-            rows.append([bs[0]["pzn"], b["name"].strip(), b["price"], fmt_q(b["qty"]),
+            rows.append([bs[0]["pzn"], b["name"].strip(), b["price"], fmt_q(b.get("ordered", b["qty"])),
+                         fmt_q(b.get("cancelled", 0)) or None,
                          fmt_q(b["qty"] - rem[b["line_id"]]), fmt_q(rem[b["line_id"]]), None, ""])
-        ordered = sum(b["qty"] for b in bs)
+        ordered = sum(b.get("ordered", b["qty"]) for b in bs)
+        cancelled = sum(b.get("cancelled", 0) for b in bs)
         sent = consumed.get(pid, 0)
-        left = ordered - sent
+        left = ordered - cancelled - sent
         flags = []
         oh = onhand.get(pid, 0)
         if abs(oh - left) > EPS:
@@ -1209,7 +1411,8 @@ def balance_rows(batches, consumed, actual_by_price, onhand):
         flag = "；".join(flags)
         if flag:
             warns.append(f"{bs[0]['pzn']} {bs[0]['code']}：{flag}")
-        rows.append([bs[0]["pzn"], "小计", None, fmt_q(ordered), fmt_q(sent), fmt_q(left), fmt_q(oh), flag])
+        rows.append([bs[0]["pzn"], "小计", None, fmt_q(ordered), fmt_q(cancelled) or None, fmt_q(sent), fmt_q(left),
+                     fmt_q(oh), flag])
     return rows, warns
 
 
@@ -1268,8 +1471,8 @@ def cmd_ledger(master, out):
         warns.append(f"{s['name']} 的 Customer Reference「{s['client_order_ref']}」以主单号开头但格式不认，没算进台账")
     dest = unique_path(os.path.join(outdir_for(out), f"直邮台账_{master}_{date.today().isoformat()}.xlsx"))
     wb = Workbook()
-    sheets = [("结余", ["PZN", "品名 / 主单批", "单价", "订货", "已发", "剩余", f"{mso['stock_loc_name']} 在手", "提示"],
-               bal_rows, 7),
+    sheets = [("结余", ["PZN", "品名 / 主单批", "单价", "订货", "取消", "已发", "剩余", f"{mso['stock_loc_name']} 在手",
+                        "提示"], bal_rows, 8),
               ("每日", ["发货日", "SO", "状态", "出库单", "发票", "包裹", "件数", "未税", "提示"], day_rows, 8),
               ("包裹费", ["月份", "包裹", "差额单价", "差额金额", "差额 SO", "状态", "提示"], month_rows, 6)]
     for k, (title, heads, rows, wc) in enumerate(sheets):
@@ -1289,10 +1492,12 @@ def cmd_ledger(master, out):
         for i in range(len(heads)):
             ws.column_dimensions[chr(65 + i)].width = 44 if i in (1, len(heads) - 1) else 13
     wb.save(dest)
-    ordered = sum(b["qty"] for b in batches)
+    ordered = sum(b["ordered"] for b in batches)
+    cancelled = sum(b["cancelled"] for b in batches)
     sent = sum(consumed.values())
-    msg = [f"主单 {master}：订货 {fmt_q(ordered)} 件，每日 SO {len(daily)} 张已发 {fmt_q(sent)} 件，"
-           f"应剩 {fmt_q(ordered - sent)} 件；包裹费差额 SO {len(monthly)} 张"]
+    msg = [f"主单 {master}：订货 {fmt_q(ordered)} 件" + (f"、取消 {fmt_q(cancelled)} 件" if cancelled > EPS else "")
+           + f"，每日 SO {len(daily)} 张已发 {fmt_q(sent)} 件，"
+           f"应剩 {fmt_q(ordered - cancelled - sent)} 件；包裹费差额 SO {len(monthly)} 张"]
     msg += [f"⚠ {w}" for w in warns] or ["✓ 结余、单价、每日 SO 与包裹费都对得上"]
     return [dest], msg, 0
 
@@ -1308,8 +1513,7 @@ def main(argv=None):
     b.add_argument("month", help="YYYY-MM")
     rp = sub.add_parser("report", help="给客户的库存表：剩余 = 主单下单 − 每日发货 SO 件数（不含内部库存状态）")
     rp.add_argument("--sheet", nargs="*", default=[], help="发货表（可多份），只用来补中文品名对照")
-    st = sub.add_parser("stock", help="主单加了客户新订单后：只算这一批 → 调拨导入表（WH 够）+ 补货清单（近一月最低价供应商）")
-    st.add_argument("--batch", help="批次 MM-DD，对应主单上「N月N日下单」注释行（默认最后一个）")
+    st = sub.add_parser("stock", help="主单加了新单 / 取消后：全部待补 → 调拨导入表（WH 够）+ 固定的补货清单（可填 ERP 外已订）")
     r = sub.add_parser("ready", help="确认前只读查：客户仓库够不够这张每日 SO；有缺口顺带出调拨导入表")
     r.add_argument("so", help="每日 SO 号，如 LX20261211-47")
     r.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
@@ -1333,7 +1537,7 @@ def main(argv=None):
         elif args.cmd == "report":
             files, lines = cmd_report(args.master, args.sheet, args.out)
         elif args.cmd == "stock":
-            files, lines = cmd_stock(args.master, args.out, args.batch)
+            files, lines = cmd_stock(args.master, args.out)
         elif args.cmd == "ready":
             files, lines = cmd_ready(args.so, args.out)
         elif args.cmd == "check":

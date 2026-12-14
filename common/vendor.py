@@ -55,20 +55,22 @@ def _load_alias():
 VENDOR_ALIAS = _load_alias()
 
 
-def short_vendor(name):
+def short_vendor(name, alias=True):
     """供应商全名 → 简称(2026-07-07 全量 65 家实测零碰撞)：
     去括号注记 → 滤法律/地名后缀 → 首词全大写(≥2字符、连字符取头段、非通用词)
-    则单词指代(PHOENIX/AEP/GEHE/DM/UPS)，否则取前两词；结果过短再多取一词。"""
+    则单词指代(PHOENIX/AEP/GEHE/DM/UPS)，否则取前两词；结果过短再多取一词。
+    alias=False：不套 config 里的代号覆盖（代号是给写进 ERP 的 FS 字段用的；内部看的清单要认得出供应商）。"""
+    amap = VENDOR_ALIAS if alias else {}
     s = re.sub(r"[（(].*?[)）]", "", str(name)).strip()
     words = [w for w in s.split() if w.lower() not in VENDOR_LEGAL]
     if not words:
         return str(name).strip()
     head = words[0].split("-")[0]
     if head.isupper() and len(head) >= 2 and head not in VENDOR_GENERIC:
-        return VENDOR_ALIAS.get(head, head)
+        return amap.get(head, head)
     n = 2 if len(" ".join(words[:2])) >= 4 else 3
     res = " ".join(words[:n])
-    return VENDOR_ALIAS.get(res, res)
+    return amap.get(res, res)
 
 
 def vendor_map(vendors):

@@ -104,11 +104,14 @@ def test_balance_rows_flags_stock_and_price_mismatch():
     # 已发 10：FIFO 应为 6×10.00 + 4×12.00；实际全按 12 开
     rows, warns = D.balance_rows(bs, {10: 10}, {10: {12.0: 10}}, {10: 30})
     sub = rows[-1]
-    assert sub[1] == "小计" and sub[3:7] == [43, 10, 33, 30]
+    assert sub[1] == "小计" and sub[3:8] == [43, None, 10, 33, 30]
     assert "在手 30 ≠ 应剩 33" in sub[-1] and "先进先出不符" in sub[-1]
     assert len(warns) == 1
     rows, warns = D.balance_rows(bs, {10: 10}, {10: {10.0: 6, 12.0: 4}}, {10: 33})
-    assert warns == [] and rows[0][4:6] == [6, 0]
+    assert warns == [] and rows[0][5:7] == [6, 0]
+    bs = [dict(B(1, 10, 6, 10.0), ordered=10, cancelled=4)]     # 取消 4：应剩 = 10 − 4 − 6 = 0
+    rows, warns = D.balance_rows(bs, {10: 6}, {10: {10.0: 6}}, {10: 0})
+    assert rows[-1][3:8] == [10, 4, 6, 0, 0] and warns == []
 
 
 def test_custom_so_names():
@@ -173,33 +176,93 @@ def test_read_cn_names_picks_most_common_and_unescapes(tmp_path):
     assert D.read_cn_names(p) == {"11111111": "鱼油 ω-3"}
 
 
-def test_pick_batch_takes_lines_below_note():
-    lines = [dict(id=1, display_type=False, name="A"),
-             dict(id=2, display_type="line_note", name="12月11日下单"),
-             dict(id=3, display_type=False, name="B"),
-             dict(id=4, display_type="line_note", name="12月 14日下单"),
-             dict(id=5, display_type=False, name="C"),
-             dict(id=6, display_type=False, name="D")]
-    assert D.pick_batch(lines) == ("12-14", {5, 6})
-    assert D.pick_batch(lines, "12-11") == ("12-11", {3})
-    assert D.pick_batch(lines, "12月11日") == ("12-11", {3})
-    with pytest.raises(D.InputError):
-        D.pick_batch(lines, "12-01")
-    with pytest.raises(D.InputError):
-        D.pick_batch([dict(id=1, display_type=False, name="A")])
+def L_(id_, name, qty=0, note=False, service=False):
+    return dict(id=id_, display_type="line_note" if note else False, name=name, qty=qty, service=service)
 
 
-def test_batch_buy_rows_ignores_customer_stock_except_surplus():
-    # pid 1：客户仓库 14 全是旧批的 → 本批 60 全额待调，WH 20 → 调 20 补 40；
-    # pid 2：旧批剩 88、在手 98 → 已为本批调过 10，待调 10，WH 0 → 补 10；
-    # pid 3：WH 可用 4 → 调 4 补 6；pid 4：在途 30 已覆盖本批 → 不调不补（重复跑不重复调）
-    rows = {r["pid"]: r for r in D.batch_buy_rows({1: 60, 2: 20, 3: 10, 4: 30}, {1: 14, 2: 88},
-                                                  onhand={1: 14, 2: 98}, incoming={4: 30},
-                                                  wh_free={1: 20, 3: 4, 4: 50})}
-    assert (rows[1]["extra"], rows[1]["move"], rows[1]["short"]) == (0, 20, 40)
-    assert (rows[2]["extra"], rows[2]["move"], rows[2]["short"]) == (10, 0, 10)
-    assert (rows[3]["move"], rows[3]["short"]) == (4, 6)
-    assert (rows[4]["gap"], rows[4]["move"], rows[4]["short"]) == (0, 0, 0)
+def test_split_master_tags_orders_and_cancels():
+    lines = [L_(1, "A", 6),
+             L_(2, "12月11日下单", note=True), L_(3, "B", 37), L_(4, "Packing", 47, service=True),
+             L_(5, "12月 14日下单", note=True), L_(6, "C", 20),
+             L_(7, "12月20日 取消", note=True), L_(8, "C", -5)]
+    order, cancel, probs = D.split_master(lines)
+    assert order == {1: None, 3: "12-11", 6: "12-14"} and cancel == {8: "12-20"} and probs == []
+    # 负数行不在取消注释下 / 取消注释下出现正数行 → 报问题
+    _, _, probs = D.split_master([L_(1, "12月11日下单", note=True), L_(2, "B", -1),
+                                  L_(3, "12月12日取消", note=True), L_(4, "C", 2)])
+    assert len(probs) == 2 and "不在" in probs[0] and "正数行" in probs[1]
+
+
+def test_apply_cancels_latest_batch_first_same_price():
+    bs = [B(1, 10, 6, 10.0), B(2, 10, 20, 12.0), B(3, 10, 10, 12.0)]
+    probs = D.apply_cancels(bs, [dict(product_id=10, price=12.0, qty=13, name="x")])
+    assert probs == []
+    assert [b["qty"] for b in bs] == [6, 17, 0] and [b.get("cancelled", 0) for b in bs] == [0, 3, 10]
+    rem, _ = D.fifo_remaining(bs, {10: 8})               # 取消后 FIFO 按净数扣
+    assert rem == {1: 0, 2: 15, 3: 0}
+    probs = D.apply_cancels(bs, [dict(product_id=10, price=11.0, qty=1, name="x"),
+                                 dict(product_id=10, price=10.0, qty=7, name="y")])
+    assert "没有同产品同单价" in probs[0] and "10.00, 12.00" in probs[0]
+    assert "只剩 6" in probs[1]
+
+
+def test_stock_rows_all_pending_counts_undelivered_daily():
+    # pid 1：未发 20、客户仓库 0、WH 8 → 调 8 缺 12
+    # pid 2：未发 5 + 未出库每日 SO 3，在手 8 → 不缺（在手里有 3 件是那张每日 SO 的）
+    # pid 3：未发 4，在途 4 → 不缺（重复跑不重复调）；pid 4：未发 0、在手 2 → 多出 2
+    rows, surplus = D.stock_rows({1: 20, 2: 5, 3: 4, 4: 0}, {2: 3}, onhand={2: 8, 4: 2}, incoming={3: 4},
+                                 wh_free={1: 8, 2: 99})
+    assert [(r["pid"], r["gap"], r["move"], r["short"]) for r in rows] == [(1, 20, 8, 12)]
+    assert surplus == {4: 2}
+    rows, _ = D.stock_rows({2: 5}, {2: 3}, onhand={2: 5}, incoming={}, wh_free={})
+    assert [(r["gap"], r["short"]) for r in rows] == [(3, 3)]   # 旧口径会把这 3 件当成「已为本批调过」
+
+
+def test_gap_tags_and_days():
+    bs = [dict(B(1, 10, 10, 1.0), tag=None), dict(B(2, 10, 5, 1.0), tag="12-11"), dict(B(3, 10, 6, 1.0), tag="12-14")]
+    rem = {1: 4, 2: 5, 3: 6}
+    assert D.gap_tags(bs, rem, 10, 6) == ["12-14"]
+    assert D.gap_tags(bs, rem, 10, 8) == ["12-11", "12-14"]
+    assert D.gap_tags(bs, rem, 10, 15) == [None, "12-11", "12-14"]
+    assert D.tag_date("12-14", date(2026, 12, 20)) == date(2026, 12, 14)
+    assert D.tag_date("12-30", date(2027, 1, 3)) == date(2026, 12, 30)      # 跨年
+    assert D.tag_date(None, date(2026, 12, 20)) is None
+
+
+def test_register_keeps_user_orders(tmp_path):
+    p = str(tmp_path / "reg.xlsx")
+    assert D.read_register(p) == {}
+    wb = Workbook()
+    ws = wb.active
+    ws.append(D.REG_HEADS)
+    u0 = D.REG_HEADS.index(D.REG_USER[0])
+    row = [None] * len(D.REG_HEADS)
+    row[0], row[u0], row[u0 + 1] = "01111111", 10, "WhatsApp 供应商"
+    ws.append(row)
+    row = [None] * len(D.REG_HEADS)
+    row[0], row[u0] = "02222222", 5
+    ws.append(row)
+    row = [None] * len(D.REG_HEADS)
+    row[0] = "03333333"                                    # 没填 → 不记
+    ws.append(row)
+    wb.save(p)
+    reg = D.read_register(p)
+    assert set(reg) == {"01111111", "02222222"} and reg["01111111"][D.REG_USER[0]] == 10
+    buy = [dict(pzn="01111111", short=12, move=0), dict(pzn="03333333", short=4, move=2)]
+    gone = D.buy_rows_with_orders(buy, reg)
+    assert (buy[0]["ordered"], buy[0]["need_order"]) == (10, 2)
+    assert buy[0]["user"][1] == "WhatsApp 供应商"
+    assert (buy[1]["ordered"], buy[1]["need_order"], buy[1]["tip"]) == (0, 4, "")
+    assert gone == ["02222222"]                             # 缺口已补齐 → 从清单移走
+    buy = [dict(pzn="01111111", short=6, move=4)]
+    D.buy_rows_with_orders(buy, reg)
+    assert buy[0]["need_order"] == 0 and "改小" in buy[0]["tip"] and "多 4" in buy[0]["tip"]
+    row = [None] * len(D.REG_HEADS)
+    row[0], row[u0] = "04444444", "十"
+    ws.append(row)
+    wb.save(p)
+    with pytest.raises(D.StopError):
+        D.read_register(p)
 
 
 def test_refs_have_no_chinese_and_old_refs_still_match():
@@ -232,3 +295,13 @@ def test_daily_packing_probs():
     p = D.daily_packing_probs(bad, 12, 9, 2.0)
     assert len(p) == 2 and "1.50" in p[0] and "Other Service" in p[1]
     assert D.daily_packing_probs(bad[:1], 12, 9, None) == []        # 没有 config 不核单价
+
+
+def test_ref_price_and_public_name():
+    t = date(2026, 12, 14)
+    best = dict(vendor="ACME Handel GmbH", price=1.5, qty=3, date="2026-12-14", po="P1")      # 占位数据
+    assert D.ref_price(best, "近一月", t) == "ACME 1.50（12-14）"
+    old = dict(best, vendor="Beispiel Pharma GmbH & Co KG", price=2.0, date="2025-11-06")
+    assert D.ref_price(old, "历史", t) == "Beispiel Pharma 2.00（2025-11-06，旧）"
+    assert D.ref_price(None, "", t) == "无采购记录"
+    assert D.public_name("[Foo_00000001] Foo 10 St\nmore") == "Foo 10 St"
