@@ -36,8 +36,8 @@ ODOO_EXCLUDE_VENDORS = []
 # 不填则写仓库内 output/YYYYMMDD/。
 # B2B_STOCK_OUTDIR = "/path/to/shared/folder"
 
-# 直邮代发包裹费阶梯（direct_ship month 子命令用；商业条款，只写在本机 config.py，不进 git）：
-# 当月包裹数 > tier → 整月全部 × high_volume，否则 × base。
+# 直邮代发包裹费阶梯（direct_ship so / month 用；商业条款，只写在本机 config.py，不进 git）：
+# 每日 SO 按 base 收；当月包裹数 > tier → 整月应 × high_volume，月初 month 出差额 SO 补回。
 # DIRECT_SHIP_PACKING = {"tier": 0, "high_volume": 0.00, "base": 0.00}
 
 # 直营+健康 利润条款（procure/direct_health 用；客户商业条款，只写在本机 config.py，不进 git）：

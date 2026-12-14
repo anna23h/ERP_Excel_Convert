@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""直邮代发：每日发货表 → 当日发货 SO 导入表；月度包裹费 SO；只读核对与结余台账。（ISSUES: [直邮代发] B）
+"""直邮代发：每日发货表 → 当日发货 SO 导入表（含包裹费）；月度包裹费差额 SO；只读核对与结余台账。（ISSUES: [直邮代发] B / K）
 
 结构（用户 2026-12-11 / 12-12 定）：
   - 主单（如 S04209）是一张**永不确认**的报价单，只记客户的订货、单价；仓库 = 客户专属仓库。
   - 每天一张发货 SO：只有产品行，单价按主单**先进先出**（主单产品行的顺序 = 下单先后；
     已发量 = 以往每日 SO 之和，从 Odoo 现算），跨批拆行、单价写死在导入表里。
-  - 包裹费**一月一结**：每月一张服务 SO，Packing Fee × 当月包裹数；当月包裹超过阈值 → 整月全部按低价，
-    否则按基础价。阈值与两档单价是商业条款，写在 config.py（已 gitignore）的 DIRECT_SHIP_PACKING。
-    每日 SO 上不再有 Packing 行。
+  - 包裹费**每日收**（ISSUES [直邮代发] K，2026-12-14 用户定）：每日 SO 末尾一行 Packing Fee × 当天包裹数，
+    按**基础价**；月初 `month`：上月包裹超过阈值（整月应按低价）→ 出一张差额 SO（Packing Fee × 当月包裹数 ×
+    (低价 − 基础价)，负数），没超就不出。阈值与两档单价是商业条款，写在 config.py（已 gitignore）的 DIRECT_SHIP_PACKING。
   - 实物常常先寄走、系统后补收货（ISSUES [直邮代发] D）。每日顺序：补收货进 WH（录真实批次）→ 导入调拨
     WH/Stock → 客户仓库 → `ready` 确认够了 → 确认 SO → 验证出库 → 开票 → `check`。
-  - 主单新加客户订单后跑 `stock`（ISSUES [直邮代发] E）：主单级缺口 = 主单剩余 − 客户仓库在手 − 在途调入；
+  - 主单新加客户订单后跑 `stock`（ISSUES [直邮代发] E / H）：主单上下单的货都应调进客户仓库，**只算一批**
+    （主单上「N月N日下单」注释行以下，`--batch MM-DD`，默认最后一批）；客户仓库现有的货属于其他行、不抵本批，
+    只抵「已为本批调过」（在手 + 在途 − 其他行未发，重复跑不重复调）。待调 = 本批未发 − 已为本批调过；
     WH 可用（在手 − 他单待出库）够的部分出调拨导入表，余下出补货清单（近一个月最低净价供应商，无则回落历史最近一次）。
   - 给客户的每日库存表（ISSUES [直邮代发] G）：剩余 = 主单下单 − 每日发货 SO 件数，**不读 Odoo 库存**，
     内部没及时收货 / 调拨 / 出库都不体现；`so` 每次顺带出一份（含当天、哪怕还没导入 Odoo）。
@@ -22,7 +24,7 @@
 用法：
     python3 -m direct_ship.direct_ship so <发货表.xlsx> --master S04209 [--date 2026-12-11]
     python3 -m direct_ship.direct_ship month 2026-12 --master S04209
-    python3 -m direct_ship.direct_ship stock --master S04209       # 主单加了客户新订单后手动跑
+    python3 -m direct_ship.direct_ship stock --master S04209 [--batch 12-14]   # 主单加了客户新订单后手动跑
     python3 -m direct_ship.direct_ship report --master S04209 [--sheet 发货表.xlsx …]   # 给客户的库存表
     python3 -m direct_ship.direct_ship ready <SO号>
     python3 -m direct_ship.direct_ship check <SO号>
@@ -31,7 +33,8 @@
 单号（Order Reference，导入表 `name` 列写死，不走 S 序列；ISSUES [直邮代发] C）：
     每日：LX20261211-47（发货日 + 当天包裹数）   月度包裹费：LX202612-PACK
 认单靠 Customer Reference（工具写进导入表，别手改）：
-    每日：「S04209 2026-12-11 发货47单」      月度：「S04209 2026-12 包裹费1034单」
+    每日：「S04209 2026-12-11-47」      月度：「S04209 2026-12-PACK-1034」（不含中文，ISSUES [直邮代发] J；
+    旧写法「… 发货47单」「… 包裹费1034单」照样认）
 
 退出码：0 成功（check / ledger 有问题也是 0，问题以 ⚠ 打印并在表里标黄）；
 1 输入 / 用法错误；2 护栏停下（不出表，原因打印在终端）。
@@ -78,8 +81,10 @@ SO_COLS = ["name", "partner_id/.id", "partner_invoice_id/.id", "partner_shipping
 HEAD_FIELDS = ["partner_id", "partner_invoice_id", "partner_shipping_id", "pricelist_id",
                "warehouse_id", "fiscal_position_id", "payment_term_id"]
 
-DAILY_RE = re.compile(r"^\s*(S\d+)\s+(\d{4}-\d{2}-\d{2})\s*发货\s*(\d+)\s*单\s*$")
-MONTH_RE = re.compile(r"^\s*(S\d+)\s+(\d{4}-\d{2})\s*包裹费\s*(\d+)\s*单\s*$")
+#: 每日：「S04209 2026-12-11-47」（ISSUES [直邮代发] J：Customer Reference 不含中文）；也认旧写法「S04209 2026-12-11 发货47单」
+#: 月度：「S04209 2026-12-PACK-1034」；也认旧写法「S04209 2026-12 包裹费1034单」
+DAILY_RE = re.compile(r"^\s*(S\d+)\s+(\d{4}-\d{2}-\d{2})\s*(?:发货\s*|-)(\d+)\s*单?\s*$")
+MONTH_RE = re.compile(r"^\s*(S\d+)\s+(\d{4}-\d{2})\s*(?:-PACK-|包裹费\s*)(\d+)\s*单?\s*$")
 
 PZN_HEADS = ("商品PNZ码", "商品PZN码", "PZN码", "PZN", "PNZ")
 QTY_HEADS = ("销售数量", "数量", "件数")
@@ -99,11 +104,11 @@ def say(s=""):
 
 
 def daily_ref(master, d, parcels):
-    return f"{master} {d.isoformat()} 发货{parcels}单"
+    return f"{master} {d.isoformat()}-{parcels}"
 
 
 def month_ref(master, ym, parcels):
-    return f"{master} {ym} 包裹费{parcels}单"
+    return f"{master} {ym}-PACK-{parcels}"
 
 
 def daily_name(d, parcels):
@@ -136,6 +141,29 @@ def packing_conf():
 
 def packing_price(parcels, conf):
     return conf["high_volume"] if parcels > conf["tier"] else conf["base"]
+
+
+def month_adjust(parcels, conf):
+    """月度差额单价（每包裹）：超过阈值 = 低价 − 基础价（负数），否则 0。"""
+    return round(conf["high_volume"] - conf["base"], 4) if parcels > conf["tier"] else 0.0
+
+
+def daily_packing_probs(svc, parcels, pk_id, base=None):
+    """纯计算。svc: 每日 SO 的服务行 [dict(product_id, product_uom_qty, price_unit)]。
+    → 问题列表：Packing 数量 ≠ 包裹数、单价 ≠ 基础价（base 给了才查）、别的服务行。"""
+    probs = []
+    pk = [l for l in svc if _id(l["product_id"]) == pk_id]
+    other = [l for l in svc if _id(l["product_id"]) != pk_id]
+    q = sum(l["product_uom_qty"] for l in pk)
+    if abs(q - parcels) > EPS:
+        probs.append(f"Packing Fee 共 {fmt_q(q)} ≠ 包裹数 {parcels}")
+    if base is not None:
+        bad = sorted({round(l["price_unit"], 4) for l in pk if abs(l["price_unit"] - base) > 0.0001})
+        if bad:
+            probs.append(f"Packing Fee 单价 {', '.join(f'{x:.2f}' for x in bad)} ≠ 基础价 {base:.2f}")
+    for l in other:
+        probs.append(f"多了服务行 {l['product_id'][1].strip()} × {fmt_q(l['product_uom_qty'])}")
+    return probs
 
 
 def packing_rule(conf):
@@ -362,11 +390,18 @@ def load_children(od, master):
                                                    ["display_type", "=", False]],
                                ["order_id", "product_id", "product_uom_qty", "price_unit", "qty_delivered",
                                 "qty_invoiced"]) if daily else []
-    by_so = defaultdict(list)
+    # 服务行（Packing Fee）不是货：不算已发、不算待出库（ISSUES [直邮代发] I / K），单独放 s["svc"]
+    pids = sorted({_id(l["product_id"]) for l in lines if l["product_id"]})
+    service = {p["id"] for p in od.execute("product.product", "read", [pids, ["type"]]) if p["type"] == "service"} \
+        if pids else set()
+    by_so, svc_by_so = defaultdict(list), defaultdict(list)
     for l in lines:
-        by_so[_id(l["order_id"])].append(l)
+        if not l["product_id"]:
+            continue
+        (svc_by_so if _id(l["product_id"]) in service else by_so)[_id(l["order_id"])].append(l)
     for s in daily:
         s["lines"] = by_so[s["id"]]
+        s["svc"] = svc_by_so[s["id"]]       # 服务行（Packing Fee，[直邮代发] K）
     return daily, monthly, odd
 
 
@@ -505,7 +540,7 @@ def gap_plan(od, mso, batches, daily, extra=None):
     return rows, moves, warns, (wh_loc, int_type)
 
 
-def write_transfer(path, moves, src, dest_loc, int_type, origin, rows):
+def write_transfer(path, moves, src, dest_loc, int_type, origin, rows, chk_heads=None, chk_row=None):
     wb = Workbook()
     ws = wb.active
     ws.title = "stock.picking"
@@ -518,14 +553,15 @@ def write_transfer(path, moves, src, dest_loc, int_type, origin, rows):
     for i, w in enumerate((12, 10, 12, 12, 34, 14, 44, 10, 10, 10, 10)):
         ws.column_dimensions[chr(65 + i)].width = w
     chk = wb.create_sheet("缺口")
-    heads = ["PZN", "品名", "未出库需求", "客户仓库在手", "在途调入", "缺口", "本表调拨", "先补收货", "未完成收货单"]
+    heads = chk_heads or ["PZN", "品名", "未出库需求", "客户仓库在手", "在途调入", "缺口", "本表调拨", "先补收货", "未完成收货单"]
     chk.append(heads)
     for c in chk[1]:
         c.font = Font(bold=True)
     for r in rows:
-        chk.append([r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["onhand"]), fmt_q(r["incoming"]), fmt_q(r["gap"]),
+        chk.append(chk_row(r) if chk_row else
+                   [r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["onhand"]), fmt_q(r["incoming"]), fmt_q(r["gap"]),
                     fmt_q(r["move"]), fmt_q(r["short"]) or None, "; ".join(r["receipts"])])
-        if r["short"] > EPS or r["receipts"]:
+        if r["short"] > EPS or r.get("receipts"):
             for c in chk[chk.max_row]:
                 c.fill = WARN_FILL
     for i, w in enumerate((11, 44, 11, 12, 10, 8, 10, 10, 50)):
@@ -680,54 +716,118 @@ def po_history(od, pids):
     return dict(hist), dict(open_)
 
 
-def cmd_stock(master, out):
+BATCH_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*下单")
+
+
+def pick_batch(lines, want=None):
+    """纯计算。lines: 主单全部行（含注释行，按 sequence 排）dict(id, display_type, name)；
+    want: 'MM-DD' / 'M月D日' / None（= 最后一个「N月N日下单」注释行）。
+    → (批次标签 'MM-DD', 该注释行到下一个注释 / 段落行之间的行 id 集合)。找不到 → InputError。
+    """
+    marks = []
+    for i, l in enumerate(lines):
+        m = BATCH_RE.search(l["name"] or "") if l.get("display_type") else None
+        if m:
+            marks.append((i, f"{int(m.group(1)):02d}-{int(m.group(2)):02d}"))
+    if not marks:
+        raise InputError("主单上没有「N月N日下单」注释行，分不出批次")
+    if want:
+        w = re.findall(r"\d+", want)
+        if len(w) != 2:
+            raise InputError(f"--batch 写成 MM-DD（如 12-14），收到「{want}」")
+        tag = f"{int(w[0]):02d}-{int(w[1]):02d}"
+        hit = [x for x in marks if x[1] == tag]
+        if not hit:
+            raise InputError(f"主单上没有「{int(w[0])}月{int(w[1])}日下单」注释行；有：{'、'.join(t for _, t in marks)}")
+        start, tag = hit[-1]
+    else:
+        start, tag = marks[-1]
+    ids = set()
+    for l in lines[start + 1:]:
+        if l.get("display_type"):
+            break
+        ids.add(l["id"])
+    return tag, ids
+
+
+def batch_buy_rows(batch_need, earlier_rem, onhand, incoming, wh_free):
+    """纯计算（ISSUES [直邮代发] H）。batch_need: 本批未发 {pid: qty}；earlier_rem: 主单其他行未发 {pid: qty}。
+
+    本批下单的货都应调进客户仓库；客户仓库现有的货属于主单其他行，不抵本批。只有在手 + 在途扣完其他行
+    剩余后还多出来的部分（已为本批调过 / 正在调）才抵，所以重复跑不会重复调拨。
+    待调 = 本批 − 多出；本次调拨 = min(待调, WH 可用)；建议补货 = 待调 − 本次调拨。
+    → 每个产品 dict(pid, need, earlier, onhand, incoming, extra, gap, wh, move, short)。
+    """
+    out = []
+    for pid, q in batch_need.items():
+        extra = min(max(onhand.get(pid, 0) + incoming.get(pid, 0) - earlier_rem.get(pid, 0), 0), q)
+        gap = q - extra
+        wh = max(wh_free.get(pid, 0), 0)
+        mv = min(gap, wh)
+        out.append(dict(pid=pid, need=q, earlier=earlier_rem.get(pid, 0), onhand=onhand.get(pid, 0),
+                        incoming=incoming.get(pid, 0), extra=extra, gap=gap, wh=wh, move=mv, short=gap - mv))
+    return out
+
+
+def cmd_stock(master, out, batch=None):
     od = connect()
     mso, batches = load_master(od, master)
+    all_lines = od.search_read_all("sale.order.line", [["order_id", "=", mso["id"]]],
+                                   ["id", "display_type", "name"], order="sequence,id")
+    tag, ids = pick_batch(all_lines, batch)
     daily, _, _ = load_children(od, master)
-    consumed = consumed_by_product(daily)
-    ordered = defaultdict(float)
+    rem, _ = fifo_remaining(batches, consumed_by_product(daily))
+    batch_need, earlier = defaultdict(float), defaultdict(float)
     for b in batches:
-        ordered[b["product_id"]] += b["qty"]
-    need = {p: q - consumed.get(p, 0) for p, q in ordered.items() if q - consumed.get(p, 0) > EPS}
+        (batch_need if b["line_id"] in ids else earlier)[b["product_id"]] += rem[b["line_id"]]
+    batch_need = {p: q for p, q in batch_need.items() if q > EPS}
+    if not batch_need:
+        return [], [f"主单 {master} {tag} 这批没有未发的产品行"]
     onhand, _ = stock_available(od, mso["stock_loc"])
     incoming, inc_picks = incoming_to(od, mso["stock_loc"])
     wh_loc, int_type = source_wh(od)
-    usable, wh_onhand, wh_out = wh_usable(od, wh_loc, set(need) or {0})
-    rows = gap_rows(need, onhand, incoming, usable)
-    info = {b["product_id"]: b for b in batches}
-    msg = [f"主单 {master}：{len(need)} 个产品还有剩余未发，"
-           f"{len(rows)} 个在 {mso['stock_loc_name']}（在手 + 在途）不够"]
-    if not rows:
-        msg.append("✓ 主单剩余的货都已在客户仓库或在途，不用调拨、不用补货")
-        return [], msg
+    usable, _, _ = wh_usable(od, wh_loc, set(batch_need))
+    rows = batch_buy_rows(batch_need, earlier, onhand, incoming, usable)
+    info = {b["product_id"]: b for b in batches if b["line_id"] in ids}
     for r in rows:
         b = info[r["pid"]]
-        r.update(pzn=b["pzn"], code=b["code"], name=b["name"].strip(), uom=b["uom"], receipts=[])
-    files = []
+        r.update(pzn=b["pzn"], code=b["code"], name=b["name"].strip().split("\n")[0], uom=b["uom"])
+    buy = [r for r in rows if r["short"] > EPS]
     moves = [r for r in rows if r["move"] > EPS]
+    done = [r for r in rows if r["gap"] <= EPS]
+    msg = [f"主单 {master} {tag} 下单：{len(rows)} 个产品，{len(moves)} 个从 WH 调拨，{len(buy)} 个 WH 不够要补货"]
+    if done:
+        msg.append("✓ 已在客户仓库 / 在途（为本批调过）：" + "、".join(f"{r['code']} {fmt_q(r['extra'])}" for r in done))
+    files = []
     if moves:
-        dest = unique_path(os.path.join(outdir_for(out), f"直邮备货调拨_{master}_{date.today().strftime('%Y%m%d')}.xlsx"))
+        dest = unique_path(os.path.join(outdir_for(out),
+                                        f"直邮备货调拨_{master}_{tag.replace('-', '')}批_{date.today().strftime('%Y%m%d')}.xlsx"))
         write_transfer(dest, moves, wh_loc, mso["stock_loc"], int_type,
-                       f"{master} 新单备货 调入 {mso['stock_loc_name'].split('/')[0]}", rows)
+                       f"{master} {tag} 下单 调入 {mso['stock_loc_name'].split('/')[0]}", rows,
+                       ["PZN", "品名", "本批未发", "其他行未发", "客户仓库在手", "在途调入", "已为本批调过",
+                        "待调", "WH 可用", "本表调拨", "建议补货"],
+                       lambda r: [r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["earlier"]), fmt_q(r["onhand"]),
+                                  fmt_q(r["incoming"]), fmt_q(r["extra"]), fmt_q(r["gap"]), fmt_q(r["wh"]),
+                                  fmt_q(r["move"]), fmt_q(r["short"]) or None])
         files.append(dest)
         msg.append(f"调拨导入表 {len(moves)} 行 / {fmt_q(sum(r['move'] for r in moves))} 件"
-                   "（Internal Transfers 导入 → 检查可用量 → 验证）")
-    buy = [r for r in rows if r["short"] > EPS]
+                   "（Internal Transfers 导入 → 检查可用量 → 验证）："
+                   + "、".join(f"{r['code']} {fmt_q(r['move'])}" for r in moves))
     if buy:
         hist, open_po = po_history(od, {r["pid"] for r in buy})
         cut = (date.today() - timedelta(days=PO_WINDOW_DAYS)).isoformat()
         wb = Workbook()
         ws = wb.active
         ws.title = "补货"
-        heads = ["PZN", "品名", "主单剩余", "客户仓库在手", "在途调入", "WH 可用", "本次调拨", "建议补货",
+        heads = ["PZN", "品名", "本批未发", "其他行未发", "客户仓库在手", "在途调入", "已为本批调过", "WH 可用", "本次调拨", "建议补货",
                  "最低价供应商", "净单价", "当时数量", "采购日期", "PO", "口径", "近一月其他供应商", "未到货 PO（不扣）"]
         ws.append(heads)
         for c in ws[1]:
             c.font = Font(bold=True)
         for r in buy:
             best, basis, others = cheapest(hist.get(r["pid"], []), cut)
-            ws.append([r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["onhand"]), fmt_q(r["incoming"]),
-                       fmt_q(usable.get(r["pid"], 0)), fmt_q(r["move"]), fmt_q(r["short"]),
+            ws.append([r["pzn"], r["name"], fmt_q(r["need"]), fmt_q(r["earlier"]), fmt_q(r["onhand"]),
+                       fmt_q(r["incoming"]), fmt_q(r["extra"]), fmt_q(r["wh"]), fmt_q(r["move"]), fmt_q(r["short"]),
                        best["vendor"] if best else "无采购记录", best["price"] if best else None,
                        fmt_q(best["qty"]) if best else None, best["date"] if best else None,
                        best["po"] if best else None, basis, "; ".join(others), "; ".join(open_po.get(r["pid"], []))])
@@ -740,13 +840,13 @@ def cmd_stock(master, out):
             if open_po.get(r["pid"]):
                 line += f"；未到货 PO {len(open_po[r['pid']])} 笔（只列不扣，见表）"
             msg.append(line)
-        for i, w in enumerate((11, 40, 9, 11, 9, 9, 9, 9, 26, 9, 9, 11, 9, 7, 40, 50)):
+        for i, w in enumerate((11, 40, 9, 9, 11, 9, 11, 9, 9, 9, 26, 9, 9, 11, 9, 7, 40, 50)):
             ws.column_dimensions[chr(65 + i)].width = w
-        dest = unique_path(os.path.join(outdir_for(out), f"直邮补货清单_{master}_{date.today().strftime('%Y%m%d')}.xlsx"))
+        dest = unique_path(os.path.join(outdir_for(out), f"直邮补货清单_{master}_{tag.replace('-', '')}批_{date.today().strftime('%Y%m%d')}.xlsx"))
         wb.save(dest)
         files.append(dest)
     for pid, ps in inc_picks.items():
-        if pid in need:
+        if pid in batch_need:
             msg.append(f"⚠ {info[pid]['code']}：已有未完成的调入 {', '.join(sorted(ps))}，已算进在途，别重复导入")
     return files, msg
 
@@ -839,6 +939,7 @@ def plan_daily(ship_qty, batches, consumed, avail):
 
 def cmd_so(path, master, ship_date, out):
     ship_qty, parcels, nrows = read_shipments(path)
+    conf = packing_conf()
     od = connect()
     mso, batches = load_master(od, master)
     daily, _, _ = load_children(od, master)
@@ -856,8 +957,13 @@ def cmd_so(path, master, ship_date, out):
     note = check_name_free(od, name)
     if note:
         warns.append(note)
-    total = round(sum(l["qty"] * l["price"] for l in lines), 2)
+    pk = packing_product(od, _id(mso["fiscal_position_id"]))
+    goods = round(sum(l["qty"] * l["price"] for l in lines), 2)
+    lines.append(dict(product=pk["id"], name=pk["display_name"], qty=parcels, uom=_id(pk["uom_id"]),
+                      price=conf["base"], tax=pk["taxes"]))
+    total = round(goods + parcels * conf["base"], 2)
     pieces = sum(ship_qty.values())
+    rows.append(["", pk["display_name"], parcels, conf["base"], round(parcels * conf["base"], 2), None, None, ""])
     rows.append(["合计", f"{parcels} 个包裹（{nrows} 行）", pieces, None, total, None, None, ""])
     fn = f"直邮发货SO_{master}_{ship_date.isoformat()}_{parcels}单.xlsx"
     dest = unique_path(os.path.join(outdir_for(out), fn))
@@ -865,12 +971,14 @@ def cmd_so(path, master, ship_date, out):
                  ["PZN", "品名（主单行）", "件数", "单价", "金额", f"{mso['stock_loc_name']} 可用",
                   "主单剩余（本单后）", "提示"], rows, warn_col=7)
     msg = [f"单号：{name}    Customer Reference：{ref}",
-           f"{len(ship_qty)} 个产品 {pieces} 件、{parcels} 个包裹；导入表 {len(lines)} 行，未税合计 {total:.2f}",
-           "包裹费不在每日 SO 上，月底跑 month 出当月包裹费 SO。"]
+           f"{len(ship_qty)} 个产品 {pieces} 件、{parcels} 个包裹；导入表 {len(lines)} 行，未税合计 {total:.2f}"
+           f"（货 {goods:.2f} + 包裹费 {parcels} × {conf['base']:.2f}）",
+           "包裹费按基础价；月初跑 month：上月超过阈值就出差额 SO。"]
     msg += [f"⚠ {w}" for w in warns]
     today = defaultdict(float)
     for l in lines:
-        today[l["product"]] += l["qty"]
+        if l["product"] != pk["id"]:
+            today[l["product"]] += l["qty"]
     gfiles, gmsg = gap_output(od, mso, batches, daily, dict(today), out, f"{name}",
                               f"{name} 调入 {mso['stock_loc_name'].split('/')[0]}")
     cn = update_names(master, [path])
@@ -882,6 +990,7 @@ def cmd_so(path, master, ship_date, out):
 # month
 # --------------------------------------------------------------------------
 def cmd_month(ym, master, out):
+    """上月包裹费差额（ISSUES [直邮代发] K）：每日 SO 已按基础价收；超过阈值 → 差额 SO（负数），否则不出。"""
     if not re.fullmatch(r"\d{4}-\d{2}", ym):
         raise InputError(f"月份写成 YYYY-MM（如 2026-12），收到「{ym}」")
     conf = packing_conf()
@@ -890,38 +999,46 @@ def cmd_month(ym, master, out):
     daily, monthly, _ = load_children(od, master)
     dup = [s["name"] for s in monthly if s["month"] == ym]
     if dup:
-        raise StopError(f"{ym} 的包裹费 SO 已经有了：{', '.join(dup)}（未取消）")
+        raise StopError(f"{ym} 的包裹费差额 SO 已经有了：{', '.join(dup)}（未取消）")
     days = sorted((s for s in daily if s["ship_date"].startswith(ym)), key=lambda s: (s["ship_date"], s["id"]))
     if not days:
-        raise StopError(f"{ym} 没有任何每日发货 SO（Customer Reference「{master} {ym}-DD 发货N单」）")
-    parcels = sum(s["parcels"] for s in days)
-    price = packing_price(parcels, conf)
+        raise StopError(f"{ym} 没有任何每日发货 SO（Customer Reference「{master} {ym}-DD-N」）")
     pk = packing_product(od, _id(mso["fiscal_position_id"]))
+    parcels = sum(s["parcels"] for s in days)
+    adj = month_adjust(parcels, conf)
+    rows, warns = [], []
+    for s in days:
+        probs = daily_packing_probs(s["svc"], s["parcels"], pk["id"], conf["base"])
+        if s["state"] not in ("sale", "done"):
+            probs.insert(0, f"SO 状态 {s['state']}，还没确认")
+        flag = "；".join(probs)
+        if flag:
+            warns.append(f"{s['ship_date']} {s['name']}：{flag}")
+        billed = sum(l["product_uom_qty"] for l in s["svc"] if _id(l["product_id"]) == pk["id"])
+        rows.append([s["ship_date"], s["name"], s["parcels"], fmt_q(billed), s["state"], flag])
+    rule = packing_rule(conf)
+    rows.append(["合计", f"{len(days)} 天", parcels, None, None, ""])
+    msg = [f"{ym}：{len(days)} 天 {parcels} 个包裹（{rule}）"]
+    if not adj:
+        msg.append(f"✓ 没超过 {conf['tier']} 单，每日已按基础价 {conf['base']:.2f} 收齐，不用出差额 SO")
+        return [], msg + [f"⚠ {w}" for w in warns]
     ref = month_ref(master, ym, parcels)
     name = month_name(ym)
-    rows, warns = [], []
     note = check_name_free(od, name)
     if note:
         warns.append(note)
-    for s in days:
-        flag = "" if s["state"] in ("sale", "done") else f"SO 状态 {s['state']}，还没确认"
-        if flag:
-            warns.append(f"{s['ship_date']} {s['name']}：{flag}")
-        rows.append([s["ship_date"], s["name"], s["parcels"], s["state"], flag])
-    rows.append(["合计", f"{len(days)} 天", parcels, None, ""])
-    rule = packing_rule(conf)
-    rows.append(["单价", rule, price, None, ""])
-    rows.append(["金额", None, round(parcels * price, 2), None, ""])
-    fn = f"直邮包裹费SO_{master}_{ym}_{parcels}单.xlsx"
+    rows.append(["差额单价", f"{conf['high_volume']:.2f} − {conf['base']:.2f}", adj, None, None, ""])
+    rows.append(["金额", None, round(parcels * adj, 2), None, None, ""])
+    fn = f"直邮包裹费差额SO_{master}_{ym}_{parcels}单.xlsx"
     dest = unique_path(os.path.join(outdir_for(out), fn))
     write_import(dest, head_values(mso, ref, name),
                  [dict(product=pk["id"], name=pk["display_name"], qty=parcels, uom=_id(pk["uom_id"]),
-                       price=price, tax=pk["taxes"])],
-                 ["发货日", "每日 SO", "包裹数", "状态", "提示"], rows, warn_col=4)
-    msg = [f"单号：{name}    Customer Reference：{ref}",
-           f"{ym}：{len(days)} 天 {parcels} 个包裹 × {price:.2f}（{rule}）= {parcels * price:.2f}"]
-    msg += [f"⚠ {w}" for w in warns]
-    return [dest], msg
+                       price=adj, tax=pk["taxes"])],
+                 ["发货日", "每日 SO", "包裹数", "已收 Packing", "状态", "提示"], rows, warn_col=5)
+    msg = [f"单号：{name}    Customer Reference：{ref}"] + msg + [
+        f"超过 {conf['tier']} 单 → 整月应按 {conf['high_volume']:.2f}：差额 {parcels} × {adj:.2f} = {parcels * adj:.2f}"
+        "（负数 SO，确认后开出来是 Credit Note）"]
+    return [dest], msg + [f"⚠ {w}" for w in warns]
 
 
 # --------------------------------------------------------------------------
@@ -1042,12 +1159,21 @@ def cmd_check(name):
     if so["warehouse_id"]:
         stock_loc = _id(od.execute("stock.warehouse", "read", [[_id(so["warehouse_id"])], ["lot_stock_id"]])[0]["lot_stock_id"])
     probs, invs = check_so(od, so, stock_loc)
+    if DAILY_RE.match(ref):
+        svc = [l for l in od.search_read_all("sale.order.line", [["order_id", "=", so["id"]], ["display_type", "=", False]],
+                                             ["product_id", "product_uom_qty", "price_unit", "product_type"])
+               if l["product_id"] and l.get("product_type") == "service"]
+        try:
+            base = packing_conf()["base"]
+        except InputError:
+            base = None
+        probs += daily_packing_probs(svc, int(m[3]), packing_product(od, None)["id"], base)
     msg = [f"{name}  {ref}  未税 {so['amount_untaxed']:.2f}  发票 "
            + (", ".join(i["name"] or "(草稿)" for i in invs) or "无")]
     if probs:
         msg += [f"⚠ {p}" for p in probs]
         return [], msg, 0
-    msg.append("✓ 已确认、出库已验证且从主单仓库发出、数量对、发票已过账且金额对")
+    msg.append("✓ 已确认、出库已验证且从主单仓库发出、数量对、Packing 行对、发票已过账且金额对")
     return [], msg, 0
 
 
@@ -1099,8 +1225,15 @@ def cmd_ledger(master, out):
             actual[_id(l["product_id"])][round(l["price_unit"], 4)] += l["product_uom_qty"]
     warns = []
     day_rows = []
+    try:
+        conf = packing_conf()
+    except InputError as e:
+        conf = None
+        warns.append(str(e).splitlines()[0] + "，包裹费单价不核")
+    pk_id = packing_product(od, None)["id"]
     for s in sorted(daily, key=lambda s: (s["ship_date"], s["id"])):
         probs, invs = check_so(od, s, mso["stock_loc"])
+        probs += daily_packing_probs(s["svc"], s["parcels"], pk_id, conf["base"] if conf else None)
         picks = od.execute("stock.picking", "read", [s["picking_ids"], ["name"]]) if s["picking_ids"] else []
         flag = "；".join(probs)
         if flag:
@@ -1109,11 +1242,6 @@ def cmd_ledger(master, out):
                          ", ".join(i["name"] or "(草稿)" for i in invs), s["parcels"],
                          fmt_q(sum(l["product_uom_qty"] for l in s["lines"])), s["amount_untaxed"], flag])
     month_rows = []
-    try:
-        conf = packing_conf()
-    except InputError as e:
-        conf = None
-        warns.append(str(e).splitlines()[0] + "，包裹费单价列留空")
     by_month = defaultdict(int)
     for s in daily:
         by_month[s["ship_date"][:7]] += s["parcels"]
@@ -1122,17 +1250,17 @@ def cmd_ledger(master, out):
         p = by_month.get(ym, 0)
         s = billed.get(ym)
         flag = ""
+        adj = month_adjust(p, conf) if conf else None
         if s and s["parcels"] != p:
-            flag = f"包裹费 SO 记 {s['parcels']} 单 ≠ 每日合计 {p}"
+            flag = f"差额 SO 记 {s['parcels']} 单 ≠ 每日合计 {p}"
         elif s:
             probs, _ = check_so(od, s, None)
             flag = "；".join(probs)
-        elif ym < date.today().strftime("%Y-%m"):
-            flag = "上月已过，还没出包裹费 SO（跑 month）"
+        elif adj and ym < date.today().strftime("%Y-%m"):
+            flag = "上月超过阈值，还没出包裹费差额 SO（跑 month）"
         if flag:
             warns.append(f"{ym} 包裹费：{flag}")
-        price = packing_price(p, conf) if conf else None
-        month_rows.append([ym, p, price, round(p * price, 2) if conf else None,
+        month_rows.append([ym, p, adj, round(p * adj, 2) if adj is not None else None,
                            s["name"] if s else "", s["state"] if s else "", flag])
     bal_rows, bw = balance_rows(batches, consumed, actual, onhand)
     warns += bw
@@ -1143,7 +1271,7 @@ def cmd_ledger(master, out):
     sheets = [("结余", ["PZN", "品名 / 主单批", "单价", "订货", "已发", "剩余", f"{mso['stock_loc_name']} 在手", "提示"],
                bal_rows, 7),
               ("每日", ["发货日", "SO", "状态", "出库单", "发票", "包裹", "件数", "未税", "提示"], day_rows, 8),
-              ("包裹费", ["月份", "包裹", "单价", "金额", "包裹费 SO", "状态", "提示"], month_rows, 6)]
+              ("包裹费", ["月份", "包裹", "差额单价", "差额金额", "差额 SO", "状态", "提示"], month_rows, 6)]
     for k, (title, heads, rows, wc) in enumerate(sheets):
         ws = wb.active if k == 0 else wb.create_sheet()
         ws.title = title
@@ -1164,23 +1292,24 @@ def cmd_ledger(master, out):
     ordered = sum(b["qty"] for b in batches)
     sent = sum(consumed.values())
     msg = [f"主单 {master}：订货 {fmt_q(ordered)} 件，每日 SO {len(daily)} 张已发 {fmt_q(sent)} 件，"
-           f"应剩 {fmt_q(ordered - sent)} 件；包裹费 SO {len(monthly)} 张"]
+           f"应剩 {fmt_q(ordered - sent)} 件；包裹费差额 SO {len(monthly)} 张"]
     msg += [f"⚠ {w}" for w in warns] or ["✓ 结余、单价、每日 SO 与包裹费都对得上"]
     return [dest], msg, 0
 
 
 # --------------------------------------------------------------------------
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="直邮代发：每日发货 SO / 月度包裹费 SO 导入表 + 只读核对与台账（只读 Odoo）")
+    ap = argparse.ArgumentParser(description="直邮代发：每日发货 SO / 月度包裹费差额 SO 导入表 + 只读核对与台账（只读 Odoo）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("so", help="每日发货表 → 当日发货 SO 导入表（单价按主单先进先出）")
     a.add_argument("shipments", help="仓库的每日发货表 .xlsx（一行一包裹 / 一包多品占多行）")
     a.add_argument("--date", help="发货日 YYYY-MM-DD（默认今天）")
-    b = sub.add_parser("month", help="当月每日 SO 的包裹数 → 月度包裹费 SO 导入表")
+    b = sub.add_parser("month", help="上月包裹超过阈值 → 包裹费差额 SO 导入表（负数）；没超不出")
     b.add_argument("month", help="YYYY-MM")
     rp = sub.add_parser("report", help="给客户的库存表：剩余 = 主单下单 − 每日发货 SO 件数（不含内部库存状态）")
     rp.add_argument("--sheet", nargs="*", default=[], help="发货表（可多份），只用来补中文品名对照")
-    st = sub.add_parser("stock", help="主单加了客户新订单后：缺口 → 调拨导入表（WH 够）+ 补货清单（近一月最低价供应商）")
+    st = sub.add_parser("stock", help="主单加了客户新订单后：只算这一批 → 调拨导入表（WH 够）+ 补货清单（近一月最低价供应商）")
+    st.add_argument("--batch", help="批次 MM-DD，对应主单上「N月N日下单」注释行（默认最后一个）")
     r = sub.add_parser("ready", help="确认前只读查：客户仓库够不够这张每日 SO；有缺口顺带出调拨导入表")
     r.add_argument("so", help="每日 SO 号，如 LX20261211-47")
     r.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
@@ -1204,7 +1333,7 @@ def main(argv=None):
         elif args.cmd == "report":
             files, lines = cmd_report(args.master, args.sheet, args.out)
         elif args.cmd == "stock":
-            files, lines = cmd_stock(args.master, args.out)
+            files, lines = cmd_stock(args.master, args.out, args.batch)
         elif args.cmd == "ready":
             files, lines = cmd_ready(args.so, args.out)
         elif args.cmd == "check":

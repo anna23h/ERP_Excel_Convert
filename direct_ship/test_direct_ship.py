@@ -171,3 +171,64 @@ def test_read_cn_names_picks_most_common_and_unescapes(tmp_path):
                              ("s", "O3", "T3", "11111111", 1, "别名")],
                   heads=("店铺", "订单号", "快递单号", "商品PNZ码", "销售数量", "商品名称匹配"))
     assert D.read_cn_names(p) == {"11111111": "鱼油 ω-3"}
+
+
+def test_pick_batch_takes_lines_below_note():
+    lines = [dict(id=1, display_type=False, name="A"),
+             dict(id=2, display_type="line_note", name="12月11日下单"),
+             dict(id=3, display_type=False, name="B"),
+             dict(id=4, display_type="line_note", name="12月 14日下单"),
+             dict(id=5, display_type=False, name="C"),
+             dict(id=6, display_type=False, name="D")]
+    assert D.pick_batch(lines) == ("12-14", {5, 6})
+    assert D.pick_batch(lines, "12-11") == ("12-11", {3})
+    assert D.pick_batch(lines, "12月11日") == ("12-11", {3})
+    with pytest.raises(D.InputError):
+        D.pick_batch(lines, "12-01")
+    with pytest.raises(D.InputError):
+        D.pick_batch([dict(id=1, display_type=False, name="A")])
+
+
+def test_batch_buy_rows_ignores_customer_stock_except_surplus():
+    # pid 1：客户仓库 14 全是旧批的 → 本批 60 全额待调，WH 20 → 调 20 补 40；
+    # pid 2：旧批剩 88、在手 98 → 已为本批调过 10，待调 10，WH 0 → 补 10；
+    # pid 3：WH 可用 4 → 调 4 补 6；pid 4：在途 30 已覆盖本批 → 不调不补（重复跑不重复调）
+    rows = {r["pid"]: r for r in D.batch_buy_rows({1: 60, 2: 20, 3: 10, 4: 30}, {1: 14, 2: 88},
+                                                  onhand={1: 14, 2: 98}, incoming={4: 30},
+                                                  wh_free={1: 20, 3: 4, 4: 50})}
+    assert (rows[1]["extra"], rows[1]["move"], rows[1]["short"]) == (0, 20, 40)
+    assert (rows[2]["extra"], rows[2]["move"], rows[2]["short"]) == (10, 0, 10)
+    assert (rows[3]["move"], rows[3]["short"]) == (4, 6)
+    assert (rows[4]["gap"], rows[4]["move"], rows[4]["short"]) == (0, 0, 0)
+
+
+def test_refs_have_no_chinese_and_old_refs_still_match():
+    import re as _re
+    for r in (D.daily_ref("S04209", date(2026, 12, 11), 47), D.month_ref("S04209", "2026-12", 1034)):
+        assert not _re.search(r"[\u4e00-\u9fff]", r)
+    assert D.daily_ref("S04209", date(2026, 12, 11), 47) == "S04209 2026-12-11-47"
+    assert D.month_ref("S04209", "2026-12", 1034) == "S04209 2026-12-PACK-1034"
+    m = D.DAILY_RE.match("S04209 2026-12-11 发货47单")
+    assert (m[1], m[2], m[3]) == ("S04209", "2026-12-11", "47")
+    m = D.MONTH_RE.match("S04209 2026-12 包裹费1034单")
+    assert (m[1], m[2], m[3]) == ("S04209", "2026-12", "1034")
+    assert not D.DAILY_RE.match("S04209 2026-12-PACK-47")
+    assert not D.MONTH_RE.match("S04209 2026-12-11-47")
+
+
+def test_month_adjust_only_over_tier():
+    conf = dict(tier=10, high_volume=1.0, base=2.0)       # 占位数，非真实条款
+    assert D.month_adjust(10, conf) == 0
+    assert D.month_adjust(11, conf) == -1.0
+
+
+def test_daily_packing_probs():
+    pk = [9, "[Service_Packing] Packing Fee"]
+    ok = [dict(product_id=pk, product_uom_qty=12, price_unit=2.0)]
+    assert D.daily_packing_probs(ok, 12, 9, 2.0) == []
+    assert D.daily_packing_probs([], 5, 9, 2.0) == ["Packing Fee 共 0 ≠ 包裹数 5"]
+    bad = [dict(product_id=pk, product_uom_qty=12, price_unit=1.5),
+           dict(product_id=[8, "Other Service"], product_uom_qty=1, price_unit=1.0)]
+    p = D.daily_packing_probs(bad, 12, 9, 2.0)
+    assert len(p) == 2 and "1.50" in p[0] and "Other Service" in p[1]
+    assert D.daily_packing_probs(bad[:1], 12, 9, None) == []        # 没有 config 不核单价
