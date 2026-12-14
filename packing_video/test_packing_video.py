@@ -19,7 +19,7 @@ from packing_video import server as SV  # noqa: E402
 from packing_video import settings  # noqa: E402
 from packing_video import store as S  # noqa: E402
 
-HAS_FF = shutil.which("ffmpeg") and shutil.which("ffprobe")
+HAS_FF = shutil.which("ffmpeg")
 needs_ff = pytest.mark.skipif(not HAS_FF, reason="没有 ffmpeg")
 T0 = datetime(2026, 12, 14, 9, 0, 0).timestamp()   # 本地 09:00:00
 
@@ -208,3 +208,14 @@ def test_clip_range_request(live, tmp_path):
     code, h, body = _req(f"{base}/clip/{cid}?dl=1")
     assert code == 200 and len(body) == 1024 and "attachment" in h["Content-Disposition"]
     assert [r["action"] for r in st.q("SELECT action FROM access_log")] == ["download"]   # 中段区间请求（拖动）不记
+
+
+def test_second_instance_cannot_bind_same_port(tmp_path):
+    cfg = cfg_for(tmp_path, port=0)
+    first = SV.ExclusiveServer(("127.0.0.1", 0), None)
+    try:
+        cfg["port"] = first.server_address[1]
+        with pytest.raises(SV.PortBusy):
+            SV.serve(cfg, with_recorder=False)
+    finally:
+        first.server_close()

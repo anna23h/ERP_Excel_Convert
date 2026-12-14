@@ -23,7 +23,24 @@
   `-c copy` 不重编码，开头最多早一个关键帧（2 秒）；录像有中断时把两侧拼起来并在查询页注明。
 - 录像进程退出（拔摄像头、崩溃）→ 5 秒后自动重启，写 `<video_root>/logs/alerts.log`；ffmpeg 报错在 `logs/ffmpeg.log`。
 
-## 部署（每个打包台一台 Windows 笔记本）
+## 打 exe（推荐的部署方式）
+
+开发机上双击仓库根的 `build_packing_video_exe.bat`（或 `python packing_video/build_exe.py [--ffmpeg <ffmpeg.exe>]`），产出：
+
+- `dist/PackingVideo/`：`PackingVideo.exe` + `_internal/`（Python 运行时）+ `ffmpeg.exe`（随包，GPL 许可证 `ffmpeg-LICENSE.txt`）+
+  `config.py`（本台配置样例）+ `使用说明.txt` + `install_autostart.bat` / `remove_autostart.bat`（放进当前用户「启动」文件夹，不要管理员）。
+- `dist/PackingVideo_YYYYMMDD.zip`（约 100 MB）：拷到仓库电脑，**用资源管理器解压**到固定位置即可，那台电脑不用装 Python / ffmpeg、不用拉仓库。
+
+exe 的行为：
+- 双击 = `serve` + 自动打开扫码页；`PackingVideo.exe probe` 等子命令同下。
+- 读 exe 旁的 `config.py` 和 `ffmpeg.exe`，不读仓库的 config.py。`video_root` 不写时有 D 盘用 `D:\video`，否则 exe 旁 `video\`。
+- 已经开着一个时再双击：不再开第二个（端口独占），只打开扫码页。
+- 关掉黑窗口 = 停止录像；ffmpeg 绑在主进程的作业对象上，主进程怎么退出都不会残留占着摄像头。
+- 出错时窗口停住等回车，便于截图。
+
+改了代码或扫码回流.html 要重新打包、重新拷到仓库电脑（exe 里是打包时的那一份）。
+
+## 用源码部署（开发 / 调试）
 
 1. 装 ffmpeg（`winget install Gyan.FFmpeg`）和 Python 3.11+；拉本仓库。
 2. `python -m packing_video.pv probe`：看可用的 HEVC 硬件编码器、摄像头名、摄像头支持的分辨率 / 帧率（PRD A1–A3）。
@@ -46,4 +63,4 @@
 
 ## 测试
 
-`python -m pytest packing_video -q`（12 项；截取和服务的集成用例需要 PATH 里有 ffmpeg / ffprobe，没有就跳过）。
+`python -m pytest packing_video -q`（13 项；截取的集成用例需要 PATH 里有 ffmpeg，没有就跳过）。

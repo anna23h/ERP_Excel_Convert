@@ -5,6 +5,7 @@
 import json
 import mimetypes
 import os
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,8 +13,6 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from . import clipper, recorder
 from . import store as S
-
-HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def health(cfg, rec=None, now=None):
@@ -77,7 +76,7 @@ def make_handler(app):
             qs = parse_qs(u.query)
             p = u.path
             if p in ("/", "/query"):
-                return self._file(os.path.join(HERE, "query.html"), "text/html; charset=utf-8")
+                return self._file(cfg["query_html"], "text/html; charset=utf-8")
             if p == "/scan":
                 return self._file(cfg["scan_html"], "text/html; charset=utf-8")
             if p == "/api/health":
@@ -177,6 +176,25 @@ def make_handler(app):
     return H
 
 
+class ExclusiveServer(ThreadingHTTPServer):
+    """独占端口。Windows 上 SO_REUSEADDR 会让第二个进程绑上同一端口，两个进程就会抢摄像头。"""
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class PortBusy(OSError):
+    """本机端口已被占：通常是录像程序已经开着一个。"""
+
+
+def base_url(cfg):
+    return f"http://{'localhost' if cfg['host'] in ('127.0.0.1', '0.0.0.0') else cfg['host']}:{cfg['port']}"
+
+
 def clip_loop(app, interval=10):
     cfg, st = app["cfg"], app["store"]
     while not app["stop"].is_set():
@@ -190,18 +208,26 @@ def clip_loop(app, interval=10):
         app["wake"].clear()
 
 
-def serve(cfg, with_recorder=True, log=print, source=None):
+def serve(cfg, with_recorder=True, log=print, source=None, open_browser=False):
+    """先占端口再开录像：端口被占 = 已有一个在运行，抛 OSError，不会两个进程抢摄像头。"""
     from . import settings
     settings.ensure_dirs(cfg)
+    try:
+        httpd = ExclusiveServer((cfg["host"], cfg["port"]), None)
+    except OSError as e:
+        raise PortBusy(f"端口 {cfg['port']} 已被占用（{e}）") from e
     app = {"cfg": cfg, "store": S.Store(cfg["db_path"]), "log": log,
            "stop": threading.Event(), "wake": threading.Event()}
     if with_recorder:
         app["recorder"] = recorder.Recorder(cfg, log, source)
         app["recorder"].start()
     threading.Thread(target=clip_loop, args=(app,), name="clipper", daemon=True).start()
-    httpd = ThreadingHTTPServer((cfg["host"], cfg["port"]), make_handler(app))
-    base = f"http://{'localhost' if cfg['host'] in ('127.0.0.1', '0.0.0.0') else cfg['host']}:{cfg['port']}"
+    httpd.RequestHandlerClass = make_handler(app)
+    base = base_url(cfg)
     log(f"扫码页 {base}/scan    查询页 {base}/    数据 {cfg['video_root']}")
+    if open_browser:
+        import webbrowser
+        threading.Timer(1.5, webbrowser.open, (base + "/scan",)).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

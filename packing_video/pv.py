@@ -6,6 +6,9 @@
     python -m packing_video.pv record             # 只录像
     python -m packing_video.pv clip               # 手动跑一轮截取
 
+打成 exe（build_packing_video_exe.bat）后：双击 PackingVideo.exe = serve + 打开扫码页；
+`PackingVideo.exe probe` 等子命令同上。exe 读自己旁边的 config.py 和 ffmpeg.exe。
+
 配置在本机 config.py 的 PACKING_VIDEO = {...}，键见 packing_video/settings.py。
 """
 import argparse
@@ -47,15 +50,26 @@ def cmd_probe(cfg):
 def main(argv=None):
     _utf8_console()
     ap = argparse.ArgumentParser(description="打包台连续录像 + 按运单号截取片段")
-    ap.add_argument("cmd", choices=["probe", "serve", "record", "clip"])
+    ap.add_argument("cmd", nargs="?", default="serve", choices=["probe", "serve", "record", "clip"],
+                    help="不写 = serve（双击 exe 就是这个）")
     ap.add_argument("--no-record", action="store_true", help="serve 时不启动录像")
+    ap.add_argument("--no-browser", action="store_true", help="serve 时不自动打开扫码页")
     a = ap.parse_args(argv)
     cfg = settings.load()
     if a.cmd == "probe":
         return cmd_probe(cfg)
     settings.ensure_dirs(cfg)
     if a.cmd == "serve":
-        server.serve(cfg, with_recorder=not a.no_record)
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(f"PackingVideo {cfg['desk_id']} · 录像中 · 关掉本窗口 = 停止录像")
+        try:
+            server.serve(cfg, with_recorder=not a.no_record, open_browser=not a.no_browser)
+        except server.PortBusy as e:
+            print(f"{e}：录像程序已经在运行，不再开第二个。直接打开扫码页。")
+            if not a.no_browser:
+                import webbrowser
+                webbrowser.open(server.base_url(cfg) + "/scan")
     elif a.cmd == "record":
         rec = recorder.Recorder(cfg)
         try:
@@ -67,4 +81,12 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        code = main()
+    except Exception:  # noqa: BLE001 — 双击运行时窗口会一闪而过，停住让人看到原因
+        import traceback
+        traceback.print_exc()
+        code = 2
+    if settings.FROZEN and code:
+        input("\n出错了，按回车关闭窗口（截图发给 Anna）……")
+    sys.exit(code or 0)

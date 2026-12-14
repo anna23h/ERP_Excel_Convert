@@ -2,18 +2,46 @@
 
 路径、台号、摄像头名、编码器因机器而异，只写本机 config.py（已 gitignore）。
 """
+import importlib.util
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common import localconf  # noqa: E402
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FROZEN = bool(getattr(sys, "frozen", False))      # PyInstaller 打的 PackingVideo.exe
+# 资源（html）所在：源码 = 仓库根；exe = 包内解压目录
+REPO = getattr(sys, "_MEIPASS", None) if FROZEN else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 使用者能看到、能改的目录：源码 = 仓库根；exe = exe 所在文件夹（config.py / ffmpeg.exe 放这里）
+HOME = os.path.dirname(os.path.abspath(sys.executable)) if FROZEN else REPO
+
+
+def _user_conf():
+    """exe：读 exe 旁的 config.py；源码：读仓库根 config.py（common.localconf）。"""
+    if not FROZEN:
+        return localconf.get("PACKING_VIDEO", {}) or {}
+    path = os.path.join(HOME, "config.py")
+    if not os.path.exists(path):
+        return {}
+    spec = importlib.util.spec_from_file_location("_pv_config", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return getattr(mod, "PACKING_VIDEO", {}) or {}
+
+
+def _default_root():
+    return r"D:\video" if os.path.isdir("D:\\") else os.path.join(HOME, "video")
+
+
+def _default_ffmpeg():
+    local = os.path.join(HOME, "ffmpeg.exe")
+    return local if os.path.exists(local) else "ffmpeg"
+
 
 DEFAULTS = {
     # —— 现场 ——
     "desk_id": "DESK1",                       # 打包台编号：进水印、进分段文件名、进 scans.desk_id
-    "video_root": r"D:\video",                # 下有 segments/ clips/ logs/ 和 packing_video.db
+    "video_root": None,                       # 下有 segments/ clips/ logs/ 和 packing_video.db；不填 = 有 D 盘用 D:\video，否则程序旁 video\
     # —— 采集（A3 验证后按实测改）——
     "camera": "Logitech MX Brio",             # dshow 设备名，`pv probe` 列出本机设备
     "video_size": "3840x2160",
@@ -38,21 +66,26 @@ DEFAULTS = {
     # —— 服务 ——
     "host": "127.0.0.1",                      # MVP 只本机访问；开局域网要等第二阶段的密码 + 访问日志
     "port": 8765,
-    "ffmpeg": "ffmpeg",
-    "ffprobe": "ffprobe",
+    "ffmpeg": None,                           # 不填 = 程序旁的 ffmpeg.exe，没有就用 PATH 里的
 }
 
 
 def load(overrides=None):
     cfg = dict(DEFAULTS)
-    cfg.update(localconf.get("PACKING_VIDEO", {}) or {})
+    cfg.update(_user_conf())
     cfg.update(overrides or {})
+    cfg["video_root"] = cfg["video_root"] or _default_root()
+    cfg["ffmpeg"] = cfg["ffmpeg"] or _default_ffmpeg()
     root = cfg["video_root"]
     cfg.setdefault("segments_dir", os.path.join(root, "segments"))
     cfg.setdefault("clips_dir", os.path.join(root, "clips"))
     cfg.setdefault("logs_dir", os.path.join(root, "logs"))
     cfg.setdefault("db_path", os.path.join(root, "packing_video.db"))
+    if FROZEN:   # 包内资源目录用纯英文名：有的解压工具会把中文目录名解乱
+        cfg.setdefault("scan_html", os.path.join(REPO, "assets", "scan.html"))
+        cfg.setdefault("query_html", os.path.join(REPO, "assets", "query.html"))
     cfg.setdefault("scan_html", os.path.join(REPO, "扫码", "扫码回流.html"))
+    cfg.setdefault("query_html", os.path.join(REPO, "packing_video", "query.html"))
     return cfg
 
 

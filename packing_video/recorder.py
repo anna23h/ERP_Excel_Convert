@@ -11,6 +11,49 @@ from datetime import datetime
 
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HW_ENCODERS = ("hevc_qsv", "hevc_amf", "hevc_nvenc")
+_JOB = None
+
+
+def _kill_with_parent(proc):
+    """Windows：把 ffmpeg 放进「主进程一退出就结束全部成员」的作业对象。
+
+    关掉控制台窗口 / 任务管理器结束 PackingVideo 时，隐藏窗口的 ffmpeg 收不到关闭信号，
+    会残留并占着摄像头，下次启动就录不了。作业句柄随主进程关闭 → 系统结束 ffmpeg。
+    """
+    global _JOB
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.OpenProcess.restype = wintypes.HANDLE
+    if _JOB is None:
+        class LIMIT(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IO(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("Basic", LIMIT), ("Io", IO), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        job = k32.CreateJobObjectW(None, None)
+        info = EXT()
+        info.Basic.LimitFlags = 0x2000          # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not job or not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            return                              # 9 = JobObjectExtendedLimitInformation；失败就不绑，录像照常
+        _JOB = job
+    h = k32.OpenProcess(0x0001 | 0x0100, False, proc.pid)   # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+    if h:
+        k32.AssignProcessToJobObject(_JOB, h)
+        k32.CloseHandle(h)
 
 
 def _ff_path(p):
@@ -99,6 +142,7 @@ class Recorder:
                 ef.flush()
                 self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=ef,
                                              creationflags=NO_WIN)
+                _kill_with_parent(self.proc)
                 code = self.proc.wait()
             if self._stop.is_set():
                 break

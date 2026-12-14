@@ -75,20 +75,21 @@ def _run(cmd):
     return r.stdout
 
 
+def _info(cfg, path):
+    """`ffmpeg -i` 的说明文字（只读头，不解码）。部署只带 ffmpeg.exe，不依赖 ffprobe。"""
+    r = subprocess.run([cfg["ffmpeg"], "-hide_banner", "-i", path], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=NO_WIN)
+    return r.stderr
+
+
 def probe_duration(cfg, path):
-    out = _run([cfg["ffprobe"], "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
-    try:
-        return float(out.strip())
-    except ValueError:
-        return 0.0
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", _info(cfg, path))
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
 
 
 def _codec(cfg, path):
-    try:
-        return _run([cfg["ffprobe"], "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
-                     "-of", "csv=p=0", path]).strip()
-    except RuntimeError:
-        return ""
+    m = re.search(r"Stream #\S+.*?: Video: (\w+)", _info(cfg, path))
+    return m.group(1) if m else ""
 
 
 def _concat_list(paths, tmpdir):
