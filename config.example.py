@@ -45,3 +45,13 @@ ODOO_EXCLUDE_VENDORS = []
 # 期望价 = ROUNDDOWN(exp_k × (J × (1 − fee_rate) − 头程 − 订单价 × min_margin), 2)。
 # DIRECT_HEALTH_TERMS = {"net_rate": {"健康": 0.0, "直营": 0.0, "保税": 0.0},
 #                        "cost_div": 0.0, "fee_rate": 0.0, "min_margin": 0.0, "exp_k": 0.0}
+
+# 打包台录像（packing_video/，ISSUES-扫码回流 [打包录像] A）：每个打包台一台 Windows 录制笔记本。
+# 键与默认值见 packing_video/settings.py，只写要改的。摄像头名先跑 `python -m packing_video.pv probe` 看。
+# PACKING_VIDEO = {
+#     "desk_id": "DESK1",
+#     "video_root": r"D:\video",
+#     "camera": "Logitech MX Brio",
+#     "video_size": "3840x2160", "framerate": 15,
+#     "encoder": "auto",          # 或 hevc_amf / hevc_qsv / hevc_nvenc / libx265
+# }

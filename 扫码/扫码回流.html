@@ -32,6 +32,9 @@
   #storg { font-weight: 700; padding: .1em .5em; border-radius: 6px; }
   #storg.warn { background: var(--warn); }
   #storg.bad  { background: var(--bad); }
+  #pvst { font-weight: 700; padding: .1em .5em; border-radius: 6px; }
+  #pvst.ok  { background: rgba(26,127,55,.85); }
+  #pvst.bad { background: var(--bad); }
 
   /* 主状态区：满屏大字 */
   #stage {
@@ -95,6 +98,7 @@
     <span id="unknown">未知来源 0</span>
     <span id="cpprog" hidden></span>
     <span id="storg" hidden></span>
+    <span id="pvst" hidden></span>
     <span class="grow"></span>
     <span id="clock">--:--:--</span>
   </div>
@@ -475,12 +479,65 @@ $("file").addEventListener("change", async e => {
   $("note").textContent = files.map(f => f.name).join(", ");
 });
 
+// —— 打包录像联动（packing_video/，ISSUES [打包录像] A）——
+// 只在页面由录像服务托管（http://localhost:8765/scan）时启用；直接双击打开本文件（file://）时以下全部不生效，行为与原来一致。
+// LP 格式的扫码（绿/黄/重复都算，录像证据不依赖白名单）和 PAUSE 码旁路发给服务写 scans 表；
+// 先进本地队列（带扫码时刻）再发，服务暂时连不上也不丢、不阻断扫码，恢复后按原时刻补发。
+const PV = location.protocol.startsWith("http");
+const PVQ = "pv_queue";
+let pvQueue = []; try { pvQueue = JSON.parse(localStorage.getItem(PVQ) || "[]"); } catch(e) {}
+let pvRec;                 // undefined=还没问过 / true=录像正常 / false=录像中断 / null=服务无响应
+let pvSending = false;
+function pvSave() { try { localStorage.setItem(PVQ, JSON.stringify(pvQueue)); } catch(e) {} }
+function pvNotify(code) {
+  if (!PV) return;
+  pvQueue.push({ tracking_no: code, at: new Date().toISOString() }); pvSave(); pvFlush();
+}
+async function pvFlush() {
+  if (!PV || pvSending) return;
+  pvSending = true;
+  try {
+    while (pvQueue.length) {
+      const r = await fetch("/api/scan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pvQueue[0]) });
+      if (!r.ok && r.status !== 400) break;          // 400 = 服务判格式不对，丢掉，不卡住后面的
+      pvQueue.shift(); pvSave();
+    }
+  } catch(e) {}
+  pvSending = false; pvRender();
+}
+function pvRender() {
+  if (!PV) return;
+  const el = $("pvst"); el.hidden = false;
+  const q = pvQueue.length ? ` · 待发 ${pvQueue.length}` : "";
+  if (pvRec === true) { el.className = "ok"; el.textContent = "● 录像正常" + q; }
+  else if (pvRec === false) { el.className = "bad"; el.textContent = "● 录像中断" + q; }
+  else if (pvRec === null) { el.className = "bad"; el.textContent = "● 录像服务无响应" + q; }
+  else { el.className = ""; el.textContent = "录像…" + q; }
+}
+async function pvHealth() {
+  let now;
+  try { now = !!(await (await fetch("/api/health", { cache: "no-store" })).json()).recording; } catch(e) { now = null; }
+  if (pvRec !== undefined && pvRec === true && now !== true) {     // 正常 → 中断：红屏 + 报警一次，顶栏常驻红标
+    setState("bad", "录像中断", "", now === null ? "录像服务没有响应（程序没开 / 已退出）" : "摄像头没有在录（USB 松了 / 被别的程序占用）",
+      "扫码照常记录有货，但这段时间<b>没有录像证据</b>：先别打包，通知 Anna");
+    beepBad();
+  }
+  pvRec = now; pvRender();
+}
+if (PV) { pvRender(); pvHealth(); setInterval(pvHealth, 10000); setInterval(pvFlush, 5000); }
+
 // —— 扫码处理 ——
 function handleScan(raw) {
   if (cpActive) return;                        // 检查点浮层期间暂停扫码，专心清点
   const code = norm(raw);
   if (!code) return;
   unlockAudio();
+  if (code === "PAUSE") {                       // 暂停码：结束当前录像片段；不进有货、不计分批清点
+    pvNotify(code);
+    setState("idle", "暂停", "", PV ? "上一单的录像片段已结束。回来后直接扫下一单" : "本页没有连录像服务，暂停码不起作用", "");
+    beepCP(); pushRecent("暂停", false); return;
+  }
+  if (isLP(code)) pvNotify(code);               // 录像：不看白名单，只要是 LP 就记（重复的由服务按 60 秒去重）
   if (whitelist.size === 0) {
     setState("bad", "未载入清单", "", "请先「载入扫码清单」再扫码", "");
     beepBad(); return;

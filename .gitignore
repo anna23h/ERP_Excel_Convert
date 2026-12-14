@@ -51,3 +51,8 @@ presets/
 
 # === 同事个人脚本与报错 journal：只留在各自电脑，不同步（见 CLAUDE.md）===
 personal/
+
+# 打包录像（packing_video/）：录像、片段、数据库一律只在录制机本地
+*.mkv
+*.mp4
+*.db

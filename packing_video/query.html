@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>打包录像查询</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+         background: #f4f5f7; color: #1f2733; }
+  header { display: flex; align-items: center; gap: 1rem; padding: .8rem 1.2rem; background: #1f2733; color: #fff; }
+  header h1 { font-size: 1.1rem; margin: 0; }
+  header .grow { flex: 1; }
+  #rec { font-weight: 700; padding: .15em .6em; border-radius: 6px; background: #555; }
+  #rec.ok { background: #1a7f37; } #rec.bad { background: #c0261a; }
+  header a { color: #cfd8e3; }
+  main { max-width: 1100px; margin: 0 auto; padding: 1.2rem; }
+  form { display: flex; gap: .6rem; }
+  #no { flex: 1; font-size: 1.5rem; padding: .5rem .8rem; border: 2px solid #c5ccd6; border-radius: 8px;
+        font-family: ui-monospace, Consolas, monospace; text-transform: uppercase; }
+  button { font-size: 1rem; padding: .5rem 1rem; border: 0; border-radius: 8px; background: #1f2733; color: #fff; cursor: pointer; }
+  button.sec { background: #e3e7ed; color: #1f2733; }
+  #msg { margin: .8rem 0; color: #555; }
+  .card { background: #fff; border-radius: 10px; padding: 1rem; margin: 1rem 0; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .meta { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; margin-bottom: .6rem; }
+  .meta b { font-family: ui-monospace, Consolas, monospace; }
+  .st { font-weight: 700; padding: .05em .5em; border-radius: 5px; color: #fff; }
+  .st.ok { background: #1a7f37; } .st.timeout { background: #c47f17; } .st.pending, .st.none { background: #6b7684; }
+  .st.failed { background: #c0261a; }
+  video { width: 100%; max-height: 70vh; background: #000; border-radius: 6px; }
+  .err { color: #c0261a; }
+  table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+  td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid #e6e9ee; }
+  td.mono { font-family: ui-monospace, Consolas, monospace; }
+  td a { cursor: pointer; color: #1f5fbf; }
+</style>
+</head>
+<body>
+<header>
+  <h1>打包录像查询</h1><span id="desk"></span><span class="grow"></span>
+  <span id="rec">录像状态…</span><a href="/scan" target="_blank">扫码页</a>
+</header>
+<main>
+  <form id="f"><input id="no" autocomplete="off" autofocus placeholder="输入或扫描运单号，回车"><button>查询</button></form>
+  <div id="msg"></div>
+  <div id="out"></div>
+  <div class="card"><b>最近扫码</b><table id="recent"></table></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const hhmmss = iso => iso ? new Date(iso).toLocaleString("zh-CN", {hour12: false}) : "";
+const ST = { ok: "已截取", timeout: "已截取（10 分钟无下一单）", pending: "等待截取", failed: "截取失败" };
+
+async function health() {
+  try {
+    const h = await (await fetch("/api/health")).json();
+    $("desk").textContent = h.desk_id;
+    $("rec").className = h.recording ? "ok" : "bad";
+    $("rec").textContent = h.recording ? "● 录像正常" : "● 录像中断" + (h.segment_age_s != null ? `（${Math.round(h.segment_age_s / 60)} 分钟无新分段）` : "（无分段）");
+  } catch (e) { $("rec").className = "bad"; $("rec").textContent = "● 服务无响应"; }
+}
+
+async function lookup(no) {
+  no = no.trim().toUpperCase(); if (!no) return;
+  $("no").value = no; $("msg").textContent = "查询中…"; $("out").innerHTML = "";
+  const t0 = performance.now();
+  const d = await (await fetch("/api/lookup?no=" + encodeURIComponent(no))).json();
+  if (!d.scans || !d.scans.length) { $("msg").innerHTML = `<span class="err">没有 <b>${esc(no)}</b> 的扫码记录</span>（漏扫？运单号输错？）`; return; }
+  $("msg").textContent = `${no}：${d.scans.length} 次扫码（${Math.round(performance.now() - t0)} ms）`;
+  $("out").innerHTML = d.scans.map(s => {
+    const st = s.status || "none";
+    const play = s.clip_id && (st === "ok" || st === "timeout");
+    return `<div class="card">
+      <div class="meta"><span>运单 <b>${esc(s.tracking_no)}</b></span><span>扫码 <b>${esc(hhmmss(s.scanned_at_utc))}</b></span>
+        <span>打包台 <b>${esc(s.desk_id)}</b></span><span class="st ${esc(st)}">${esc(ST[st] || "未截取")}</span>
+        ${s.start_utc ? `<span>片段 ${esc(hhmmss(s.start_utc))} – ${esc(hhmmss(s.end_utc).slice(-8))}</span>` : ""}</div>
+      ${s.error ? `<div class="err">${esc(s.error)}</div>` : ""}
+      ${play ? `<video controls preload="metadata" src="/clip/${s.clip_id}"></video>
+        <p><a href="/clip/${s.clip_id}?dl=1"><button type="button">下载 mp4</button></a></p>` : ""}
+      ${st !== "ok" ? `<button type="button" class="sec" onclick="retry(${s.scan_id}, this)">重新截取</button>` : ""}
+    </div>`;
+  }).join("");
+}
+
+async function retry(scanId, btn) {
+  btn.disabled = true; btn.textContent = "截取中…";
+  const d = await (await fetch("/api/retry/" + scanId, { method: "POST" })).json();
+  if (d.status === "not_due") alert("还没到截取时间：下一单扫码后约 20 秒、或扫码 10 分钟后才能截。");
+  lookup($("no").value);
+}
+
+async function recent() {
+  const rows = await (await fetch("/api/recent")).json();
+  $("recent").innerHTML = "<tr><th>时间</th><th>运单号</th><th>台</th><th>片段</th></tr>" + rows.map(r =>
+    `<tr><td>${esc((r.scanned_at_local || "").replace("T", " ").slice(0, 19))}</td>
+     <td class="mono">${r.tracking_no === "PAUSE" ? "（暂停）" : `<a onclick="lookup('${esc(r.tracking_no)}')">${esc(r.tracking_no)}</a>`}</td>
+     <td>${esc(r.desk_id)}</td><td>${r.tracking_no === "PAUSE" ? "" : esc(ST[r.status] || "未截取")}</td></tr>`).join("");
+}
+
+$("f").addEventListener("submit", e => { e.preventDefault(); lookup($("no").value); });
+const q = new URLSearchParams(location.search).get("no"); if (q) lookup(q);
+health(); recent(); setInterval(health, 10000); setInterval(recent, 15000);
+</script>
+</body>
+</html>

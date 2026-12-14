@@ -12,6 +12,7 @@
 | **一、天猫 B2C 履约** | | | | |
 | `vo_orders/` | **VO 拉单**（天猫 B2C 履约，本文档主体） | `Mac双击运行.command` / `Windows双击运行.bat` → `vo_orders/gui.py` | 本文档 + [SPEC.md](SPEC.md) | 在用 |
 | `扫码/` | **运单扫码回流**——**非独立流水线**：VO 拉单阶段一↔阶段二之间的可选替换段（单文件 HTML，零依赖，跑在仓库机） | 浏览器打开 `扫码/扫码回流.html` | [扫码/README.md](扫码/README.md) + [下方章节](#运单扫码回流替代纸质勾选--手工转录) | 在用 |
+| `packing_video/` | **打包台录像 + 按运单号调取**（天猫调包投诉举证：每台 Windows 笔记本 ffmpeg 连续录像 5 分钟一段 + 台号时间水印；`扫码回流.html` 由本服务托管时，每次 LP / `PAUSE` 扫码旁路写 SQLite；下一次扫码后自动 `-c copy` 截出上一单片段 `clips/YYYYMMDD/<运单号>.mp4`；本机查询页按运单号播放 / 下载、写访问日志；录像、片段、库只在录制机本地） | `python -m packing_video.pv probe` → `serve`（浏览器开 `http://localhost:8765/scan` 扫码、`/` 查询） | [packing_video/README.md](packing_video/README.md) + [启动说明/运行指令.md](启动说明/运行指令.md) 二十七 | 建设中（2026-12-14 起 MVP，待 MX Brio 现场验证） |
 | `vo_orders/export_kits.py` | **套件对照表导出**（Odoo 只读 BoM → `套件对照表.csv`，同事不连 Odoo 也能让面单按货聚合把套件归到基础品，ISSUES [拣货面单] S） | `python3 vo_orders/export_kits.py [-o 路径]`（开发机跑，文件发给同事放程序旁） | [产出文件](#产出文件) 段的「套件对照表（离线）」 + 脚本 docstring | 在用 |
 | `return_intake/` | **天猫退货入库**（ECMS 异常拦截订单导出 → 汇总表 + 点货表 + 退款 Credit 导入表；仓库拆包时**一次点货**填实收 / 不可售 / 批次 / MHD → 差异清单 + 按实收建退货 PO 的导入表 → PO 确认后入库单导出 + 点货表 → Lot_Import；**全程不连 Odoo**（套件靠 `套件对照表.csv`），**数据对不上整表不出**） | `python -m return_intake.return_intake sheet <导出…> --start N` → `po <点货表…>` → `lot <入库单导出> <点货表…>`；VOTool「退货入库」标签页同三步；有 skill | [下方章节](#天猫退货入库ecms-退货包裹--一次点货) + 脚本 docstring | 建设中（2026-11-27 起，点货 / lot 待仓库实测） |
 | **二、B2B 销售与出口** | | | | |
@@ -389,6 +390,11 @@ python3 vo_orders/stage2.py --erp <ERP导出> --cancel-list <取消订单清单>
 > ⚠ **护栏方向反转（上线必读）**：现行阶段二「任一留空报警」防的是漏返回导致误发；扫码后未扫即默认无货、**不会留空、该护栏自然失效**。已寄出但漏扫的包裹会被判缺货（天猫不回传、客户查不到物流、向缺货记录注入假数据）。**必须以收工计数对账替代**：扫码计数 vs 货代实际箱数 / 取件回单件数，对不上当场查。上线前几日与纸质勾选**并行**双向对账，数据稳定后再撤纸质。**分批清点**（每 N 件停一次核对）是把收工对账拆进过程、当场缩小误差范围的执行机制，与收工计数对账**两者都要、互不替代**。
 >
 > 硬件：扫码枪须配「回车(Enter)后缀」+ **实时传输**模式（禁批处理/存储转发，否则错误要等扫完回底座才暴露）；面单有多个条码（LP / SF / 二维码），建议硬纸板开窗物理只露顶部 LP 条码，从源头消灭误扫；操作员离屏较远建议外接音箱。
+
+### 与打包录像联动（2026-12-14 起，选用）
+
+`packing_video/` 的服务托管本页（`http://localhost:8765/scan`）时，LP 扫码和 `PAUSE` 码顺带发给录像服务，用来按运单号截取打包片段；
+直接双击 html 打开时没有任何变化。详见 [packing_video/README.md](packing_video/README.md)。
 
 ## 订货辅助工具（`reorder_helper`，独立脚本 + 全英文 GUI）
 
