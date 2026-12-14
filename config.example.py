@@ -39,3 +39,9 @@ ODOO_EXCLUDE_VENDORS = []
 # 直邮代发包裹费阶梯（direct_ship month 子命令用；商业条款，只写在本机 config.py，不进 git）：
 # 当月包裹数 > tier → 整月全部 × high_volume，否则 × base。
 # DIRECT_SHIP_PACKING = {"tier": 0, "high_volume": 0.00, "base": 0.00}
+
+# 直营+健康 利润条款（procure/direct_health 用；客户商业条款，只写在本机 config.py，不进 git）：
+# 平台裸价 J = 订单价 × net_rate[渠道]；利润率 = (J − 成本 ÷ cost_div − 头程 − J × fee_rate) ÷ 订单价；
+# 期望价 = ROUNDDOWN(exp_k × (J × (1 − fee_rate) − 头程 − 订单价 × min_margin), 2)。
+# DIRECT_HEALTH_TERMS = {"net_rate": {"健康": 0.0, "直营": 0.0, "保税": 0.0},
+#                        "cost_div": 0.0, "fee_rate": 0.0, "min_margin": 0.0, "exp_k": 0.0}

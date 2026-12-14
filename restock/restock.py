@@ -55,7 +55,7 @@ from common.kits import explode, roll_sales  # noqa: E402,F401  转发：原定�
 from common.log import say  # noqa: E402
 from common.odoo_query import (SOLD_STATES, RETAIL_PREFIXES, pull_codes, pull_in_transit,  # noqa: E402,F401
                                pull_kit_map, pull_qty_available, prefix_domain,
-                               resolve_excluded_vendors)
+                               resolve_excluded_vendors, pull_purchases)  # pull_purchases 转发：原定义已移到 common（ISSUES [直营+健康] A）
 from common.tax import ensure_taxes, unit_net  # noqa: E402
 
 PO_STATES = ["purchase", "done"]
@@ -302,42 +302,6 @@ def pull_retail_sales(od, since, until, recent_since, last_since):
     say(f"  VO/GW 零售销量: {len({w[0] for w in weekly})} 个产品有成交，"
         f"合计 {sum(w[2] for w in weekly):,.0f} 件（折算前）")
     return weekly, recent, last
-
-
-def pull_purchases(od, since, until, exclude_ids, kit_map):
-    """近 N 个月已确认采购行 → ({基础品: [dict(date, vendor, qty, net, po)]}, 剔除行数)。
-
-    数量按产品计量单位（product_uom_qty，没有则 product_qty）；净价按 price_check 口径去税，
-    再折到产品计量单位（× product_qty ÷ product_uom_qty），套件采购再 ÷ BoM 系数折到基础品单件。
-    """
-    have = od.fields_of("purchase.order.line")
-    uq = "product_uom_qty" if "product_uom_qty" in have else "product_qty"
-    fields = ["product_id", "partner_id", "product_qty", uq, "price_unit", "taxes_id", "date_order", "order_id"]
-    if "discount" in have:
-        fields.append("discount")
-    dom = [("state", "in", PO_STATES), ("date_order", ">=", since), ("date_order", "<=", f"{until} 23:59:59")]
-    if exclude_ids:
-        dom.append(("partner_id", "not in", exclude_ids))
-    rows = od.search_read_all("purchase.order.line", dom, fields, label="采购行")
-    taxes = {}
-    ensure_taxes(od, taxes, {t for r in rows for t in r["taxes_id"]})
-    out, n_noise = defaultdict(list), 0
-    for r in rows:
-        pid, vendor = m2o_id(r.get("product_id")), m2o_name(r.get("partner_id"))
-        if pid is None or not vendor:
-            continue
-        if is_noise_vendor(vendor):
-            n_noise += 1
-            continue
-        qty_line, qty_u = r.get("product_qty") or 0, r.get(uq) or 0
-        net = unit_net(r["price_unit"], r.get("discount", 0), r["taxes_id"], taxes)
-        if qty_u and qty_line and qty_u != qty_line:
-            net = net * qty_line / qty_u
-        for base, k in explode(pid, kit_map):
-            out[base].append({"date": r["date_order"], "vendor": vendor.strip(), "qty": qty_u * k,
-                              "net": net / k if k else net, "po": m2o_name(r.get("order_id")) or ""})
-    say(f"  采购行: {len(rows)} 行（剔除噪声供应商 {n_noise} 行）→ {len(out)} 个基础品有采购记录")
-    return out
 
 
 def fines_by_base(od, viol, kit_map):
