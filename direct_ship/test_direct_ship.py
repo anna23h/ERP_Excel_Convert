@@ -168,6 +168,14 @@ def test_customer_rows_only_ordered_minus_shipped():
     assert over and "44444444" in over[0]
 
 
+def test_arrived_rows_subtract_gap_and_drop_zero():
+    rows = [["11111111", "中文", "a", 100, 26, 74], ["22222222", "", "b", 20, 0, 20],
+            ["33333333", "", "c", 30, 0, 30], ["44444444", "", "d", 6, 0, 6]]
+    short = {1: 71, 2: 20, 4: 5, 9: 50}                    # 2 全没到；3 无缺口；9 不在表里
+    out = D.arrived_rows(rows, short, [1, 2, 3, 4])
+    assert out == [["11111111", "中文", "a", 3], ["33333333", "", "c", 30], ["44444444", "", "d", 1]]
+
+
 def test_read_cn_names_picks_most_common_and_unescapes(tmp_path):
     p = ship_file(tmp_path, [("s", "O1", "T1", "PZN-11111111", 1, "鱼油 &omega;-3"),
                              ("s", "O2", "T2", "11111111", 1, "鱼油 &omega;-3"),

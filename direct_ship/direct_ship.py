@@ -17,6 +17,8 @@
     补货清单（近一个月最低净价供应商，无则回落历史最近一次），用户在上面填 ERP 外已订，重跑按 PZN 保留。
   - 给客户的每日库存表（ISSUES [直邮代发] G）：剩余 = 主单下单 − 每日发货 SO 件数，**不读 Odoo 库存**，
     内部没及时收货 / 调拨 / 出库都不体现；`so` 每次顺带出一份（含当天、哪怕还没导入 Odoo）。
+    `report --arrived`（ISSUES [直邮代发] N）：只算已到货 = max(剩余 − stock 口径的缺口, 0)，WH 已收货未调过去的算，
+    已订 / 未收货 PO 不算；只出 PZN / 中文品名 / 品名 / 已到货库存。
     `so` / `ready` 按「所有未出库每日 SO 件数 − 客户仓库在手 − 在途调入」算缺口：WH 可用够的部分出调拨导入表，
     不够的列「先补收货」并带出该产品未完成的收货单。本工具对 Odoo **只读**。
 
@@ -26,7 +28,7 @@
     python3 -m direct_ship.direct_ship so <发货表.xlsx> --master S04209 [--date 2026-12-11]
     python3 -m direct_ship.direct_ship month 2026-12 --master S04209
     python3 -m direct_ship.direct_ship stock --master S04209   # 主单加了新单 / 取消后手动跑
-    python3 -m direct_ship.direct_ship report --master S04209 [--sheet 发货表.xlsx …]   # 给客户的库存表
+    python3 -m direct_ship.direct_ship report --master S04209 [--sheet 发货表.xlsx …] [--arrived]   # 给客户的库存表
     python3 -m direct_ship.direct_ship ready <SO号>
     python3 -m direct_ship.direct_ship check <SO号>
     python3 -m direct_ship.direct_ship ledger --master S04209
@@ -715,11 +717,66 @@ def write_customer_report(master, batches, daily, extra, as_of, out, cn):
     return dest, msg
 
 
-def cmd_report(master, sheets, out):
+def arrived_rows(rows, short_by_pid, pids):
+    """纯计算（ISSUES [直邮代发] N）：customer_rows 的行 → 只算已到货。
+    已到货 = max(剩余 − 缺口, 0)；缺口 = stock 口径（应有 − 客户仓库在手 − 在途调入 − WH 可调），
+    WH 已收货未调过去的算已到货，已订 / 未收货 PO 不算。pids 与 rows 一一对应。→ [PZN, 中文品名, 品名, 已到货]（> 0 的）。"""
+    out = []
+    for r, pid in zip(rows, pids):
+        a = r[5] - short_by_pid.get(pid, 0)
+        if a > EPS:
+            out.append([r[0], r[1], r[2], fmt_q(a)])
+    return out
+
+
+def write_arrived_report(master, batches, daily, short_by_pid, as_of, out, cn):
+    shipped = consumed_by_product(daily)
+    rows, over = customer_rows(batches, shipped, cn)
+    by_pzn = {}
+    for b in batches:
+        by_pzn.setdefault(b["pzn"], b["product_id"])
+    full = arrived_rows(rows, short_by_pid, [by_pzn[r[0]] for r in rows])
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "库存"
+    ws.append([f"库存（截至 {as_of}，仅含已到货）"])
+    ws["A1"].font = Font(bold=True, size=12)
+    ws.append(["PZN", "中文品名", "品名", "已到货库存"])
+    for c in ws[2]:
+        c.font = Font(bold=True)
+    for r in full:
+        ws.append(r)
+    ws.append(["合计", None, f"{len(full)} 个产品", sum(r[3] for r in full)])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    for col, w in zip("ABCD", (11, 40, 46, 12)):
+        ws.column_dimensions[col].width = w
+    dest = unique_path(os.path.join(outdir_for(out), f"库存表_已到货_{as_of.replace('-', '')}.xlsx"))
+    wb.save(dest)
+    arr = {x[0]: x[3] for x in full}
+    held = [r for r in rows if arr.get(r[0], 0) < r[5] - EPS]
+    msg = [f"客户库存表（仅已到货）：{len(full)} 个产品，共 {fmt_q(sum(r[3] for r in full))} 件（截至 {as_of}；"
+           f"下单 − 寄出 共 {fmt_q(sum(r[5] for r in rows))} 件，没到货的不算）"]
+    if held:
+        msg.append(f"  （内部，别外发）{len(held)} 个产品有没到货的部分：" +
+                   "、".join(f"{r[0]} {fmt_q(arr.get(r[0], 0))}/{fmt_q(r[5])}" for r in held))
+    miss = [r[0] for r in full if not r[1]]
+    if miss:
+        msg.append(f"  {len(miss)} 个产品还没有中文名（没寄出过，发货表里没出现过）：{', '.join(miss)}")
+    msg += [f"⚠ （内部，别外发）{o}" for o in over]
+    return dest, msg
+
+
+def cmd_report(master, sheets, out, arrived=False):
     od = connect()
-    _, batches = load_master(od, master)
+    mso, batches = load_master(od, master)
     daily, _, _ = load_children(od, master)
     cn = update_names(master, sheets or [])
+    if arrived:
+        rows = stock_plan(od, mso, batches, daily)[0]
+        short = {r["pid"]: r["short"] for r in rows}
+        dest, msg = write_arrived_report(master, batches, daily, short, date.today().isoformat(), out, cn)
+        return [dest], msg
     as_of = max((s["ship_date"] for s in daily), default=date.today().isoformat())
     dest, msg = write_customer_report(master, batches, daily, None, as_of, out, cn)
     return [dest], msg
@@ -924,12 +981,9 @@ def buy_rows_with_orders(buy, reg):
     return sorted(p for p in reg if p not in {r["pzn"] for r in buy} and reg[p].get(REG_USER[0]))
 
 
-def cmd_stock(master, out):
-    """看全部待补（ISSUES [直邮代发] L）：WH 够的出调拨表；余下进固定的补货清单，保留用户填的「已订」列。"""
-    today = date.today()
-    od = connect()
-    mso, batches = load_master(od, master)
-    daily, _, _ = load_children(od, master)
+def stock_plan(od, mso, batches, daily):
+    """stock 与 report --arrived 共用：按产品算待补 / 本次调拨 / 缺口。
+    → (rows, surplus, rem, over, inc_picks, wh_loc, int_type)；rows / surplus 见 stock_rows。"""
     rem, over = fifo_remaining(batches, consumed_by_product(daily))
     rem_by_pid = defaultdict(float)
     for b in batches:
@@ -946,6 +1000,16 @@ def cmd_stock(master, out):
     wh_loc, int_type = source_wh(od)
     usable, _, _ = wh_usable(od, wh_loc, master_pids)
     rows, surplus = stock_rows(dict(rem_by_pid), dict(undeliv), onhand, incoming, usable)
+    return rows, surplus, rem, over, inc_picks, wh_loc, int_type
+
+
+def cmd_stock(master, out):
+    """看全部待补（ISSUES [直邮代发] L）：WH 够的出调拨表；余下进固定的补货清单，保留用户填的「已订」列。"""
+    today = date.today()
+    od = connect()
+    mso, batches = load_master(od, master)
+    daily, _, _ = load_children(od, master)
+    rows, surplus, rem, over, inc_picks, wh_loc, int_type = stock_plan(od, mso, batches, daily)
     info = {}
     for b in batches:
         info.setdefault(b["product_id"], b)
@@ -1513,6 +1577,8 @@ def main(argv=None):
     b.add_argument("month", help="YYYY-MM")
     rp = sub.add_parser("report", help="给客户的库存表：剩余 = 主单下单 − 每日发货 SO 件数（不含内部库存状态）")
     rp.add_argument("--sheet", nargs="*", default=[], help="发货表（可多份），只用来补中文品名对照")
+    rp.add_argument("--arrived", action="store_true",
+                    help="只算已到货：剩余 − stock 口径的缺口（WH 已收货的算，已订 / 未收货 PO 不算），出 库存表_已到货_<今天>")
     st = sub.add_parser("stock", help="主单加了新单 / 取消后：全部待补 → 调拨导入表（WH 够）+ 固定的补货清单（可填 ERP 外已订）")
     r = sub.add_parser("ready", help="确认前只读查：客户仓库够不够这张每日 SO；有缺口顺带出调拨导入表")
     r.add_argument("so", help="每日 SO 号，如 LX20261211-47")
@@ -1535,7 +1601,7 @@ def main(argv=None):
         elif args.cmd == "month":
             files, lines = cmd_month(args.month, args.master, args.out)
         elif args.cmd == "report":
-            files, lines = cmd_report(args.master, args.sheet, args.out)
+            files, lines = cmd_report(args.master, args.sheet, args.out, args.arrived)
         elif args.cmd == "stock":
             files, lines = cmd_stock(args.master, args.out)
         elif args.cmd == "ready":
