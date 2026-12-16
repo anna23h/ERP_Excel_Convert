@@ -164,7 +164,7 @@ def load_events(folder):
         return []
     evs = []
     for n in sorted(os.listdir(folder)):
-        if n.endswith(".json"):
+        if n.endswith(".json") and not n.startswith("."):      # 「._x.json」是 Mac 拷到 U 盘时带出的附属文件
             try:
                 with open(os.path.join(folder, n), encoding="utf-8") as f:
                     evs.append(json.load(f))
@@ -487,6 +487,8 @@ def cmd_import(customer, paths):
     folder = pool_dir(customer)
     parsed = [(p, read_orders(p)) for p in paths]                # 全部读得懂才写
     events, msg = load_events(folder), []
+    if not events:
+        msg.append(f"⚠ 没找到 {customer} 以前的订单，新建订单池 {folder}——不是第一次用就先停下，查客户名和文件夹位置")
     for p, rows in parsed:
         src = os.path.basename(p)
         before = replay(events, subst_conf())[0]

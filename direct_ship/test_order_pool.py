@@ -163,6 +163,16 @@ def test_cli_import_is_idempotent_and_bad_file_writes_nothing(pool, capsys):
     assert "某某" not in open(os.path.join(folder, os.listdir(folder)[0]), encoding="utf-8").read()
 
 
+def test_pool_moved_from_mac_ignores_sidecar_files_and_new_pool_is_announced(pool, capsys):
+    p = sheet(pool / "a.xlsx", [("2026-01-01 08:00:00", "O1", "T1", A, "x", 1, "")])
+    P.main(["import", p, "--customer", "X"])
+    assert "新建订单池" in capsys.readouterr().out
+    with open(os.path.join(P.pool_dir("X"), "._1_import_x.json"), "wb") as f:
+        f.write(b"\x00\x05\x16\x07\xff")
+    assert P.main(["import", p, "--customer", "X"]) == 0
+    assert "新建订单池" not in capsys.readouterr().out
+
+
 def test_cli_ship_into_empty_pool_stops(pool):
     p = sheet(pool / "a.xlsx", [("", "O1", "T1", A, "x", 1, "")])
     assert P.main(["ship", p, "--date", "2026-01-02", "--customer", "X"]) == 2
