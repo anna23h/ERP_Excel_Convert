@@ -52,6 +52,21 @@ python3 -m direct_ship.direct_ship so "<发货表.xlsx>" --master S04209 --date 
 - 退出码 2（PZN 不在主单 / 超出主单剩余 / 发货表有坏行 / 当天已有发货 SO）：原样把原因交用户，不绕过、不替用户补主单。
 - 告诉用户顺序：补收货 → 导入调拨并验证 → `ready` → 确认 SO → 验证出库 → 开票；**单号和 Customer Reference 都别改**（工具靠 Customer Reference 认单、数包裹）。
 
+## 订单池：哪些单还没发、还要补订多少（[直邮代发] O）
+
+```bash
+python3 -m direct_ship.order_pool import "<客户发货表.xlsx>" --customer <客户>
+python3 -m direct_ship.order_pool ship "<实际发货表.xlsx>" --date <发货日> --customer <客户>
+python3 -m direct_ship.order_pool plan --master S04209 --customer <客户>
+python3 -m direct_ship.order_pool cancel "<客户回填的确认表.xlsx>" --customer <客户>
+```
+
+- 两种表别弄混：**客户发来的**（当天所有新订单）走 `import`；**仓库实际寄出的**走 `ship`，`so` 也用这张。分不清就问用户。
+- `--customer` 每次写一样（看 `output/direct_ship/订单池/` 下已有的文件夹名）；`ship --date` 要和每日 SO 的发货日一致。
+- 交付：终端输出 + 两个路径，只就 ⚠ 说明。`直邮分单_…` 是内部的，`直邮补订确认_…` 由用户转发给客户，Claude 不代发。
+- 「N 单没能核销」= 缺那几天的发货表，补导后自动对上；退出码 2 = 没写入，原样交用户。
+- 客户确认的补订件数由用户登记到主单，工具不改主单。
+
 ## 给客户的库存表（so 顺带出）
 
 - `so` 每次会多出 `库存表_<发货日>.xlsx`：剩余 = 主单下单 − 已寄出，**不体现任何内部收货 / 调拨 / 出库延误**（用户 2026-12-12 定）。

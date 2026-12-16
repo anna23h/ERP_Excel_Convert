@@ -40,6 +40,9 @@ ODOO_EXCLUDE_VENDORS = []
 # 每日 SO 按 base 收；当月包裹数 > tier → 整月应 × high_volume，月初 month 出差额 SO 补回。
 # DIRECT_SHIP_PACKING = {"tier": 0, "high_volume": 0.00, "base": 0.00}
 
+# 直邮订单池（direct_ship/order_pool.py）：发货表上的 PZN → 实际可发的 PZN，靠前优先；只用来判断有没有货：
+# DIRECT_SHIP_PZN_SUBST = {"00000000": ["11111111"]}
+
 # 直营+健康 利润条款（procure/direct_health 用；客户商业条款，只写在本机 config.py，不进 git）：
 # 平台裸价 J = 订单价 × net_rate[渠道]；利润率 = (J − 成本 ÷ cost_div − 头程 − J × fee_rate) ÷ 订单价；
 # 期望价 = ROUNDDOWN(exp_k × (J × (1 − fee_rate) − 头程 − 订单价 × min_margin), 2)。
