@@ -506,8 +506,7 @@ class ScanWindow(tk.Toplevel):
         done = "这个产品已录齐（%s / %s），确实还有货就照录" % (
             S.fmt_qty(self.s.total(m)), S.fmt_qty(self.s.products[m]["soll"])) if st in ("done", "over") else ""
         if split:
-            head, rest = "对照包装核对批次 %s" % lot, [
-                "码里批次和序列号之间没有分隔符，是程序拆的；核对无误再确认数量 ⏎", done, note]
+            head, rest = "对照包装核对批次 %s" % lot, [done, note]   # 只留大字（用户定），不写拆的原因
         elif done:
             head, rest = done.split("，")[0], ["确实还有货就照录：" + step, note]
         else:
