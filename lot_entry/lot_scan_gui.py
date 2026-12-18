@@ -383,8 +383,7 @@ class ScanWindow(tk.Toplevel):
         if kind == "datamatrix":
             dm, err = S.dm_for_entry(val)
             if err:
-                why_dm = err[err.find("（") + 1:err.rfind("）。")] if "）。" in err else err
-                self._msg("err", "二维码读不全 → 改扫一维 PZN 条码，批次 / MHD 手敲", why_dm)
+                self._msg("err", "二维码读不了，请扫一维 PZN 条码，再手敲批次和 MHD")   # 只留大字（用户定）
                 return self._focus_scan()
             dm["key"] = S.serial_key(dm["pzn"], dm["serial"])
             seen = self.s.find_serial(dm["key"])
