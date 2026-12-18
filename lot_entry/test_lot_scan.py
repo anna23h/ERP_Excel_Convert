@@ -305,9 +305,35 @@ def test_parse_datamatrix_gs1():
 
 
 def test_parse_datamatrix_gs1_without_separator():
+    # R19：没 GS 但只有一种拆法 → 拆开，warnings 提醒核对批次
     d = S.parse_datamatrix("01" + GTIN + "1728120010AB1234521SER123456")
-    assert d["lot"] == "AB1234521SER123456" and d["serial"] is None
-    assert any("分隔符" in p for p in d["problems"])
+    assert (d["lot"], d["serial"], d["problems"]) == ("AB12345", "SER123456", [])
+    assert any("核对" in w for w in d["warnings"])
+    # 拆法不止一种 → 照旧拒绝，不猜
+    d = S.parse_datamatrix("01" + GTIN + "1728120010AB2121X")
+    assert d["serial"] is None and any("2 种拆法" in p for p in d["problems"])
+    # 批次段里没有 21 = 码里本来没序列号（实测 PZN 08865461）→ 整段是批次，提醒拦不住重复
+    d = S.parse_datamatrix("01" + GTIN + "1728020010417495  \r")
+    assert (d["lot"], d["serial"], d["mhd"], d["problems"]) == ("417495", None, date(2028, 2, 29), [])
+    assert any("没有序列号" in w for w in d["warnings"])
+    # 21 在前、序列号段里没有 10 → 缺批次，照旧拒绝
+    d = S.parse_datamatrix("01" + GTIN + "17281200" + "21SER987")
+    assert d["lot"] is None and any("分隔符" in p for p in d["problems"])
+    # 21 在前吞了 10 → 同样只有一种拆法才拆
+    d = S.parse_datamatrix("01" + GTIN + "17281200" + "21SER987" + "10LOT5")
+    assert (d["lot"], d["serial"], d["problems"]) == ("LOT5", "SER987", [])
+
+
+def test_parse_datamatrix_gs1_misplaced_gs():
+    """实测 Concor（2026-12-18）：GS 紧跟在 10 后面，批次和序列号之间反而没有。"""
+    d = S.parse_datamatrix("01" + GTIN + "17271231" + "10" + S.GS + "G01T792190000000001")
+    assert (d["pzn"], d["lot"], d["serial"], d["mhd"]) == ("29141773", "G01T79", "90000000001", date(2027, 12, 31))
+    assert d["problems"] == [] and any("位置不对" in w for w in d["warnings"])
+    # GS 位置正常的码不出提醒；GS 正常而本来就没序列号的码不去拆
+    d = S.parse_datamatrix("01" + GTIN + "17271231" + "10G01T79" + S.GS + "2190000000001")
+    assert (d["lot"], d["serial"], d["warnings"]) == ("G01T79", "90000000001", [])
+    d = S.parse_datamatrix("01" + GTIN + "17271231" + S.GS + "10AB21XY")
+    assert (d["lot"], d["serial"]) == ("AB21XY", None)
 
 
 def test_parse_datamatrix_gs1_bad_gtin_and_not_german():
@@ -365,8 +391,10 @@ def test_looks_like_dm():
 def test_dm_for_entry():
     dm, err = S.dm_for_entry(DM)
     assert not err and (dm["pzn"], dm["lot"], dm["serial"]) == ("29141773", "AB12345", "SER123456")
-    dm, err = S.dm_for_entry("01" + GTIN + "1728120010AB1234521SER123456")   # 枪没发 GS
+    dm, err = S.dm_for_entry("01" + GTIN + "1728120010AB2121X")   # 没 GS 且拆法不唯一
     assert dm is None and "分隔符" in err and "一维" in err
+    dm, err = S.dm_for_entry("01" + GTIN + "1728120010AB1234521SER123456")   # 没 GS 但唯一拆法（R19）
+    assert not err and (dm["lot"], dm["serial"]) == ("AB12345", "SER123456") and dm["warnings"]
     assert S.serial_key("29141773", "SER1") == "29141773/SER1" and S.serial_key("29141773", None) is None
 
 

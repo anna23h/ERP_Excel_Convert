@@ -472,10 +472,13 @@ class ScanWindow(tk.Toplevel):
                 name, lot, S.fmt_qty(old["qty"]))
         else:
             text = "扫到二维码：%s，批次 %s，MHD %s。核对数量 ⏎（同一批次几盒就填几）" % (name, lot, mhd or "—")
-        if not warned:
+        dm_warn = "".join(w + "。" for w in dm.get("warnings") or [] if "核对" in w)   # R19：码印得不规范、批次是拆出来的
+        if warned and dm_warn:                 # 「上一盒已丢弃」的提醒留着，接在后面
+            self._msg("warn", dm_warn + self.msg.cget("text"))
+        elif not warned:
             st = self.s.status(m)
-            self._msg("warn" if st in ("done", "over") else "ok",
-                      ("这个产品已经录齐了，确实还有货就照录。" if st in ("done", "over") else "") + text)
+            self._msg("warn" if st in ("done", "over") or dm_warn else "ok",
+                      dm_warn + ("这个产品已经录齐了，确实还有货就照录。" if st in ("done", "over") else "") + text)
         self.qty_e.focus_set(); self.qty_e.select_range(0, "end")
 
     def _intercept(self, var, whole):
@@ -764,6 +767,8 @@ def analyze_scan(raw, by_enter, keys=()):
         add("  分隔符（GS）：%s" % ("有" if dm["has_gs"] else "没有"))
         for p in dm["problems"]:
             add("  ⚠ " + p, "bad")
+        for w in dm.get("warnings") or []:
+            add("  ⚠ " + w, "bad")
         if not dm["problems"]:
             add("✓ 能读二维码，字段都拆出来了。请和包装上印的 PC / Ch.-B. / Verw. bis 对一下是否一致。", "ok")
         elif not dm["has_gs"]:
