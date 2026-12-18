@@ -28,6 +28,7 @@ import stage2       # noqa: E402
 import sort_labels  # noqa: E402
 from packing_list import packing_list  # noqa: E402
 from lot_entry import lot_entry  # noqa: E402
+from lot_entry import lot_scan_gui  # noqa: E402
 from return_intake import return_intake  # noqa: E402
 
 EXCEL_TYPES = [("Excel / CSV", "*.xlsx *.xls *.csv"), ("所有文件", "*.*")]
@@ -289,6 +290,17 @@ class App:
                        "② 填好的 Lot_Entry 录入表 → 生成 Lot_Import(导回 Odoo) + Lot_Check(核对清单)。"
                        "核对清单里标红的产品不进导入表，导入前先看一眼。").pack(anchor="w", pady=(6, 10))
         self._action_row(t5, "▶  开始生成", self._run_lot_entry)
+        # 扫码录入(ISSUES: [入库批次] R11)：不打印、不抄写，选 Odoo 入库单导出 → 扫码录 → 直接出导入表
+        ttk.Label(t5, style="Hint.TLabel", justify="left", wraplength=520,
+                  text="或者不打印：上面选 Odoo 入库单导出 → 扫码录入。选供应商后扫 PZN 条码，"
+                       "在电脑上直接录批次 / MHD / 数量，录完直接生成 Lot_Import + Lot_Check。"
+                       "每一步自动保存，死机或关掉后再打开同一份导出可以接着录。").pack(anchor="w", pady=(16, 6))
+        self._action_row(t5, "▶  扫码录入", self._run_lot_scan, open_btn=False)
+        # 扫码测试(ISSUES: [入库批次] R13)：看扫码枪能不能读二维码、发不发分隔符、带不带回车；不用先选文件
+        ttk.Label(t5, style="Hint.TLabel", justify="left", wraplength=520,
+                  text="扫码测试：不用选文件，扫一盒处方药的二维码和 PZN 条码，看扫码枪行不行，"
+                       "结果可一键复制发回来。").pack(anchor="w", pady=(12, 6))
+        self._action_row(t5, "扫码测试", lambda: lot_scan_gui.open_test(self.root), open_btn=False)
 
         # 退货入库标签(ISSUES: [退货入库] B)：天猫退货包裹 → 点货表 + credit → PO → 批次，全程不连 Odoo
         t6 = ttk.Frame(nb, padding=14); nb.add(t6, text="  退货入库  ")
@@ -516,6 +528,17 @@ class App:
                     "请打开 Lot_Check 核对清单看红色行，改好录入表后再生成一次。"))
             return lines
         self._bg(work)
+
+    def _run_lot_scan(self):
+        path = self.lot.get().strip()
+        if not path:
+            messagebox.showwarning("缺少文件", "请先在上面选择 Odoo 入库单导出")
+            return
+        outdir = self.outdir.get()
+        os.makedirs(outdir, exist_ok=True)
+        self._write("【扫码录入】打开 " + os.path.basename(path))
+        lot_scan_gui.open_scan(self.root, path, outdir,
+                               on_export=lambda lines: [self._write(ln) for ln in lines])
 
     # ---------- 退货入库 ----------
     def _ri_call(self, fn, *args):

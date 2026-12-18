@@ -618,7 +618,10 @@ def build_import(blocks, import_path, check_path):
 def _check_rows(b, lots, issues):
     """核对清单行：(状态, 品名, 编码, 批次, MHD, 数量, 说明)。"""
     head = lambda st, msg, lot="", d="", q="": (st, b["name"], b["code"], lot, d, q, msg)
-    rows = [head(level, "row %d: %s" % (row, msg)) for level, row, msg in issues]
+    # 扫码录入（R11）没有表格行号：块上带 where(row) → 位置说明（如「lot 2」），返回空就不写位置
+    where = b.get("where") or (lambda row: "row %d" % row)
+    rows = [head(level, "%s: %s" % (where(row), msg) if where(row) else msg)
+            for level, row, msg in issues]
     if not any(lot for _, lot, _, _ in b["entries"]):
         rows.append(head("NO LOT", "No lot entered - skipped. Pack without lot? If not, enter it and rerun"))
         return rows
@@ -660,6 +663,21 @@ def out_dir():
     return d
 
 
+def import_summary(n, n_blocks, check):
+    """build_import 结果 → 摘要文字（录入表 ② 与扫码录入 R11 共用）。ERROR 行以 `  ERROR` 开头，GUI 靠它数错误。"""
+    cnt = {k: sum(1 for c in check if c[0] == k) for k in ("ERROR", "WARN", "SKIP")}
+    lines = ["Products written to import file: %d / %d" % (n, n_blocks),
+             "Errors: %d   Warnings: %d" % (cnt["ERROR"], cnt["WARN"])]
+    lines += ["  %-5s %s  %s" % (c[0], c[2], c[6]) for c in check if c[0] in ("ERROR", "WARN")]
+    no_lot = [c[2] for c in check if c[0] == "NO LOT"]
+    if no_lot:
+        lines.append("No lot entered (skipped, check these are really packs without lot): "
+                     + ", ".join(no_lot))
+    if not n:
+        lines.append("Nothing valid to import - no import file written.")
+    return "\n".join(lines)
+
+
 def is_entry_sheet(wb):
     return META_SHEET in wb.sheetnames and wb[META_SHEET]["B1"].value == META_KIND
 
@@ -674,18 +692,8 @@ def run(path, dest=None):
         imp = os.path.join(dest, "Lot_Import_%s.xlsx" % stamp)
         chk = os.path.join(dest, "Lot_Check_%s.xlsx" % stamp)
         n, check = build_import(blocks, imp, chk)
-        cnt = {k: sum(1 for c in check if c[0] == k) for k in ("ERROR", "WARN", "SKIP")}
-        lines = ["Products written to import file: %d / %d" % (n, len(blocks)),
-                 "Errors: %d   Warnings: %d" % (cnt["ERROR"], cnt["WARN"])]
-        lines += ["  %-5s %s  %s" % (c[0], c[2], c[6]) for c in check if c[0] in ("ERROR", "WARN")]
-        no_lot = [c[2] for c in check if c[0] == "NO LOT"]
-        if no_lot:
-            lines.append("No lot entered (skipped, check these are really packs without lot): "
-                         + ", ".join(no_lot))
         files = ([imp] if n else []) + [chk]
-        if not n:
-            lines.append("Nothing valid to import - no import file written.")
-        return "import", files, "\n".join(lines)
+        return "import", files, import_summary(n, len(blocks), check)
     pickings = read_export(wb.active)
     entry = os.path.join(dest, "Lot_Entry_%s.xlsx" % stamp)
     n = build_entry(pickings, entry)
