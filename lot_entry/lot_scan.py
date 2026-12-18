@@ -123,11 +123,14 @@ def looks_like_dm(text):
 
 
 def dm_for_entry(raw):
-    """扫码录入用：DataMatrix → (结果 dict, None) 或 (None, 中文错误)。拆不全就不用，不去猜（R15）。"""
+    """扫码录入用：DataMatrix → (结果 dict, None) 或 (None, 中文错误)。拆不全就不用，不去猜（R15）。
+
+    批次有几种拆法（R21）时 lot / serial 为 None、candidates 列出 (批次, 序列号)，由界面按已录批次认或让人选。
+    """
     dm = parse_datamatrix(raw)
     if dm is None:
         return None, "认不出的二维码"
-    if dm["problems"] or not dm["pzn"] or not dm["lot"]:
+    if dm["problems"] or not dm["pzn"] or not (dm["lot"] or dm["candidates"]):
         probs = "；".join(dm["problems"][:2]) or "没读到 PZN 或批次"
         return None, "二维码拆不全（%s）。请改扫一维 PZN 条码，批次 / MHD 手敲。" % probs
     return dm, None
@@ -182,7 +185,7 @@ GS1_VAR = ("710", "711", "712", "713", "714", "240", "10", "21")
 
 def _split_swallowed(res, tail_ai, P, W):
     """GS1 没有 GS（或 GS 错位）时批次和序列号连成一段（R19，2026-12-18 用户定）：
-    只有一种拆法才拆，写进 warnings 让人对照包装；不止一种 → problems，不猜。
+    只有一种拆法才拆，写进 warnings 让人对照包装；不止一种 → 不猜，候选写进 candidates（R21）。
     批次段里一个 21 都没有 → 码里本来就没序列号，整段是批次（唯一读法）；序列号段里没有 10 → 缺批次，照旧拒绝。
 
     tail_ai 是读到结尾的那个字段（10 吞了 21，或 21 吞了 10）；拆点 = 段里另一个 AI 出现的位置，
@@ -197,7 +200,11 @@ def _split_swallowed(res, tail_ai, P, W):
         res[key], res[other] = v[:k], v[k + 2:]
         W("码里批次和序列号之间没有分隔符，程序按唯一拆法拆成批次 %s——请对照包装上的 Ch.-B. 核对" % res["lot"])
     elif cuts:
-        P("码里批次和序列号连在一起（没有分隔符），有 %d 种拆法，程序分不清" % len(cuts))
+        # R21：不止一种拆法 → 不猜，列出候选（批次, 序列号），扫码录入里已录过的自动认、否则让人选
+        res[key] = None
+        res["candidates"] = [(v[:k], v[k + 2:]) if tail_ai == "10" else (v[k + 2:], v[:k]) for k in cuts]
+        W("码里批次和序列号连在一起（没有分隔符），有 %d 种拆法：批次是 %s 之一，请对照包装上的 Ch.-B." % (
+            len(cuts), " / ".join(c[0] for c in res["candidates"])))
     elif tail_ai == "10":
         # 段里根本没有 21 = 码里本来就没序列号，整段就是批次，只有这一种读法（R19 实测：Rx 以外的盒子）
         W("码里没有序列号：同一盒重复扫拦不住，数量请照实点")
@@ -206,19 +213,19 @@ def _split_swallowed(res, tail_ai, P, W):
 
 
 def parse_datamatrix(raw):
-    """Securpharm DataMatrix → {format, pzn, lot, mhd, serial, has_gs, problems, warnings}；不像 DataMatrix → None。
+    """Securpharm DataMatrix → {format, pzn, lot, mhd, serial, has_gs, problems, warnings, candidates}；不像 DataMatrix → None。
 
     GS1：`01` + GTIN-14（德国 = 0 + NTIN，NTIN = 4150 + PZN + 校验）/ `17` 效期 / `10` 批次 / `21` 序列号，
          变长字段以 GS 结束。IFA（ISO 15434）：`[)>⟨RS⟩06⟨GS⟩` 开头，`9N`（PPN = 11 + PZN + 2 位校验）/ `1T` 批次 /
          `D` 效期 / `S` 序列号，以 GS 分隔，`⟨RS⟩⟨EOT⟩` 结尾。
     GS1 码印得不规范（R19）：GS 紧跟在 10 / 21 后面 → 跳过；批次和序列号连在一起 → 只有一种拆法才拆
-    （见 `_split_swallowed`），拆了就写进 warnings 让人核对；分不清的记进 problems，不去猜。
+    （见 `_split_swallowed`），拆了就写进 warnings 让人核对；几种拆法都行的列进 candidates（R21），不去猜。
     """
     s = re.sub(r"[\r\n]+$", "", str(raw or "")).strip(" ")
     if s.startswith("]d2"):                       # AIM 符号标识（有的枪会带）
         s = s[3:]
     res = {"format": None, "pzn": None, "lot": None, "mhd": None, "serial": None,
-           "has_gs": GS in s, "problems": [], "warnings": []}
+           "has_gs": GS in s, "problems": [], "warnings": [], "candidates": None}
     P, W = res["problems"].append, res["warnings"].append
     if s.startswith("[)>"):
         res["format"] = "IFA"
@@ -294,7 +301,7 @@ def parse_datamatrix(raw):
     if res["lot"] and len(res["lot"]) > 20:
         P("批次 %s 超过 20 位——多半是序列号连进来了（没有分隔符）" % res["lot"])
     for k, name in (("pzn", "PZN"), ("lot", "批次"), ("mhd", "效期")):
-        if res[k] is None:
+        if res[k] is None and not (k == "lot" and res["candidates"]):
             P("没读到%s" % name)
     return res
 

@@ -309,9 +309,13 @@ def test_parse_datamatrix_gs1_without_separator():
     d = S.parse_datamatrix("01" + GTIN + "1728120010AB1234521SER123456")
     assert (d["lot"], d["serial"], d["problems"]) == ("AB12345", "SER123456", [])
     assert any("核对" in w for w in d["warnings"])
-    # 拆法不止一种 → 照旧拒绝，不猜
+    # 拆法不止一种 → 不猜，列出候选（R21）
     d = S.parse_datamatrix("01" + GTIN + "1728120010AB2121X")
-    assert d["serial"] is None and any("2 种拆法" in p for p in d["problems"])
+    assert (d["lot"], d["serial"], d["problems"]) == (None, None, [])
+    assert d["candidates"] == [("AB", "21X"), ("AB21", "X")] and any("2 种拆法" in w for w in d["warnings"])
+    # 21 在前吞了 10、且拆法不止一种：候选同样是 (批次, 序列号)
+    d = S.parse_datamatrix("01" + GTIN + "17281200" + "21S1" + "10L1" + "10L2")
+    assert d["candidates"] == [("L110L2", "S1"), ("L2", "S110L1")]
     # 批次段里没有 21 = 码里本来没序列号（实测 PZN 08865461）→ 整段是批次，提醒拦不住重复
     d = S.parse_datamatrix("01" + GTIN + "1728020010417495  \r")
     assert (d["lot"], d["serial"], d["mhd"], d["problems"]) == ("417495", None, date(2028, 2, 29), [])
@@ -391,8 +395,13 @@ def test_looks_like_dm():
 def test_dm_for_entry():
     dm, err = S.dm_for_entry(DM)
     assert not err and (dm["pzn"], dm["lot"], dm["serial"]) == ("29141773", "AB12345", "SER123456")
-    dm, err = S.dm_for_entry("01" + GTIN + "1728120010AB2121X")   # 没 GS 且拆法不唯一
-    assert dm is None and "分隔符" in err and "一维" in err
+    dm, err = S.dm_for_entry("01" + GTIN + "1728120010AB2121X")   # 没 GS 且拆法不唯一 → 交界面认 / 选（R21）
+    assert not err and dm["lot"] is None and len(dm["candidates"]) == 2
+    # 实测 Concor 第 3 盒（2026-12-18，序列号已换）：GS 错位 + 序列号里碰巧有 21
+    dm, err = S.dm_for_entry("01" + GTIN + "17271231" + "10" + S.GS + "G01T792140003217348")
+    assert not err and dm["candidates"] == [("G01T79", "40003217348"), ("G01T792140003", "7348")]
+    dm, err = S.dm_for_entry("01" + GTIN + "17281200" + "21SER987")   # 缺批次照旧拒绝
+    assert dm is None and "一维" in err
     dm, err = S.dm_for_entry("01" + GTIN + "1728120010AB1234521SER123456")   # 没 GS 但唯一拆法（R19）
     assert not err and (dm["lot"], dm["serial"]) == ("AB12345", "SER123456") and dm["warnings"]
     assert S.serial_key("29141773", "SER1") == "29141773/SER1" and S.serial_key("29141773", None) is None

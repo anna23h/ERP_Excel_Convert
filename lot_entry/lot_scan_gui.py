@@ -475,6 +475,8 @@ class ScanWindow(tk.Toplevel):
 
         R20 大字的优先级：要对照包装核对的批次（R19 拆出来的）> 已录齐 > 正常的「核对数量 ⏎」；其余进小字。
         """
+        if dm.get("candidates") and not dm["lot"]:
+            return self._pick_candidate(m, dm, note)
         mhd = dm["mhd"].strftime("%d.%m.%Y") if dm["mhd"] else ""
         self.lot_var.set(dm["lot"]); self.mhd_var.set(mhd)
         self.pending_serial = dm["key"]
@@ -515,6 +517,53 @@ class ScanWindow(tk.Toplevel):
         if not (split or done or note):
             self._beep(True)
         self.qty_e.focus_set(); self.qty_e.select_range(0, "end")
+
+    def _pick_candidate(self, m, dm, note):
+        """二维码批次有几种拆法（R21）：这个产品已录过其中恰好一个 → 自动用它；否则弹窗对照包装上的 Ch.-B. 选。"""
+        cands = dm["candidates"]
+        known = [c for c in cands if self.s.find_lot(m, c[0]) is not None]
+        if len(known) == 1:
+            return self._use_candidate(m, dm, known[0], note)
+        self._msg("warn", "对照包装上的 Ch.-B. 选批次", note)
+        win = tk.Toplevel(self); win.title("选批次"); win.transient(self); win.grab_set()
+        ttk.Label(win, text="二维码里的批次有 %d 种读法，对照包装上的 Ch.-B. 选一个：" % len(cands),
+                  font=("", 13), padding=8).pack(anchor="w")
+        lb = tk.Listbox(win, font=("", 16), width=30, height=len(cands))
+        for lot, _ in cands:
+            lb.insert("end", lot)
+        lb.pack(padx=8, pady=(0, 8)); lb.selection_set(0); lb.focus_set()
+        done = []
+
+        def pick(_=None):
+            sel = lb.curselection()
+            if not sel or done:
+                return
+            done.append(1)
+            win.destroy()
+            self._use_candidate(m, dm, cands[sel[0]], note, picked=True)
+
+        def cancel(_=None):
+            if done:
+                return
+            done.append(1)
+            win.destroy()
+            self._clear_form()
+            self._msg("err", "没选批次，请重扫，或扫一维 PZN 条码再手敲批次和 MHD")
+            self._focus_scan()
+        lb.bind("<Return>", pick); lb.bind("<Double-1>", pick)
+        win.bind("<Escape>", cancel); win.protocol("WM_DELETE_WINDOW", cancel)
+
+    def _use_candidate(self, m, dm, cand, note, picked=False):
+        """定下批次 / 序列号，再查同一盒重复扫，然后照常填表。自动认的照样黄色提醒核对；人选的不再提醒。"""
+        dm = dict(dm, lot=cand[0], serial=cand[1], candidates=None,
+                  warnings=[] if picked else ["批次是按已录批次认的，请对照包装核对"])
+        dm["key"] = S.serial_key(dm["pzn"], dm["serial"])
+        seen = self.s.find_serial(dm["key"])
+        if seen:
+            self._clear_form()
+            self._msg("err", "这一盒扫过了（批次 %s）" % seen[1], "扫下一盒（%s）" % self.s.products[seen[0]]["name"])
+            return self._focus_scan()
+        self._fill_dm(m, dm, note)
 
     def _intercept(self, var, whole):
         """输入格里扫到了 PZN 或二维码：还原该格原有内容，按扫码处理。→ True 表示已拦截。"""
@@ -808,7 +857,9 @@ def analyze_scan(raw, by_enter, keys=()):
             add("  ⚠ " + p, "bad")
         for w in dm.get("warnings") or []:
             add("  ⚠ " + w, "bad")
-        if not dm["problems"]:
+        if dm.get("candidates"):
+            add("→ 扫码录入里：这个产品已录过其中一个批次就自动用它，否则弹窗让人对照包装选。", "bad")
+        elif not dm["problems"]:
             add("✓ 能读二维码，字段都拆出来了。请和包装上印的 PC / Ch.-B. / Verw. bis 对一下是否一致。", "ok")
         elif not dm["has_gs"]:
             add("→ 要在扫码枪设置里打开「发送 GS / FNC1」（或把它映射成 Ctrl+] / 一个看得见的字符），再测一次。", "bad")
