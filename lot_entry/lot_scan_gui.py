@@ -100,7 +100,7 @@ class ScanWindow(tk.Toplevel):
             self.vendor_cb.current(sess.vendor)
             self._vendor_changed(save=False)
         else:
-            self._msg("info", "先在左上角选供应商，再开始扫码。")
+            self._msg("info", "先在左上角选供应商")
         self._refresh_progress()
         self.after(200, self._focus_scan)
 
@@ -165,10 +165,15 @@ class ScanWindow(tk.Toplevel):
                                highlightthickness=2, highlightbackground="#BFDBFE", highlightcolor=BLUE)
         self.scan_e.pack(fill="x", ipady=4)
         self.scan_e.bind("<Return>", lambda e: self._on_scan())
-        self.msg = tk.Label(scan, font=mid, fg=INK, anchor="w", justify="left", wraplength=int(620 * _dpi_k(self)),
-                            padx=10, pady=8)
-        self.msg.pack(fill="x", pady=(8, 0))
-        scan.bind("<Configure>", lambda e: self.msg.configure(wraplength=max(e.width - 30, 200)))
+        # R20：提示条两行——第一行大字只写结论 / 下一步，第二行灰色小字写原因与补充（没有就不显示）
+        self.msg_box = tk.Frame(scan, bg=MSG_BG["info"], padx=10, pady=8)
+        self.msg_box.pack(fill="x", pady=(8, 0))
+        self.msg = tk.Label(self.msg_box, font=("", 15, "bold"), fg=INK, anchor="w", justify="left",
+                            wraplength=int(620 * _dpi_k(self)))
+        self.msg.pack(fill="x")
+        self.msg2 = tk.Label(self.msg_box, font=("", 11), fg=MUTED, anchor="w", justify="left",
+                             wraplength=int(620 * _dpi_k(self)))
+        scan.bind("<Configure>", lambda e: [w.configure(wraplength=max(e.width - 40, 200)) for w in (self.msg, self.msg2)])
 
         # ③ 录入（先放底部，② 再占中间剩下的高度）
         c3, form_c = _card(right, "③ 录入")
@@ -227,10 +232,28 @@ class ScanWindow(tk.Toplevel):
         return e
 
     # ---------------------------------------------------------------- 提示
-    def _msg(self, kind, text):
-        self.msg.configure(text=text, bg=MSG_BG[kind])
+    MSG_SYM = {"ok": "✓ ", "warn": "⚠ ", "err": "✕ ", "info": ""}
+
+    def _msg(self, kind, head, detail=""):
+        """head：大字，只写结论 / 下一步（按 kind 自动加 ✓ / ⚠ / ✕）；detail：灰色小字，原因与补充（R20）。"""
+        bg = MSG_BG[kind]
+        self.msg_box.configure(bg=bg)
+        self.msg.configure(text=self.MSG_SYM[kind] + head, bg=bg)
+        self.msg2.configure(text=detail or "", bg=bg)
+        if detail:
+            self.msg2.pack(fill="x", pady=(2, 0))
+        else:
+            self.msg2.pack_forget()
         if kind in ("err", "warn"):
             self._beep(False)
+
+    def _err(self, text, kind="err"):
+        """lot_scan 给的一句话错误：在第一个「：」或「——」处拆成大字结论 + 小字说明（R20）。"""
+        for sep in ("——", "："):
+            if sep in text:
+                head, detail = text.split(sep, 1)
+                return self._msg(kind, head, detail)
+        self._msg(kind, text)
 
     def _beep(self, ok):
         try:
@@ -313,10 +336,10 @@ class ScanWindow(tk.Toplevel):
         self._refresh_progress()
         dup = self.s.duplicate_pzns(idx)
         if dup:
-            self._msg("warn", "注意：这家有 %d 个 PZN 出现在两个以上的产品上（%s），扫到时会让你选是哪一个。"
-                      % (len(dup), ", ".join(sorted(dup))))
+            self._msg("warn", "这家有 %d 个 PZN 对应多个产品" % len(dup),
+                      "扫到时会让你选是哪一个：%s" % ", ".join(sorted(dup)))
         else:
-            self._msg("info", "供应商：%s。可以开始扫码。" % self.s.vendors[idx]["label"])
+            self._msg("info", "可以开始扫码", "供应商：%s" % self.s.vendors[idx]["label"])
         self._focus_scan()
 
     # ---------------------------------------------------------------- 扫码
@@ -360,29 +383,35 @@ class ScanWindow(tk.Toplevel):
         if kind == "datamatrix":
             dm, err = S.dm_for_entry(val)
             if err:
-                self._msg("err", err)
+                why_dm = err[err.find("（") + 1:err.rfind("）。")] if "）。" in err else err
+                self._msg("err", "二维码读不全 → 改扫一维 PZN 条码，批次 / MHD 手敲", why_dm)
                 return self._focus_scan()
             dm["key"] = S.serial_key(dm["pzn"], dm["serial"])
             seen = self.s.find_serial(dm["key"])
             if seen:
-                self._msg("err", "这一盒已经扫过了（%s，批次 %s）。同一盒别重复录；还有货就扫下一盒。"
-                          % (self.s.products[seen[0]]["name"], seen[1]))
+                self._msg("err", "这一盒扫过了（批次 %s）" % seen[1],
+                          "扫下一盒（%s）" % self.s.products[seen[0]]["name"])
                 return self._focus_scan()
             kind, val = "pzn", dm["pzn"]
         if kind != "pzn":
-            self._msg("err", why)
+            if kind == "bad_pzn":
+                self._msg("err", "条码没读对 → 请重扫", "PZN %s 校验位不对" % val)
+            elif kind == "ean":
+                self._msg("err", "这是 EAN 条码 → 请扫包装上的 PZN 条码", "EAN %s；只认 PZN 条码" % val)
+            else:
+                self._msg("err", "认不出的条码", val)
             return self._focus_scan()
         st, ms = self.s.find(val)
         if st == "no_vendor":
-            self._msg("err", "先在左上角选供应商。")
+            self._msg("err", "先在左上角选供应商")
             return self.vendor_cb.focus_set()
         if st == "none":
-            self._msg("warn", "PZN %s 不在这份入库单导出里。请把这件放一边，问一下是不是别的单的货。" % val)
+            self._msg("err", "PZN %s 不在这份入库单里" % val, "放一边，问是不是别的单的货")
             return self._focus_scan()
         if st == "other":
             where = "；".join("%s 的 %s（%s）" % (self.s.vendors[self.s.products[m]["vendor"]]["label"],
                                                  self.s.products[m]["ref"], self.s.products[m]["name"]) for m in ms)
-            self._msg("err", "PZN %s 不是当前供应商的货，是 %s。\n要录它请先在左上角切换供应商。" % (val, where))
+            self._msg("err", "不是当前供应商的货 → 先在左上角切换供应商", "PZN %s 是 %s" % (val, where))
             return self._focus_scan()
         if len(ms) > 1:
             self._choose(ms, "PZN %s 在这家有 %d 个产品，选是哪一个：" % (val, len(ms)), dm)
@@ -390,7 +419,8 @@ class ScanWindow(tk.Toplevel):
             self._open(ms[0], scanned=True, dm=dm)
         if why and not self._layout_warned:   # PZN 照常定位，再提醒一次改扫码枪设置（R14）
             self._layout_warned = True
-            self._msg("warn", why)
+            self._msg("warn", "扫码枪键盘布局不对：批次里的 Y / Z 可能对调",
+                      "PZN 照常认、产品已找到。请把扫码枪的键盘国家设成德国（说明书里有设置条码）")
 
     def _choose(self, ms, title, dm=None):
         win = tk.Toplevel(self); win.title("选产品"); win.transient(self); win.grab_set()
@@ -411,52 +441,52 @@ class ScanWindow(tk.Toplevel):
         win.bind("<Escape>", lambda e: (win.destroy(), self._focus_scan()))
 
     def _open(self, m, scanned=False, dm=None):
+        """R20：提示只写一条最要紧的结论做大字，其余（上一件已丢弃、已录齐的说明）进小字。"""
         # 换了产品、或同一产品又扫了另一盒二维码（R15），上一件填了没确认 → 提醒已丢弃；同一盒重扫只是重填
         other_box = dm is not None and dm.get("key") != self.pending_serial
+        note = ""
         if self.lot_var.get().strip() and self.edit_idx is None and self.cur and (self.cur != m or other_box):
-            prev = self.s.products[self.cur]["name"]
-            what = "上一盒" if self.cur == m else "上一件（%s）" % prev
-            self._msg("warn", "%s填的批次 %s 还没按确认，已丢弃；现在是刚扫的这一件，核对后 ⏎。"
-                      % (what, self.lot_var.get().strip()))
-            warned = True
-        else:
-            warned = False
+            what = "上一盒" if self.cur == m else "上一件（%s）" % self.s.products[self.cur]["name"]
+            note = "%s的批次 %s 没按确认，已丢弃" % (what, self.lot_var.get().strip())
         self.cur, self.edit_idx = m, None
         self._clear_form()
         self._show_product()
-        if self.s.status(m) == "nolot":
-            if not warned:
-                self._msg("warn", "这个产品已标为「包装无批次」。要录批次，先点「取消『包装无批次』」。")
+        st = self.s.status(m)
+        if st == "nolot":
+            self._msg("warn", "这个产品标了「包装无批次」",
+                      "；".join(x for x in ("要录批次先点「取消『包装无批次』」", note) if x))
             return self._focus_scan()
         rem = self.s.remaining(m)
         self.qty_var.set(S.fmt_qty(rem) if rem else "")
-        if not warned:
-            st = self.s.status(m)
-            if st in ("done", "over"):
-                self._msg("warn", "这个产品已经录齐了（已录 %s / 应收 %s）。确实还有货就照录，会提示超收。"
-                          % (S.fmt_qty(self.s.total(m)), S.fmt_qty(self.s.products[m]["soll"])))
-            else:
-                self._msg("ok" if scanned else "info", "找到：%s。输入批次 ⏎" % self.s.products[m]["name"])
-                if scanned:
-                    self._beep(True)
         if dm:
-            return self._fill_dm(m, dm, warned)
+            return self._fill_dm(m, dm, note)
+        if st in ("done", "over"):
+            self._msg("warn", "这个产品已录齐（%s / %s）" % (S.fmt_qty(self.s.total(m)), S.fmt_qty(self.s.products[m]["soll"])),
+                      "；".join(x for x in ("确实还有货就照录，会提示超收", note) if x))
+        elif note:
+            self._msg("warn", "找到 → 输入批次 ⏎", note)
+        else:
+            self._msg("ok" if scanned else "info", "找到 → 输入批次 ⏎")
+            if scanned:
+                self._beep(True)
         self.lot_e.focus_set()
 
-    def _fill_dm(self, m, dm, warned):
-        """二维码带出的批次 / MHD 填进表，停在数量格（R15：人核对数量后 ⏎）。批次 / MHD 不合规就停在那一格。"""
+    def _fill_dm(self, m, dm, note=""):
+        """二维码带出的批次 / MHD 填进表，停在数量格（R15：人核对数量后 ⏎）。批次 / MHD 不合规就停在那一格。
+
+        R20 大字的优先级：要对照包装核对的批次（R19 拆出来的）> 已录齐 > 正常的「核对数量 ⏎」；其余进小字。
+        """
         mhd = dm["mhd"].strftime("%d.%m.%Y") if dm["mhd"] else ""
         self.lot_var.set(dm["lot"]); self.mhd_var.set(mhd)
         self.pending_serial = dm["key"]
-        name = self.s.products[m]["name"]
         lot, err = self.s.check_lot(dm["lot"])
         if err:
-            self._msg("err", "二维码里的" + err + "。请对照包装改好批次 ⏎")
+            self._msg("err", "二维码里的批次不对 → 对照包装改好批次 ⏎", err)
             self.lot_e.focus_set(); self.lot_e.select_range(0, "end")
             return
         d, err = self.s.check_mhd(mhd)
         if err:
-            self._msg("err", "二维码里的" + err + "。请对照包装核对 MHD ⏎")
+            self._msg("err", "二维码里的 MHD 不对 → 对照包装核对 MHD ⏎", err)
             self.mhd_e.focus_set(); self.mhd_e.select_range(0, "end")
             return
         self.mhd_hint.configure(text="= " + d.strftime("%d.%m.%Y") if d else "没有 MHD")
@@ -464,21 +494,28 @@ class ScanWindow(tk.Toplevel):
         if i is not None:
             old = self.s.record(m)["lots"][i]
             if old["mhd"] and d and old["mhd"] != d.isoformat():
-                self._msg("err", "批次 %s 已录过，MHD 是 %s，二维码里是 %s——请核对包装" % (
-                    lot, _mhd_txt(old["mhd"]), d.strftime("%d.%m.%Y")))
+                self._msg("err", "批次 %s 已录过，MHD 对不上 → 核对包装" % lot,
+                          "已录 MHD %s，二维码里是 %s" % (_mhd_txt(old["mhd"]), d.strftime("%d.%m.%Y")))
                 self.mhd_e.focus_set(); self.mhd_e.select_range(0, "end")
                 return
-            text = "扫到二维码：%s，批次 %s 已录过 %s 件，这次的数量会加上去。核对数量 ⏎" % (
-                name, lot, S.fmt_qty(old["qty"]))
+            step = "批次 %s 已录 %s 件，这次累加 → 核对数量 ⏎" % (lot, S.fmt_qty(old["qty"]))
         else:
-            text = "扫到二维码：%s，批次 %s，MHD %s。核对数量 ⏎（同一批次几盒就填几）" % (name, lot, mhd or "—")
-        dm_warn = "".join(w + "。" for w in dm.get("warnings") or [] if "核对" in w)   # R19：码印得不规范、批次是拆出来的
-        if warned and dm_warn:                 # 「上一盒已丢弃」的提醒留着，接在后面
-            self._msg("warn", dm_warn + self.msg.cget("text"))
-        elif not warned:
-            st = self.s.status(m)
-            self._msg("warn" if st in ("done", "over") or dm_warn else "ok",
-                      dm_warn + ("这个产品已经录齐了，确实还有货就照录。" if st in ("done", "over") else "") + text)
+            step = "批次 %s · MHD %s → 核对数量 ⏎" % (lot, mhd or "—")
+        st = self.s.status(m)
+        split = any("核对" in w for w in dm.get("warnings") or [])   # R19：码印得不规范、批次是程序拆出来的
+        done = "这个产品已录齐（%s / %s），确实还有货就照录" % (
+            S.fmt_qty(self.s.total(m)), S.fmt_qty(self.s.products[m]["soll"])) if st in ("done", "over") else ""
+        if split:
+            head, rest = "对照包装核对批次 %s" % lot, [
+                "码里批次和序列号之间没有分隔符，是程序拆的；核对无误再确认数量 ⏎", done, note]
+        elif done:
+            head, rest = done.split("，")[0], ["确实还有货就照录：" + step, note]
+        else:
+            head, rest = step, [note]
+        detail = "；".join(x for x in rest if x)
+        self._msg("warn" if split or done or note else "ok", head, detail)
+        if not (split or done or note):
+            self._beep(True)
         self.qty_e.focus_set(); self.qty_e.select_range(0, "end")
 
     def _intercept(self, var, whole):
@@ -494,16 +531,16 @@ class ScanWindow(tk.Toplevel):
         if self._intercept(self.lot_var, whole=True):
             return
         if self.cur is None:
-            return self._msg("err", "先扫一件货。")
+            return self._msg("err", "先扫一件货")
         lot, err = self.s.check_lot(self.lot_var.get())
         if err:
-            self._msg("err", err)
+            self._err(err)
             return self.lot_e.focus_set()
         i = self.s.find_lot(self.cur, lot)
         if i is not None and self.edit_idx is None:
             old = self.s.record(self.cur)["lots"][i]
             self.mhd_var.set(_mhd_txt(old["mhd"]))
-            self._msg("info", "批次 %s 已录过 %s 件，这次的数量会加上去。输入这次的数量 ⏎" % (old["lot"], S.fmt_qty(old["qty"])))
+            self._msg("info", "批次 %s 已录 %s 件，这次累加 → 输入这次的数量 ⏎" % (old["lot"], S.fmt_qty(old["qty"])))
             self.qty_e.focus_set(); self.qty_e.select_range(0, "end")
             return
         self.mhd_e.focus_set(); self.mhd_e.select_range(0, "end")
@@ -514,7 +551,7 @@ class ScanWindow(tk.Toplevel):
         d, err = self.s.check_mhd(self.mhd_var.get())
         if err:
             self.mhd_hint.configure(text="")
-            self._msg("err", err)
+            self._err(err)
             return self.mhd_e.focus_set()
         self.mhd_hint.configure(text=("= " + d.strftime("%d.%m.%Y")) if d else "没填 MHD")
         self.qty_e.focus_set(); self.qty_e.select_range(0, "end")
@@ -523,7 +560,7 @@ class ScanWindow(tk.Toplevel):
         if self._intercept(self.qty_var, whole=False):
             return
         if self.cur is None:
-            return self._msg("err", "先扫一件货。")
+            return self._msg("err", "先扫一件货")
         m, lot, mhd, qty = self.cur, self.lot_var.get(), self.mhd_var.get(), self.qty_var.get()
         new_lot = self.s.find_lot(m, lot) is None or self.edit_idx is not None
         if new_lot and not mhd.strip() and self.s.check_lot(lot)[1] is None:
@@ -534,14 +571,18 @@ class ScanWindow(tk.Toplevel):
         else:
             text, err = self.s.add(m, lot, mhd, qty, serial=self.pending_serial)
         if err:
-            self._msg("err", err)
+            self._err(err)
             return
         self.edit_idx = None
         self._clear_form()
         self._after_change()
         st = self.s.status(m)
-        extra = {"done": "  ✓ 已录齐", "over": "  ⚠ 超过应收了", "partial": "  还差 %s" % S.fmt_qty(self.s.remaining(m))}
-        self._msg("warn" if st == "over" else "ok", text + extra.get(st, "") + "。扫下一件。")
+        if st == "over":
+            self._msg("warn", "超过应收了（已录 %s / 应收 %s）" % (S.fmt_qty(self.s.total(m)), S.fmt_qty(self.s.products[m]["soll"])),
+                      text + "；多的请核对")
+        else:
+            head = {"done": "已录齐 → 扫下一件", "partial": "还差 %s → 扫下一件" % S.fmt_qty(self.s.remaining(m))}
+            self._msg("ok", head.get(st, "扫下一件"), text)
         if st != "over":
             self._beep(True)
         self._focus_scan()
@@ -557,7 +598,7 @@ class ScanWindow(tk.Toplevel):
     def _selected_lot(self):
         sel = self.lots.selection()
         if self.cur is None or not sel:
-            self._msg("err", "先在批次列表里点选一行。")
+            self._msg("err", "先在批次列表里点选一行")
             return None
         return int(sel[0])
 
@@ -569,14 +610,14 @@ class ScanWindow(tk.Toplevel):
         self.edit_idx = i
         self.lot_var.set(l["lot"]); self.mhd_var.set(_mhd_txt(l["mhd"])); self.qty_var.set(S.fmt_qty(l["qty"]))
         self.ok_btn.configure(text="保存修改 ⏎")
-        self._msg("info", "修改批次 %s：改好后在数量格按 ⏎ 保存（数量是这个批次的总数，不是加多少）。Esc 取消。" % l["lot"])
+        self._msg("info", "修改批次 %s → 改好后在数量格 ⏎ 保存" % l["lot"], "数量是这个批次的总数，不是加多少；Esc 取消")
         self.lot_e.focus_set(); self.lot_e.select_range(0, "end")
 
     def _cancel_edit(self):
         if self.edit_idx is not None:
             self.edit_idx = None
             self._clear_form()
-            self._msg("info", "已取消修改。")
+            self._msg("info", "已取消修改")
         self._focus_scan()
 
     def _delete_selected(self):
@@ -593,7 +634,7 @@ class ScanWindow(tk.Toplevel):
 
     def _toggle_nolot(self):
         if self.cur is None:
-            return self._msg("err", "先扫一件货。")
+            return self._msg("err", "先扫一件货")
         flag = self.s.status(self.cur) != "nolot"
         if flag and self.s.record(self.cur)["lots"]:
             if not messagebox.askyesno("包装无批次", "已录的批次会清掉，确定这个产品包装上没有批次？", parent=self):
@@ -606,7 +647,7 @@ class ScanWindow(tk.Toplevel):
     def _undo(self):
         text, m = self.s.undo()
         if text is None:
-            self._msg("info", "没有可以撤销的了（只能撤销这次打开窗口以后的操作）。")
+            self._msg("info", "没有可以撤销的了", "只能撤销这次打开窗口以后的操作")
             return
         self.edit_idx = None
         self._clear_form()
@@ -625,9 +666,9 @@ class ScanWindow(tk.Toplevel):
     def _search(self):
         ms = self.s.search(self.search_var.get())
         if self.s.vendor is None:
-            return self._msg("err", "先在左上角选供应商。")
+            return self._msg("err", "先在左上角选供应商")
         if not ms:
-            return self._msg("warn", "当前供应商里没找到「%s」。" % self.search_var.get().strip())
+            return self._msg("warn", "当前供应商里没找到「%s」" % self.search_var.get().strip())
         self.search_var.set("")
         if len(ms) == 1:
             return self._open(ms[0])
