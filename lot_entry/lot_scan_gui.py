@@ -136,6 +136,9 @@ class ScanWindow(tk.Toplevel):
         se = ttk.Entry(sf, textvariable=self.search_var, width=22); se.pack(side="left", padx=6, fill="x", expand=True)
         se.bind("<Return>", lambda e: self._search())
         ttk.Button(sf, text="找", style="Scan.TButton", command=self._search).pack(side="left")
+        # R22：实测找不到怎么回到已录的产品——写明双击
+        tk.Label(left, text="双击产品 = 切到右边，可改 / 删已录批次", bg=CARD, fg=MUTED, font=("", 10),
+                 anchor="w").pack(fill="x", pady=(0, 6))
         cols = ("st", "pzn", "name", "soll", "ist", "ref")
         tf = tk.Frame(left, bg=CARD); tf.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse", style="Scan.Treeview")
@@ -149,8 +152,10 @@ class ScanWindow(tk.Toplevel):
         ysb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=ysb.set)
         self.tree.pack(side="left", fill="both", expand=True); ysb.pack(side="left", fill="y")
+        # R22：双击 / 回车才切产品（单击切换会丢掉没确认的输入）；单击别的产品只提示怎么打开
         self.tree.bind("<Double-1>", lambda e: self._tree_open())
         self.tree.bind("<Return>", lambda e: self._tree_open())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._tree_hint())
 
         right = tk.Frame(body, bg=BG)
         body.add(right, stretch="always", minsize=420)
@@ -709,6 +714,12 @@ class ScanWindow(tk.Toplevel):
         sel = self.tree.selection()
         if sel:
             self._open(sel[0])
+
+    def _tree_hint(self):
+        """R22：单击左表的另一个产品 → 提示双击打开。_show_product 选中当前产品也会触发本事件，那时不提示。"""
+        sel = self.tree.selection()
+        if sel and sel[0] != self.cur:
+            self._msg("info", "双击打开这个产品", "打开后可在 ② 改 / 删它已录的批次")
 
     def _search(self):
         ms = self.s.search(self.search_var.get())
