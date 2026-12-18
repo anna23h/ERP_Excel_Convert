@@ -3,26 +3,73 @@
 操作顺序：选供应商 → 扫 PZN 条码 → 批次 ⏎ → MHD ⏎ → 数量 ⏎（默认填「还差」）→ 回到扫码格扫下一件。
 已录过的批次再录 = 数量累加；新批次 = 新增一行。每一步都已自动存盘。
 光标在任何格里扫到 `-` + PZN 都当扫码处理，不会把 PZN 写进数量。
+二期（R15）：扫处方药盒上的二维码（DataMatrix）→ 定位产品、自动填批次 / MHD，停在数量格。
+仓库的 Zebra DS2208 扫二维码不带回车，所以二维码靠停顿 0.3 秒结束；同一盒（PZN + 序列号）扫第二次拦下。
 """
 import os
 import sys
 import tkinter as tk
 from datetime import date
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
 try:
     from lot_entry import lot_scan as S
 except ImportError:
     import lot_scan as S
 
-STATUS_TXT = {"todo": "未录", "partial": "部分", "done": "齐", "over": "超", "nolot": "无批次"}
-STATUS_BG = {"todo": "#ffffff", "partial": "#FFEB9C", "done": "#C6EFCE", "over": "#FFD8A8", "nolot": "#E7E6E6"}
-MSG_BG = {"ok": "#C6EFCE", "warn": "#FFEB9C", "err": "#FFC7CE", "info": "#E5E7EB"}
+STATUS_TXT = {"todo": "○ 未录", "partial": "◐ 部分", "done": "✓ 齐", "over": "! 超", "nolot": "– 无批次"}
+STATUS_BG = {"todo": "#FFFFFF", "partial": "#FEF3C7", "done": "#DCFCE7", "over": "#FFEDD5", "nolot": "#F3F4F6"}
+MSG_BG = {"ok": "#DCFCE7", "warn": "#FEF3C7", "err": "#FEE2E2", "info": "#F3F4F6"}
+# R18：配色同 VOTool（clam 主题、蓝色主按钮 #2563eb、深灰字 #111827、灰提示 #6b7280）
+BG, CARD, LINE, INK, MUTED, BLUE = "#F3F4F6", "#FFFFFF", "#E5E7EB", "#111827", "#6b7280", "#2563eb"
+ZEBRA = "#F9FAFB"
 
 try:
     import winsound
 except ImportError:          # Mac / Linux：只在出错时响一下系统铃
     winsound = None
+
+
+def _dpi_k(w):
+    """屏幕缩放倍数（96 DPI = 1）。"""
+    try:
+        return max(w.winfo_fpixels("1i") / 96.0, 1.0)
+    except tk.TclError:
+        return 1.0
+
+
+def _styles(w):
+    """扫码窗口的 ttk 样式（R18）。表格行高按字体实际行距算（R17：ttk 默认行高是固定像素，高分屏上下被裁）。"""
+    style = ttk.Style(w)
+    try:
+        style.theme_use("clam")      # 和 VOTool 一致；独立运行时也是同一套
+    except tk.TclError:
+        pass
+    ls = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+    style.configure("Scan.Treeview", rowheight=int(ls * 1.6), background=CARD, fieldbackground=CARD,
+                    foreground=INK, borderwidth=0)
+    style.map("Scan.Treeview", background=[("selected", "#DBEAFE")], foreground=[("selected", INK)])
+    style.configure("Scan.Treeview.Heading", font=("", 10, "bold"), background=BG, foreground=MUTED,
+                    relief="flat", padding=(6, int(ls * 0.3)))
+    style.map("Scan.Treeview.Heading", background=[("active", LINE)])
+    style.configure("Scan.Primary.TButton", font=("", 11, "bold"), padding=(16, 6),
+                    foreground="white", background=BLUE, borderwidth=0)
+    style.map("Scan.Primary.TButton", background=[("active", "#1d4ed8"), ("disabled", "#b6c2d6")])
+    style.configure("Scan.TButton", font=("", 10), padding=(10, 4), background=CARD, borderwidth=1)
+    style.map("Scan.TButton", background=[("active", BG)])
+    style.configure("Scan.TCombobox", padding=4)
+
+
+def _card(parent, title=None):
+    """白底细边框的一块；返回放内容的 Frame。"""
+    outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
+    if title:
+        tk.Label(outer, text=title, bg=CARD, fg=MUTED, font=("", 10, "bold"), anchor="w").pack(
+            fill="x", padx=14, pady=(10, 0))
+    inner = tk.Frame(outer, bg=CARD)
+    inner.pack(fill="both", expand=True, padx=14, pady=(6, 12))
+    return outer, inner
 
 
 def _mhd_txt(iso):
@@ -34,10 +81,16 @@ class ScanWindow(tk.Toplevel):
         super().__init__(master)
         self.s, self.outdir, self.on_export = sess, outdir, on_export
         self.cur, self.edit_idx = None, None
+        self.pending_serial = None    # 刚扫的二维码这一盒的 serial_key，确认录入时记进进度（R15）
+        self._pause = None            # 停顿计时器：二维码不带回车，停 0.3 秒算扫完（R15）
         self._layout_warned = False   # 键盘布局不一致只提示一次（R14）
         self.title("扫码录入批次 / 效期 — " + os.path.basename(sess.export_path))
-        self.geometry("1280x760")
-        self.minsize(1000, 620)
+        # 按 DPI 放大窗口（Windows 200% 缩放时固定 1280×760 像素装不下，右半边和「生成导入表」被截掉），封顶不超屏
+        k = _dpi_k(self)
+        w = min(int(1280 * k), self.winfo_screenwidth() - 40)
+        h = min(int(760 * k), self.winfo_screenheight() - int(100 * k))
+        self.geometry("%dx%d" % (w, h))
+        self.minsize(min(int(1000 * k), w), min(int(620 * k), h))
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._build()
         self.bind("<Control-z>", lambda e: self._undo())
@@ -53,64 +106,74 @@ class ScanWindow(tk.Toplevel):
 
     # ---------------------------------------------------------------- 布局
     def _build(self):
-        big, mid, small = ("", 18), ("", 13), ("", 11)
-        top = ttk.Frame(self, padding=(10, 8)); top.pack(fill="x")
-        ttk.Label(top, text="供应商:", font=mid).pack(side="left")
-        self.vendor_cb = ttk.Combobox(top, state="readonly", width=34, font=mid, values=[
+        """R18 布局：顶栏（供应商 / 进度 / 生成导入表）+ 左栏产品表 + 右侧三块（扫码 / 当前产品 / 录入）。"""
+        _styles(self)
+        self.configure(bg=BG)
+        big, mid = ("", 18), ("", 12)
+        # 顶栏
+        top = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        top.pack(fill="x")
+        tk.Label(top, text="供应商", bg=CARD, fg=MUTED, font=("", 10, "bold")).pack(side="left", padx=(14, 6), pady=10)
+        self.vendor_cb = ttk.Combobox(top, state="readonly", width=40, font=mid, style="Scan.TCombobox", values=[
             "%s（%d 张单 / %d 个产品）" % (v["label"], len(v["pids"]), len(v["moves"])) for v in self.s.vendors])
-        self.vendor_cb.pack(side="left", padx=6)
+        self.vendor_cb.pack(side="left", pady=10)
         self.vendor_cb.bind("<<ComboboxSelected>>", lambda e: self._vendor_changed())
-        self.progress = ttk.Label(top, font=mid); self.progress.pack(side="left", padx=16)
-        ttk.Button(top, text="生成导入表", command=self._export).pack(side="right")
-        ttk.Button(top, text="扫码测试", command=lambda: ScanTestWindow(self)).pack(side="right", padx=6)
-        ttk.Label(top, text="每一步都已自动保存", foreground="#6b7280").pack(side="right", padx=10)
+        self.progress = tk.Label(top, bg=CARD, fg=INK, font=mid)
+        self.progress.pack(side="left", padx=20)
+        ttk.Button(top, text="生成导入表", style="Scan.Primary.TButton", command=self._export).pack(
+            side="right", padx=14, pady=8)
+        tk.Label(top, text="✓ 每一步都已自动保存", bg=CARD, fg=MUTED, font=("", 10)).pack(side="right")
 
-        body = ttk.PanedWindow(self, orient="horizontal"); body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        body = tk.PanedWindow(self, orient="horizontal", bg=BG, bd=0, sashwidth=10, showhandle=False)
+        body.pack(fill="both", expand=True, padx=12, pady=12)
 
         # 左：当前供应商的产品总表
-        left = ttk.Frame(body); body.add(left, weight=3)
-        sf = ttk.Frame(left); sf.pack(fill="x", pady=(0, 4))
-        ttk.Label(sf, text="手工找（条码坏了时）:").pack(side="left")
+        lcard, left = _card(body, "本供应商的产品")
+        body.add(lcard, stretch="always", minsize=300)
+        sf = tk.Frame(left, bg=CARD); sf.pack(fill="x", pady=(0, 8))
+        tk.Label(sf, text="手工找（条码坏了时）", bg=CARD, fg=MUTED, font=("", 10)).pack(side="left")
         self.search_var = tk.StringVar()
-        se = ttk.Entry(sf, textvariable=self.search_var, width=24); se.pack(side="left", padx=4)
+        se = ttk.Entry(sf, textvariable=self.search_var, width=22); se.pack(side="left", padx=6, fill="x", expand=True)
         se.bind("<Return>", lambda e: self._search())
-        ttk.Button(sf, text="找", command=self._search).pack(side="left")
+        ttk.Button(sf, text="找", style="Scan.TButton", command=self._search).pack(side="left")
         cols = ("st", "pzn", "name", "soll", "ist", "ref")
-        self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
-        for c, t, w, a in (("st", "状态", 60, "center"), ("pzn", "PZN", 90, "w"), ("name", "品名", 300, "w"),
-                           ("soll", "应收", 55, "e"), ("ist", "已录", 55, "e"), ("ref", "入库单", 110, "w")):
-            self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor=a, stretch=(c == "name"))
+        tf = tk.Frame(left, bg=CARD); tf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse", style="Scan.Treeview")
+        for c, t, w, a in (("st", "状态", 80, "w"), ("pzn", "PZN", 150, "w"), ("name", "品名", 260, "w"),
+                           ("soll", "应收", 55, "center"), ("ist", "已录", 55, "center"), ("ref", "入库单", 110, "w")):
+            self.tree.heading(c, text=t, anchor=a)
+            self.tree.column(c, width=int(w * _dpi_k(self)), anchor=a, stretch=(c == "name"))  # 列宽是像素，跟 DPI 放大
         for st, bg in STATUS_BG.items():
             self.tree.tag_configure(st, background=bg)
-        ysb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        self.tree.tag_configure("todo_alt", background=ZEBRA)      # 未录的行隔行浅灰；其余按状态着色
+        ysb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=ysb.set)
         self.tree.pack(side="left", fill="both", expand=True); ysb.pack(side="left", fill="y")
         self.tree.bind("<Double-1>", lambda e: self._tree_open())
         self.tree.bind("<Return>", lambda e: self._tree_open())
 
-        # 右：扫码 + 当前产品
-        right = ttk.Frame(body, padding=(10, 0)); body.add(right, weight=4)
-        ttk.Label(right, text="扫码（PZN 条码）:", font=mid).pack(anchor="w")
+        right = tk.Frame(body, bg=BG)
+        body.add(right, stretch="always", minsize=420)
+        # 左右约 45 : 55（右边是操作区，放宽些）
+        self.after_idle(lambda: body.winfo_width() > 1 and body.sash_place(0, int(body.winfo_width() * 0.45), 0))
+
+        # ① 扫码
+        c1, scan = _card(right, "① 扫码　PZN 条码 / 处方药二维码")
+        c1.pack(fill="x", padx=(10, 0))
         self.scan_var = tk.StringVar()
-        self.scan_e = tk.Entry(right, textvariable=self.scan_var, font=big, bg="#EFF6FF")
-        self.scan_e.pack(fill="x", pady=(2, 6))
+        self.scan_e = tk.Entry(scan, textvariable=self.scan_var, font=big, bg="#EFF6FF", fg=INK, relief="flat",
+                               highlightthickness=2, highlightbackground="#BFDBFE", highlightcolor=BLUE)
+        self.scan_e.pack(fill="x", ipady=4)
         self.scan_e.bind("<Return>", lambda e: self._on_scan())
-        self.msg = tk.Label(right, font=mid, anchor="w", justify="left", wraplength=640, padx=8, pady=6)
-        self.msg.pack(fill="x", pady=(0, 8))
+        self.msg = tk.Label(scan, font=mid, fg=INK, anchor="w", justify="left", wraplength=int(620 * _dpi_k(self)),
+                            padx=10, pady=8)
+        self.msg.pack(fill="x", pady=(8, 0))
+        scan.bind("<Configure>", lambda e: self.msg.configure(wraplength=max(e.width - 30, 200)))
 
-        self.p_name = tk.Label(right, font=("", 15, "bold"), anchor="w", justify="left", wraplength=640)
-        self.p_name.pack(fill="x")
-        self.p_info = tk.Label(right, font=mid, anchor="w", justify="left")
-        self.p_info.pack(fill="x", pady=(2, 6))
-
-        self.lots = ttk.Treeview(right, columns=("lot", "mhd", "qty"), show="headings", height=5, selectmode="browse")
-        for c, t, w in (("lot", "批次", 200), ("mhd", "MHD", 130), ("qty", "数量", 80)):
-            self.lots.heading(c, text=t); self.lots.column(c, width=w, anchor="w" if c != "qty" else "e")
-        self.lots.pack(fill="x")
-        self.lots.bind("<Double-1>", lambda e: self._edit_selected())
-
-        form = ttk.Frame(right); form.pack(fill="x", pady=8)
+        # ③ 录入（先放底部，② 再占中间剩下的高度）
+        c3, form_c = _card(right, "③ 录入")
+        c3.pack(side="bottom", fill="x", padx=(10, 0), pady=(10, 0))
+        form = tk.Frame(form_c, bg=CARD); form.pack(fill="x")
         self.lot_var, self.mhd_var, self.qty_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.lot_e = self._field(form, "批次", self.lot_var, 0, 16)
         self.mhd_e = self._field(form, "MHD", self.mhd_var, 1, 12)
@@ -118,26 +181,49 @@ class ScanWindow(tk.Toplevel):
         self.lot_e.bind("<Return>", lambda e: self._on_lot())
         self.mhd_e.bind("<Return>", lambda e: self._on_mhd())
         self.qty_e.bind("<Return>", lambda e: self._commit())
-        self.ok_btn = ttk.Button(form, text="确认 ⏎", command=self._commit)
-        self.ok_btn.grid(row=1, column=3, padx=6, sticky="s")
-        self.mhd_hint = ttk.Label(form, foreground="#6b7280")
+        for w, v in ((self.scan_e, self.scan_var), (self.lot_e, self.lot_var),
+                     (self.mhd_e, self.mhd_var), (self.qty_e, self.qty_var)):
+            w.bind("<KeyPress>", lambda e, v=v: self._watch_key(e, v))
+        self.ok_btn = ttk.Button(form, text="确认 ⏎", style="Scan.Primary.TButton", command=self._commit)
+        self.ok_btn.grid(row=1, column=3, padx=(4, 0), sticky="ns")
+        self.mhd_hint = tk.Label(form, bg=CARD, fg=MUTED, font=("", 10))
         self.mhd_hint.grid(row=2, column=1, sticky="w")
-        ttk.Label(right, foreground="#6b7280", font=small, justify="left", text=(
-            "批次 ⏎ → MHD ⏎（05.28 / 05.2028 / 31.05.2028）→ 数量 ⏎。数量默认是还差的件数。\n"
-            "同一批次再录一次 = 数量累加；不同批次 = 新增一行。双击上面的批次可修改。")).pack(anchor="w")
+        tk.Label(form_c, bg=CARD, fg=MUTED, font=("", 10), justify="left", anchor="w", text=(
+            "批次 ⏎ → MHD ⏎（05.28 / 05.2028 / 31.05.2028）→ 数量 ⏎，数量默认是还差的件数。\n"
+            "扫处方药二维码：批次和 MHD 自动填好，核对数量 ⏎（同一批次多盒扫一盒就行）。\n"
+            "同一批次再录一次 = 数量累加；不同批次 = 新增一行。")).pack(fill="x", pady=(8, 0))
 
-        btns = ttk.Frame(right); btns.pack(fill="x", pady=8)
-        ttk.Button(btns, text="修改所选批次", command=self._edit_selected).pack(side="left")
-        ttk.Button(btns, text="删除所选批次", command=self._delete_selected).pack(side="left", padx=6)
-        self.nolot_btn = ttk.Button(btns, text="包装无批次", command=self._toggle_nolot)
+        # ② 当前产品 + 已录批次
+        c2, prod = _card(right, "② 当前产品")
+        c2.pack(fill="both", expand=True, padx=(10, 0), pady=(10, 0))
+        self.p_name = tk.Label(prod, font=("", 16, "bold"), bg=CARD, fg=INK, anchor="w", justify="left",
+                               wraplength=int(620 * _dpi_k(self)))
+        self.p_name.pack(fill="x")
+        self.p_info = tk.Label(prod, font=mid, fg=INK, anchor="w", justify="left", padx=8, pady=4)
+        self.p_info.pack(fill="x", pady=(4, 8))
+        btns = tk.Frame(prod, bg=CARD); btns.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Button(btns, text="修改所选批次", style="Scan.TButton", command=self._edit_selected).pack(side="left")
+        ttk.Button(btns, text="删除所选批次", style="Scan.TButton", command=self._delete_selected).pack(side="left", padx=6)
+        self.nolot_btn = ttk.Button(btns, text="包装无批次", style="Scan.TButton", command=self._toggle_nolot)
         self.nolot_btn.pack(side="left")
-        ttk.Button(btns, text="撤销上一步 (Ctrl+Z)", command=self._undo).pack(side="right")
+        ttk.Button(btns, text="撤销上一步 (Ctrl+Z)", style="Scan.TButton", command=self._undo).pack(side="right")
+        self.lots = ttk.Treeview(prod, columns=("lot", "mhd", "qty"), show="headings", height=3, selectmode="browse",
+                                 style="Scan.Treeview")
+        for c, t, w in (("lot", "批次", 200), ("mhd", "MHD", 130), ("qty", "数量", 80)):
+            a = "w" if c != "qty" else "e"
+            self.lots.heading(c, text=t, anchor=a)
+            self.lots.column(c, width=int(w * _dpi_k(self)), anchor=a)
+        self.lots.pack(fill="both", expand=True)
+        self.lots.bind("<Double-1>", lambda e: self._edit_selected())
+        prod.bind("<Configure>", lambda e: self.p_name.configure(wraplength=max(e.width - 10, 200)))
         self._show_product()
 
     def _field(self, parent, label, var, col, width):
-        ttk.Label(parent, text=label, font=("", 12)).grid(row=0, column=col, sticky="w", padx=(0, 8))
-        e = tk.Entry(parent, textvariable=var, width=width, font=("", 16))
-        e.grid(row=1, column=col, sticky="w", padx=(0, 8))
+        tk.Label(parent, text=label, bg=CARD, fg=MUTED, font=("", 10, "bold")).grid(
+            row=0, column=col, sticky="w", padx=(0, 10))
+        e = tk.Entry(parent, textvariable=var, width=width, font=("", 16), fg=INK, relief="flat",
+                     highlightthickness=1, highlightbackground="#D1D5DB", highlightcolor=BLUE)
+        e.grid(row=1, column=col, sticky="w", padx=(0, 10), ipady=3)
         return e
 
     # ---------------------------------------------------------------- 提示
@@ -177,19 +263,21 @@ class ScanWindow(tk.Toplevel):
 
     def _tree_row(self, m, insert=False):
         p, st = self.s.products[m], self.s.status(m)
+        n = len(self.tree.get_children()) if insert else (self.tree.index(m) if self.tree.exists(m) else 0)
+        tag = "todo_alt" if st == "todo" and n % 2 else st
         vals = (STATUS_TXT[st], " / ".join(sorted(p["pzns"])) or p["code"], p["name"],
                 S.fmt_qty(p["soll"]), S.fmt_qty(self.s.total(m)) if self.s.total(m) else "", p["ref"])
         if insert:
-            self.tree.insert("", "end", iid=m, values=vals, tags=(st,))
+            self.tree.insert("", "end", iid=m, values=vals, tags=(tag,))
         elif self.tree.exists(m):
-            self.tree.item(m, values=vals, tags=(st,))
+            self.tree.item(m, values=vals, tags=(tag,))
 
     def _show_product(self):
         self.lots.delete(*self.lots.get_children())
         m = self.cur
         if m is None:
             self.p_name.configure(text="（还没有选中产品——扫一件货）")
-            self.p_info.configure(text="")
+            self.p_info.configure(text="", bg=CARD)
             return
         p, st = self.s.products[m], self.s.status(m)
         self.p_name.configure(text=p["name"])
@@ -232,6 +320,33 @@ class ScanWindow(tk.Toplevel):
         self._focus_scan()
 
     # ---------------------------------------------------------------- 扫码
+    PAUSE_MS = 300
+    CTRL_KEEP = (S.GS, S.RS, S.EOT)
+
+    def _watch_key(self, e, var):
+        """二维码要的控制字符（GS 等）自己插进格里（Alt 码 / Ctrl+] 送来的，Entry 不一定收），
+        并重启停顿计时：停 0.3 秒后格里是二维码就按扫码处理（R15，DS2208 扫二维码不带回车）。"""
+        ch = e.char
+        if not ch and e.keysym == "bracketright" and e.state & 0x4:
+            ch = S.GS
+        if self._pause:
+            self.after_cancel(self._pause)
+        self._pause = self.after(self.PAUSE_MS, lambda: self._pause_check(var))
+        if ch in self.CTRL_KEEP:
+            w = e.widget
+            if w.selection_present():
+                w.delete("sel.first", "sel.last")
+            w.insert("insert", ch)
+            return "break"
+        return None
+
+    def _pause_check(self, var):
+        self._pause = None
+        hit = S.looks_like_dm(var.get())
+        if hit:
+            var.set(hit[0])
+            self._handle_code(hit[1])
+
     def _on_scan(self):
         text = self.scan_var.get()
         self.scan_var.set("")
@@ -241,6 +356,19 @@ class ScanWindow(tk.Toplevel):
         kind, val, why = S.parse_code(text)
         if kind == "empty":
             return self._focus_scan()
+        dm = None
+        if kind == "datamatrix":
+            dm, err = S.dm_for_entry(val)
+            if err:
+                self._msg("err", err)
+                return self._focus_scan()
+            dm["key"] = S.serial_key(dm["pzn"], dm["serial"])
+            seen = self.s.find_serial(dm["key"])
+            if seen:
+                self._msg("err", "这一盒已经扫过了（%s，批次 %s）。同一盒别重复录；还有货就扫下一盒。"
+                          % (self.s.products[seen[0]]["name"], seen[1]))
+                return self._focus_scan()
+            kind, val = "pzn", dm["pzn"]
         if kind != "pzn":
             self._msg("err", why)
             return self._focus_scan()
@@ -257,14 +385,14 @@ class ScanWindow(tk.Toplevel):
             self._msg("err", "PZN %s 不是当前供应商的货，是 %s。\n要录它请先在左上角切换供应商。" % (val, where))
             return self._focus_scan()
         if len(ms) > 1:
-            self._choose(ms, "PZN %s 在这家有 %d 个产品，选是哪一个：" % (val, len(ms)))
+            self._choose(ms, "PZN %s 在这家有 %d 个产品，选是哪一个：" % (val, len(ms)), dm)
         else:
-            self._open(ms[0], scanned=True)
+            self._open(ms[0], scanned=True, dm=dm)
         if why and not self._layout_warned:   # PZN 照常定位，再提醒一次改扫码枪设置（R14）
             self._layout_warned = True
             self._msg("warn", why)
 
-    def _choose(self, ms, title):
+    def _choose(self, ms, title, dm=None):
         win = tk.Toplevel(self); win.title("选产品"); win.transient(self); win.grab_set()
         ttk.Label(win, text=title, font=("", 12), padding=8).pack(anchor="w")
         lb = tk.Listbox(win, font=("", 13), width=80, height=min(len(ms), 10))
@@ -278,14 +406,18 @@ class ScanWindow(tk.Toplevel):
             sel = lb.curselection()
             win.destroy()
             if sel:
-                self._open(ms[sel[0]])
+                self._open(ms[sel[0]], dm=dm)
         lb.bind("<Return>", pick); lb.bind("<Double-1>", pick)
         win.bind("<Escape>", lambda e: (win.destroy(), self._focus_scan()))
 
-    def _open(self, m, scanned=False):
-        if self.lot_var.get().strip() and self.edit_idx is None and self.cur and self.cur != m:
+    def _open(self, m, scanned=False, dm=None):
+        # 换了产品、或同一产品又扫了另一盒二维码（R15），上一件填了没确认 → 提醒已丢弃；同一盒重扫只是重填
+        other_box = dm is not None and dm.get("key") != self.pending_serial
+        if self.lot_var.get().strip() and self.edit_idx is None and self.cur and (self.cur != m or other_box):
             prev = self.s.products[self.cur]["name"]
-            self._msg("warn", "上一件（%s）填的批次 %s 还没按确认，已丢弃。" % (prev, self.lot_var.get().strip()))
+            what = "上一盒" if self.cur == m else "上一件（%s）" % prev
+            self._msg("warn", "%s填的批次 %s 还没按确认，已丢弃；现在是刚扫的这一件，核对后 ⏎。"
+                      % (what, self.lot_var.get().strip()))
             warned = True
         else:
             warned = False
@@ -307,11 +439,48 @@ class ScanWindow(tk.Toplevel):
                 self._msg("ok" if scanned else "info", "找到：%s。输入批次 ⏎" % self.s.products[m]["name"])
                 if scanned:
                     self._beep(True)
+        if dm:
+            return self._fill_dm(m, dm, warned)
         self.lot_e.focus_set()
 
+    def _fill_dm(self, m, dm, warned):
+        """二维码带出的批次 / MHD 填进表，停在数量格（R15：人核对数量后 ⏎）。批次 / MHD 不合规就停在那一格。"""
+        mhd = dm["mhd"].strftime("%d.%m.%Y") if dm["mhd"] else ""
+        self.lot_var.set(dm["lot"]); self.mhd_var.set(mhd)
+        self.pending_serial = dm["key"]
+        name = self.s.products[m]["name"]
+        lot, err = self.s.check_lot(dm["lot"])
+        if err:
+            self._msg("err", "二维码里的" + err + "。请对照包装改好批次 ⏎")
+            self.lot_e.focus_set(); self.lot_e.select_range(0, "end")
+            return
+        d, err = self.s.check_mhd(mhd)
+        if err:
+            self._msg("err", "二维码里的" + err + "。请对照包装核对 MHD ⏎")
+            self.mhd_e.focus_set(); self.mhd_e.select_range(0, "end")
+            return
+        self.mhd_hint.configure(text="= " + d.strftime("%d.%m.%Y") if d else "没有 MHD")
+        i = self.s.find_lot(m, lot)
+        if i is not None:
+            old = self.s.record(m)["lots"][i]
+            if old["mhd"] and d and old["mhd"] != d.isoformat():
+                self._msg("err", "批次 %s 已录过，MHD 是 %s，二维码里是 %s——请核对包装" % (
+                    lot, _mhd_txt(old["mhd"]), d.strftime("%d.%m.%Y")))
+                self.mhd_e.focus_set(); self.mhd_e.select_range(0, "end")
+                return
+            text = "扫到二维码：%s，批次 %s 已录过 %s 件，这次的数量会加上去。核对数量 ⏎" % (
+                name, lot, S.fmt_qty(old["qty"]))
+        else:
+            text = "扫到二维码：%s，批次 %s，MHD %s。核对数量 ⏎（同一批次几盒就填几）" % (name, lot, mhd or "—")
+        if not warned:
+            st = self.s.status(m)
+            self._msg("warn" if st in ("done", "over") else "ok",
+                      ("这个产品已经录齐了，确实还有货就照录。" if st in ("done", "over") else "") + text)
+        self.qty_e.focus_set(); self.qty_e.select_range(0, "end")
+
     def _intercept(self, var, whole):
-        """输入格里扫到了 PZN：还原该格原有内容，按扫码处理。→ True 表示已拦截。"""
-        hit = S.looks_like_scan(var.get(), whole=whole)
+        """输入格里扫到了 PZN 或二维码：还原该格原有内容，按扫码处理。→ True 表示已拦截。"""
+        hit = S.looks_like_dm(var.get()) or S.looks_like_scan(var.get(), whole=whole)
         if not hit:
             return False
         var.set(hit[0])
@@ -360,7 +529,7 @@ class ScanWindow(tk.Toplevel):
         if self.edit_idx is not None:
             text, err = self.s.edit(m, self.edit_idx, lot, mhd, qty)
         else:
-            text, err = self.s.add(m, lot, mhd, qty)
+            text, err = self.s.add(m, lot, mhd, qty, serial=self.pending_serial)
         if err:
             self._msg("err", err)
             return
@@ -377,6 +546,7 @@ class ScanWindow(tk.Toplevel):
     def _clear_form(self):
         for v in (self.lot_var, self.mhd_var, self.qty_var):
             v.set("")
+        self.pending_serial = None
         self.mhd_hint.configure(text="")
         self.ok_btn.configure(text="确认 ⏎")
 
@@ -618,9 +788,13 @@ def analyze_scan(raw, by_enter, keys=()):
     return out
 
 
-def open_test(master):
-    """VOTool「入库批次」页的「扫码测试」：不用先选导出。"""
-    return ScanTestWindow(master)
+def test_standalone():
+    """扫码测试独立运行（R16：VOTool 里不再放按钮）：`python lot_entry/lot_scan.py --test`，换扫码枪时用。"""
+    root = tk.Tk()
+    root.withdraw()
+    w = ScanTestWindow(root)
+    w.bind("<Destroy>", lambda e: root.destroy() if e.widget is w else None)
+    root.mainloop()
 
 
 def _open_path(path):

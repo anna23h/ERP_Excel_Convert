@@ -292,15 +292,10 @@ class App:
         self._action_row(t5, "▶  开始生成", self._run_lot_entry)
         # 扫码录入(ISSUES: [入库批次] R11)：不打印、不抄写，选 Odoo 入库单导出 → 扫码录 → 直接出导入表
         ttk.Label(t5, style="Hint.TLabel", justify="left", wraplength=520,
-                  text="或者不打印：上面选 Odoo 入库单导出 → 扫码录入。选供应商后扫 PZN 条码，"
+                  text="或者不打印：上面选 Odoo 入库单导出 → 扫码录入。选供应商后扫 PZN 条码或处方药二维码，"
                        "在电脑上直接录批次 / MHD / 数量，录完直接生成 Lot_Import + Lot_Check。"
                        "每一步自动保存，死机或关掉后再打开同一份导出可以接着录。").pack(anchor="w", pady=(16, 6))
         self._action_row(t5, "▶  扫码录入", self._run_lot_scan, open_btn=False)
-        # 扫码测试(ISSUES: [入库批次] R13)：看扫码枪能不能读二维码、发不发分隔符、带不带回车；不用先选文件
-        ttk.Label(t5, style="Hint.TLabel", justify="left", wraplength=520,
-                  text="扫码测试：不用选文件，扫一盒处方药的二维码和 PZN 条码，看扫码枪行不行，"
-                       "结果可一键复制发回来。").pack(anchor="w", pady=(12, 6))
-        self._action_row(t5, "扫码测试", lambda: lot_scan_gui.open_test(self.root), open_btn=False)
 
         # 退货入库标签(ISSUES: [退货入库] B)：天猫退货包裹 → 点货表 + credit → PO → 批次，全程不连 Odoo
         t6 = ttk.Frame(nb, padding=14); nb.add(t6, text="  退货入库  ")

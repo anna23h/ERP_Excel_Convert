@@ -323,7 +323,7 @@ def test_parse_datamatrix_ifa():
     d = S.parse_datamatrix(raw)
     assert (d["format"], d["pzn"], d["lot"], d["mhd"], d["serial"]) == ("IFA", "29141773", "AB12", date(2028, 12, 31), "XYZ")
     assert d["problems"] == []
-    assert S.parse_code(raw)[0] == "datamatrix"                     # 扫码录入里仍提示暂不支持
+    assert S.parse_code(raw)[0] == "datamatrix"                     # 扫码录入（R15）再用 dm_for_entry 拆
 
 
 def test_parse_code_keeps_control_chars_for_datamatrix():
@@ -344,3 +344,53 @@ def test_analyze_scan_texts():
     out = G.analyze_scan("ß29141773", False)
     shown = "\n".join(t for t, _, _ in out)
     assert "键盘布局" in shown and "没有回车" in shown
+
+
+# ---------------------------------------------------------------- 扫码录入二期：DataMatrix（R15）
+DM = "01" + GTIN + "17281200" + "10AB12345" + S.GS + "21SER123456"
+
+
+def test_looks_like_dm():
+    assert S.looks_like_dm(DM) == ("", DM)
+    assert S.looks_like_dm("5" + DM) == ("5", DM)                      # 数量格里原有 5，后面扫进二维码
+    assert S.looks_like_dm("]d2" + DM + "\r\n") == ("", "]d2" + DM)
+    assert S.looks_like_dm("21XYZ" + S.GS + "10L1") == ("", "21XYZ" + S.GS + "10L1")  # 21 在前也认
+    ifa = "[)>" + S.RS + "06" + S.GS + "9N112914177300"
+    assert S.looks_like_dm("3" + ifa) == ("3", ifa)
+    # 手敲的批次 / 数量 / MHD 不误认：批次最长 20 位，01 + 14 位数字的批次不超过 16 位
+    for t in ("", "12", "AB12345", "0112345678901234", "05.2028", "-29141773"):
+        assert S.looks_like_dm(t) is None, t
+
+
+def test_dm_for_entry():
+    dm, err = S.dm_for_entry(DM)
+    assert not err and (dm["pzn"], dm["lot"], dm["serial"]) == ("29141773", "AB12345", "SER123456")
+    dm, err = S.dm_for_entry("01" + GTIN + "1728120010AB1234521SER123456")   # 枪没发 GS
+    assert dm is None and "分隔符" in err and "一维" in err
+    assert S.serial_key("29141773", "SER1") == "29141773/SER1" and S.serial_key("29141773", None) is None
+
+
+def test_serial_blocks_same_box(sess, tmp_path):
+    m = _mid(sess, "29141773", vendor=0)
+    k1, k2 = S.serial_key("29141773", "S1"), S.serial_key("29141773", "S2")
+    assert not sess.add(m, "AB123", "05.28", "3", serial=k1)[1]
+    assert sess.find_serial(k1) == (m, "AB123") and sess.find_serial(k2) is None
+    _, err = sess.add(m, "AB123", "05.28", "1", serial=k1)                 # 同一盒再扫 → 拒，不累加
+    assert err and "扫过" in err and sess.total(m) == 3
+    assert not sess.add(m, "AB123", "", "2", serial=k2)[1]                 # 同批次另一盒 → 累加
+    assert sess.record(m)["lots"][0]["serials"] == [k1, k2] and sess.total(m) == 5
+    assert not sess.add(m, "CD456", "05.28", "1")[1]                       # 手敲的没有序列号
+    assert "serials" not in sess.record(m)["lots"][1]
+    assert not sess.edit(m, 0, "AB124", "05.28", "5")[1]                   # 改批次不丢序列号
+    assert sess.find_serial(k1) == (m, "AB124")
+    sess.undo(); sess.undo(); sess.undo()                                  # 撤销到只录了第一盒
+    assert sess.find_serial(k2) is None and sess.find_serial(k1) == (m, "AB123")
+    sess.delete(m, 0)                                                      # 删批次 → 这一盒可以重录
+    assert sess.find_serial(k1) is None
+    # 存盘后续录：序列号还在；出表不带序列号
+    sess.add(m, "AB123", "05.28", "1", serial=k1)
+    s2 = S.ScanSession(sess.export_path, sess.state_dir)
+    s2.resume()
+    assert s2.find_serial(k1) == (m, "AB123")
+    blk = next(b for b in s2.blocks() if b["move_id"] == m)
+    assert blk["entries"] == [(1, "AB123", date(2028, 5, 31), 1.0)]

@@ -75,7 +75,7 @@ def parse_code(raw):
     if not s:
         return "empty", "", ""
     if GS in s or s.startswith("[)>") or re.match(r"^(\]d2|9N|01\d{14})", s):
-        return "datamatrix", s, "二维码（DataMatrix）这一期还不支持，请扫一维 PZN 条码"
+        return "datamatrix", s, ""          # 拆字段用 parse_datamatrix / dm_for_entry
     m = re.fullmatch(r"([-ß/]?)(\d{7,8})", s)
     if m:
         p = m.group(2).zfill(8)
@@ -103,8 +103,43 @@ def looks_like_scan(text, whole=True):
     return t[:m.start()].strip(), m.group(0)
 
 
+DM_START_RE = re.compile(r"\]d2|\[\)>|01\d{14}")
+
+
+def looks_like_dm(text):
+    """输入格里扫进了 DataMatrix（R15）？→ (前面原有的内容, 码) 或 None。
+
+    DS2208 扫二维码不带回车，扫码录入靠停顿结束：停顿后、或按回车时，用这个判断格里是不是二维码。
+    认法：含 GS / `]d2` / `[)>`，或 `01` + 14 位数字且总长超过 20（批次最长 20 位，手敲的批次不会误认）。
+    """
+    t = re.sub(r"[\r\n]+", "", str(text or ""))
+    m = DM_START_RE.search(t)
+    if m is None:
+        return ("", t.strip(" ")) if GS in t else None   # 例如 21 在前：分不出前缀，整格当码
+    code = t[m.start():].strip(" ")
+    if GS not in code and not code.startswith(("]d2", "[)>")) and len(code) <= 20:
+        return None
+    return t[:m.start()].strip(), code
+
+
+def dm_for_entry(raw):
+    """扫码录入用：DataMatrix → (结果 dict, None) 或 (None, 中文错误)。拆不全就不用，不去猜（R15）。"""
+    dm = parse_datamatrix(raw)
+    if dm is None:
+        return None, "认不出的二维码"
+    if dm["problems"] or not dm["pzn"] or not dm["lot"]:
+        probs = "；".join(dm["problems"][:2]) or "没读到 PZN 或批次"
+        return None, "二维码拆不全（%s）。请改扫一维 PZN 条码，批次 / MHD 手敲。" % probs
+    return dm, None
+
+
+def serial_key(pzn, serial):
+    """同一盒 = 同一 PZN + 序列号（序列号只在同一产品内唯一）。"""
+    return "%s/%s" % (pzn, serial) if pzn and serial else None
+
+
 # --------------------------------------------------------------------------
-# DataMatrix（Securpharm）——R13 扫码测试用；第二期扫码录入复用
+# DataMatrix（Securpharm）——R13 扫码测试；R15 扫码录入
 # --------------------------------------------------------------------------
 CTRL_NAMES = {GS: "GS", RS: "RS", EOT: "EOT", "\r": "CR", "\n": "LF", "\t": "TAB"}
 
@@ -475,6 +510,16 @@ class ScanSession:
             return None, "数量要填大于 0 的数"
         return float(q), None
 
+    def find_serial(self, key):
+        """这一盒（serial_key）录过没有 → (move_id, 批次) 或 None。只查本份导出的进度（R15）。"""
+        if not key:
+            return None
+        for mid, r in self.records.items():
+            for l in r["lots"]:
+                if key in l.get("serials", ()):
+                    return mid, l["lot"]
+        return None
+
     def find_lot(self, mid, lot):
         for i, l in enumerate(self.record(mid)["lots"]):
             if l["lot"].upper() == (lot or "").strip().upper():
@@ -492,8 +537,14 @@ class ScanSession:
         self._log(label, mid, rec)
         return msg
 
-    def add(self, mid, lot, mhd, qty):
-        """录一次：批次已有 → 数量累加（MHD 沿用已有的，填了不同的就报错）；新批次 → 新增一行。→ (提示, 错误)。"""
+    def add(self, mid, lot, mhd, qty, serial=None):
+        """录一次：批次已有 → 数量累加（MHD 沿用已有的，填了不同的就报错）；新批次 → 新增一行。→ (提示, 错误)。
+
+        serial：扫二维码时这一盒的 serial_key，记在该批次行的 serials 里，用来拦同一盒重复扫（R15）；
+        只存本机进度文件，出表不带。撤销 / 删除时随记录一起退掉。
+        """
+        if serial and self.find_serial(serial):
+            return None, "这一盒已经扫过录过了，别重复录"
         lot, err = self.check_lot(lot)
         if err:
             return None, err
@@ -516,12 +567,16 @@ class ScanSession:
                 l["qty"] = before + q
                 if d and not l["mhd"]:
                     l["mhd"] = d.isoformat()
+                if serial:
+                    l.setdefault("serials", []).append(serial)
                 rec["nolot"] = False
                 return "批次 %s：%s + %s = %s" % (l["lot"], fmt_qty(before), fmt_qty(q), fmt_qty(l["qty"]))
             return self._change("加数量", mid, fn), None
 
         def fn(rec):
             rec["lots"].append({"lot": lot, "mhd": d.isoformat() if d else "", "qty": q})
+            if serial:
+                rec["lots"][-1]["serials"] = [serial]
             rec["nolot"] = False
             return "新批次 %s：%s 件%s" % (lot, fmt_qty(q), "" if d else "（没填 MHD）")
         return self._change("新批次", mid, fn), None
@@ -542,7 +597,10 @@ class ScanSession:
             return None, "批次 %s 已经有一行了，请改那一行或先删掉一行" % lot
 
         def fn(rec):
+            old = rec["lots"][idx]
             rec["lots"][idx] = {"lot": lot, "mhd": d.isoformat() if d else "", "qty": q}
+            if old.get("serials"):
+                rec["lots"][idx]["serials"] = old["serials"]
             return "已改：批次 %s / MHD %s / %s 件" % (lot, _fmt_d(d) or "—", fmt_qty(q))
         return self._change("修改", mid, fn), None
 
@@ -606,11 +664,15 @@ class ScanSession:
 
 
 def main(argv):
-    """独立运行（Mac 上试用 / 调试）：`python3 lot_entry/lot_scan.py <Odoo 入库单导出.xlsx>`，打开扫码窗口。"""
+    """独立运行（Mac 上试用 / 调试）：`python3 lot_entry/lot_scan.py <Odoo 入库单导出.xlsx>`，打开扫码窗口。
+    `--test`：打开扫码测试窗口（R13；R16 起 VOTool 里不再有按钮，换扫码枪时用这个）。"""
     try:
         from lot_entry import lot_scan_gui as G
     except ImportError:
         import lot_scan_gui as G
+    if "--test" in argv[1:]:
+        G.test_standalone()
+        return 0
     path = argv[1] if len(argv) > 1 else None
     G.standalone(path)
     return 0
