@@ -25,8 +25,11 @@
   .meta { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; margin-bottom: .6rem; }
   .meta b { font-family: ui-monospace, Consolas, monospace; }
   .st { font-weight: 700; padding: .05em .5em; border-radius: 5px; color: #fff; }
-  .st.ok { background: #1a7f37; } .st.timeout { background: #c47f17; } .st.pending, .st.none { background: #6b7684; }
-  .st.failed { background: #c0261a; }
+  .st.ok, .st.closed { background: #1a7f37; } .st.timeout { background: #c47f17; } .st.pending, .st.none, .st.expired { background: #6b7684; }
+  .st.failed, .st.bad { background: #c0261a; }
+  #warn { display: none; background: #c0261a; color: #fff; padding: .5rem 1.2rem; font-weight: 700; }
+  #warn.y { background: #c47f17; }
+  td.num, th.num { text-align: right; } td.red { color: #c0261a; font-weight: 700; }
   video { width: 100%; max-height: 70vh; background: #000; border-radius: 6px; }
   .err { color: #c0261a; }
   table { width: 100%; border-collapse: collapse; font-size: .92rem; }
@@ -40,24 +43,35 @@
   <h1>打包录像查询</h1><span id="desk"></span><span class="grow"></span>
   <span id="rec">录像状态…</span><a href="/scan" target="_blank">扫码页</a>
 </header>
+<div id="warn"></div>
 <main>
   <form id="f"><input id="no" autocomplete="off" autofocus placeholder="输入或扫描运单号，回车"><button>查询</button></form>
   <div id="msg"></div>
   <div id="out"></div>
   <div class="card"><b>最近扫码</b><table id="recent"></table></div>
+  <div class="card"><b>每日统计</b>（近 14 天；闭环 = 扫了结束码，截到下一单 = 没扫结束码，重复 = 当天同号第二段及以后）<table id="stats"></table></div>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const hhmmss = iso => iso ? new Date(iso).toLocaleString("zh-CN", {hour12: false}) : "";
-const ST = { ok: "已截取", timeout: "已截取（10 分钟无下一单）", pending: "等待截取", failed: "截取失败" };
+const ST = { closed: "闭环（扫了结束码）", ok: "已截取（截到下一单）", timeout: "已截取（10 分钟无下一单）",
+             bad: "异常（校验不通过）", pending: "等待截取", failed: "截取失败", expired: "已过保留期清理" };
+const PLAYABLE = ["closed", "ok", "timeout", "bad"];
 
 async function health() {
   try {
     const h = await (await fetch("/api/health")).json();
     $("desk").textContent = h.desk_id;
     $("rec").className = h.recording ? "ok" : "bad";
-    $("rec").textContent = h.recording ? "● 录像正常" : "● 录像中断" + (h.segment_age_s != null ? `（${Math.round(h.segment_age_s / 60)} 分钟无新分段）` : "（无分段）");
+    $("rec").textContent = h.recording ? "● 录像正常" : "● 录像中断" + (h.blocked ? "（磁盘满，已暂停）" : h.segment_age_s != null ? `（${Math.round(h.segment_age_s / 60)} 分钟无新分段）` : "（无分段）");
+    const w = [];
+    if (h.disk === "full") w.push(`磁盘满：剩余 ${h.disk_free_gib} GiB，录像已暂停，请马上清理`);
+    else if (h.disk === "low" || h.disk === "warn") w.push(`磁盘剩余 ${h.disk_free_gib} GiB（${h.disk_free_pct}%）${h.disk === "low" ? "，已提前删掉最旧的录像" : ""}`);
+    if (h.alert) w.push(h.alert);
+    $("warn").style.display = w.length ? "block" : "none";
+    $("warn").className = h.disk === "full" || (h.alert && !h.recording) ? "" : "y";
+    $("warn").textContent = "⚠ " + w.join("　·　");
   } catch (e) { $("rec").className = "bad"; $("rec").textContent = "● 服务无响应"; }
 }
 
@@ -70,15 +84,17 @@ async function lookup(no) {
   $("msg").textContent = `${no}：${d.scans.length} 次扫码（${Math.round(performance.now() - t0)} ms）`;
   $("out").innerHTML = d.scans.map(s => {
     const st = s.status || "none";
-    const play = s.clip_id && (st === "ok" || st === "timeout");
+    const play = s.clip_id && PLAYABLE.includes(st);
     return `<div class="card">
       <div class="meta"><span>运单 <b>${esc(s.tracking_no)}</b></span><span>扫码 <b>${esc(hhmmss(s.scanned_at_utc))}</b></span>
         <span>打包台 <b>${esc(s.desk_id)}</b></span><span class="st ${esc(st)}">${esc(ST[st] || "未截取")}</span>
-        ${s.start_utc ? `<span>片段 ${esc(hhmmss(s.start_utc))} – ${esc(hhmmss(s.end_utc).slice(-8))}</span>` : ""}</div>
+        ${s.start_utc ? `<span>片段 ${esc(hhmmss(s.start_utc))} – ${esc(hhmmss(s.end_utc).slice(-8))}</span>` : ""}
+        ${s.end_at_utc ? `<span>结束扫码 <b>${esc(hhmmss(s.end_at_utc).slice(-8))}</b></span>` : ""}</div>
       ${s.error ? `<div class="err">${esc(s.error)}</div>` : ""}
       ${play ? `<video controls preload="metadata" src="/clip/${s.clip_id}"></video>
-        <p><a href="/clip/${s.clip_id}?dl=1"><button type="button">下载 mp4</button></a></p>` : ""}
-      ${st !== "ok" ? `<button type="button" class="sec" onclick="retry(${s.scan_id}, this)">重新截取</button>` : ""}
+        <p><button type="button" onclick="h264(${s.clip_id}, this)">下载 H.264（给天猫）</button>
+           <a href="/clip/${s.clip_id}?dl=1"><button type="button" class="sec">下载原片（HEVC）</button></a></p>` : ""}
+      ${st !== "ok" && st !== "closed" ? `<button type="button" class="sec" onclick="retry(${s.scan_id}, this)">重新截取</button>` : ""}
     </div>`;
   }).join("");
 }
@@ -88,6 +104,34 @@ async function retry(scanId, btn) {
   const d = await (await fetch("/api/retry/" + scanId, { method: "POST" })).json();
   if (d.status === "not_due") alert("还没到截取时间：下一单扫码后约 20 秒、或扫码 10 分钟后才能截。");
   lookup($("no").value);
+}
+
+// 下载时转 H.264（1080p），转好缓存，第二次直接下
+async function h264(clipId, btn) {
+  const label = btn.textContent;
+  btn.disabled = true;
+  let d = await (await fetch("/api/h264/" + clipId, { method: "POST" })).json();
+  const t0 = Date.now();
+  while (d.state === "converting") {
+    btn.textContent = `转码中… ${Math.round((Date.now() - t0) / 1000)} 秒`;
+    await new Promise(r => setTimeout(r, 1500));
+    d = await (await fetch("/api/h264/" + clipId)).json();
+  }
+  btn.disabled = false; btn.textContent = label;
+  if (d.state === "ready") location.href = `/clip/${clipId}?h264=1&dl=1`;
+  else alert("转 H.264 失败：" + (d.error || d.state) + "\n可以先下载原片，截图发给 Anna。");
+}
+
+async function stats() {
+  const rows = await (await fetch("/api/stats?days=14")).json();
+  const n = (r, k) => r[k] || 0;
+  $("stats").innerHTML = `<tr><th>日期</th><th>台</th><th class="num">单数</th><th class="num">闭环</th><th class="num">截到下一单</th>
+    <th class="num">超时</th><th class="num">异常</th><th class="num">失败</th><th class="num">待截</th><th class="num">重复</th></tr>` +
+    (rows.length ? rows.map(r => `<tr><td>${esc(r.day)}</td><td>${esc(r.desk_id)}</td><td class="num">${r.total}</td>
+      <td class="num">${n(r, "closed")}</td><td class="num">${n(r, "ok")}</td><td class="num">${n(r, "timeout")}</td>
+      <td class="num ${n(r, "bad") ? "red" : ""}">${n(r, "bad")}</td><td class="num ${n(r, "failed") ? "red" : ""}">${n(r, "failed")}</td>
+      <td class="num">${n(r, "pending")}</td><td class="num">${r.repeat}</td></tr>`).join("")
+      : `<tr><td colspan="10">近 14 天没有扫码</td></tr>`);
 }
 
 async function recent() {
@@ -100,7 +144,7 @@ async function recent() {
 
 $("f").addEventListener("submit", e => { e.preventDefault(); lookup($("no").value); });
 const q = new URLSearchParams(location.search).get("no"); if (q) lookup(q);
-health(); recent(); setInterval(health, 10000); setInterval(recent, 15000);
+health(); recent(); stats(); setInterval(health, 10000); setInterval(recent, 15000); setInterval(stats, 60000);
 </script>
 </body>
 </html>

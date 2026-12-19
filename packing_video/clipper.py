@@ -1,9 +1,12 @@
 """clipper：按扫码时间从连续录像分段里截出每单的片段（PRD 5.3）。
 
-片段 = 本次扫码 − pre_s ~ 同台下一次扫码（含 PAUSE）+ post_s；
+片段 = 本次扫码 − pre_s ~ 结束扫码 + post_s（status=closed，闭环）；
+没扫结束码 → 截到同台下一次扫码（含 PAUSE）+ post_s（status=ok）；
 timeout_s 内没有下一次扫码 → 截到扫码 + timeout_s，status=timeout。
 截取用 -c copy（不重编码），关键帧 2 秒一个，开头误差 ≤ 2 秒（前面留了 10 秒余量）。
+先写 .part 再改名，写完用 `ffmpeg -i` 核时长 / 编码、试解码首尾，不对标 bad（[打包录像] C）。
 """
+import contextlib
 import os
 import re
 import subprocess
@@ -53,10 +56,12 @@ def runs_covering(segments, start, end):
 
 
 # —— 区间规则 ——
-def plan(scan_ts, next_ts, now, cfg):
-    """返回 (start, end, status)；还不到截取时间返回 None。"""
+def plan(scan_ts, next_ts, now, cfg, end_ts=None):
+    """返回 (start, end, status)；还不到截取时间返回 None。end_ts = 结束扫码时刻（有就以它为准）。"""
     start = scan_ts - cfg["pre_s"]
-    if next_ts is not None and next_ts - scan_ts <= cfg["timeout_s"]:
+    if end_ts is not None:
+        end, status = end_ts + cfg["post_s"], "closed"
+    elif next_ts is not None and next_ts - scan_ts <= cfg["timeout_s"]:
         end, status = next_ts + cfg["post_s"], "ok"
     elif next_ts is not None or now >= scan_ts + cfg["timeout_s"]:
         end, status = scan_ts + cfg["timeout_s"], "timeout"
@@ -92,12 +97,61 @@ def _codec(cfg, path):
     return m.group(1) if m else ""
 
 
+def _decode(cfg, path, head=True, secs=2.0):
+    """试解码开头 / 结尾 secs 秒，返回 (解出的帧数, 错误输出)。"""
+    pos = ["-t", str(secs)] if head else ["-sseof", f"-{secs}"]
+    cmd = [cfg["ffmpeg"], "-hide_banner", "-v", "error", "-stats"]
+    cmd += (pos if not head else []) + ["-i", path] + (pos if head else []) + ["-map", "0:v:0", "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WIN)
+    frames = re.findall(r"frame=\s*(\d+)", r.stderr)
+    n = int(frames[-1]) if frames and r.returncode == 0 else 0
+    errs = [ln for ln in r.stderr.replace("\r", "\n").splitlines() if ln.strip() and not ln.lstrip().startswith("frame=")]
+    return n, "；".join(errs)[-300:]
+
+
+def verify(cfg, path, want_s, pieces=1, codec=None):
+    """片段校验：时长、编码、首尾能否解码。返回 (是否通过, 说明)。
+
+    -c copy 从关键帧前开始，每截一处最多多一个 GOP，所以时长只要求 want−2 ~ want+pieces×GOP+2 秒。
+    """
+    problems = []
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return False, "片段文件为空"
+    dur = probe_duration(cfg, path)
+    gop_s = cfg["gop"] / max(1, cfg["framerate"])
+    if not (want_s - 2 <= dur <= want_s + pieces * gop_s + 2):
+        problems.append(f"时长 {dur:.1f} 秒，应约 {want_s:.0f} 秒")
+    got = _codec(cfg, path)
+    if not got or (codec and got != codec):
+        problems.append(f"编码 {got or '读不出'}" + (f"，应为 {codec}" if codec else ""))
+    warn = []
+    for head in (True, False):
+        n, err = _decode(cfg, path, head)
+        if n == 0:
+            problems.append(("开头" if head else "结尾") + "解不出画面" + (f"（{err}）" if err else ""))
+        elif err:
+            warn.append(("开头" if head else "结尾") + f"解码有警告：{err}")
+    if problems:
+        return False, "校验不通过：" + "；".join(problems)
+    return True, "；".join(warn) or None
+
+
 def _concat_list(paths, tmpdir):
     lst = os.path.join(tmpdir, f"list_{os.getpid()}_{time.monotonic_ns()}.txt")
     with open(lst, "w", encoding="utf-8") as f:
         for p in paths:
             f.write("file '" + os.path.abspath(p).replace("\\", "/").replace("'", r"'\''") + "'\n")
     return lst
+
+
+@contextlib.contextmanager
+def _cleanup(path):
+    """出错时删掉没写完的 .part。"""
+    try:
+        yield
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def cut(cfg, segments, start, end, out_path):
@@ -110,11 +164,13 @@ def cut(cfg, segments, start, end, out_path):
     if not runs:
         raise RuntimeError("该时段没有录像分段（录像未运行或分段已清理）")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    tag = ["-tag:v", "hvc1"] if _codec(cfg, runs[0][0][2]) == "hevc" else []
-    final = tag + ["-movflags", "+faststart", out_path]
+    src_codec = _codec(cfg, runs[0][0][2])
+    tag = ["-tag:v", "hvc1"] if src_codec == "hevc" else []
+    part = out_path + ".part"               # 先写 .part，写完再改名：查询页不会拿到半截文件
+    final = tag + ["-movflags", "+faststart", "-f", "mp4", part]
     ff = [cfg["ffmpeg"], "-hide_banner", "-loglevel", "error", "-y"]
     covered = 0.0
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, _cleanup(part):
         jobs = []
         for seg in (seg for run in runs for seg in run):
             s0, e0 = max(start, seg[0]), min(end, seg[1])
@@ -132,12 +188,36 @@ def cut(cfg, segments, start, end, out_path):
                 _run(cmd + [pieces[-1]])
         if pieces:
             _run(ff + ["-f", "concat", "-safe", "0", "-i", _concat_list(pieces, tmp), "-c", "copy"] + final)
+        os.replace(part, out_path)
     note = None
     if len(runs) > 1:
         note = f"录像有 {len(runs) - 1} 处中断，片段由 {len(runs)} 段拼成（画面水印为准）"
     elif covered < (end - start) - GAP_TOL:
         note = f"该时段只有 {covered:.0f}/{end - start:.0f} 秒录像"
-    return covered, note
+    return covered, note, max(1, len(jobs)), src_codec
+
+
+def h264_path(clip_path_):
+    return os.path.splitext(clip_path_)[0] + ".h264.mp4"
+
+
+def to_h264(cfg, src, dst=None):
+    """给天猫的 H.264 MP4：高于 h264_height 的缩到该高度，不放大；先写 .part 再改名，写完校验。"""
+    dst = dst or h264_path(src)
+    part = dst + ".part"
+    h = int(cfg["h264_height"])
+    enc = [cfg["h264_encoder"]]
+    if cfg["h264_encoder"] == "libx264":
+        enc += ["-preset", "veryfast", "-crf", str(cfg["h264_crf"])]
+    with _cleanup(part):
+        _run([cfg["ffmpeg"], "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-map", "0:v:0", "-an",
+              "-vf", f"scale=-2:'min({h},ih)'", "-c:v"] + enc +
+             ["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", part])
+        ok, note = verify(cfg, part, probe_duration(cfg, src), codec="h264")
+        if not ok:
+            raise RuntimeError("H.264 " + note)
+        os.replace(part, dst)
+    return dst
 
 
 def clip_path(cfg, tracking_no, scan_ts, scan_id):
@@ -153,7 +233,8 @@ def process_scan(st, cfg, scan, now, segments=None, force=False):
     """尝试给一次扫码出片段。返回新状态（None = 还没到时间）。"""
     ts = S.parse_utc(scan["scanned_at_utc"])
     nxt = st.next_scan(scan)
-    p = plan(ts, S.parse_utc(nxt["scanned_at_utc"]) if nxt else None, now, cfg)
+    end_ts = S.parse_utc(scan["end_at_utc"]) if scan.get("end_at_utc") else None
+    p = plan(ts, S.parse_utc(nxt["scanned_at_utc"]) if nxt else None, now, cfg, end_ts)
     if p is None:
         return None
     start, end, status = p
@@ -162,7 +243,7 @@ def process_scan(st, cfg, scan, now, segments=None, force=False):
     old = st.clip_for_scan(scan["id"])
     out = old["file_path"] if old and old.get("file_path") else clip_path(cfg, scan["tracking_no"], ts, scan["id"])
     try:
-        covered, note = cut(cfg, segments, start, end, out)
+        covered, note, pieces, src_codec = cut(cfg, segments, start, end, out)
     except Exception as e:  # noqa: BLE001 — 截取失败只记错，不影响分段
         if not force and now < end + cfg["stale_s"]:
             st.upsert_clip(scan, start, end, "pending", None, f"等待重试：{e}")
@@ -174,6 +255,12 @@ def process_scan(st, cfg, scan, now, segments=None, force=False):
             and (not segments or segments[-1][1] < end):
         st.upsert_clip(scan, start, end, "pending", out, "等待录像写入")
         return "pending"
+    if os.path.exists(h264_path(out)):     # 重截了 → 旧的 H.264 缓存作废
+        os.remove(h264_path(out))
+    ok, vnote = verify(cfg, out, covered, pieces, src_codec)
+    if not ok:
+        status = "bad"
+    note = "；".join(x for x in (vnote, note) if x) or None
     st.upsert_clip(scan, start, end, status, out, note)
     return status
 

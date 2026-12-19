@@ -487,7 +487,25 @@ const PV = location.protocol.startsWith("http");
 const PVQ = "pv_queue";
 let pvQueue = []; try { pvQueue = JSON.parse(localStorage.getItem(PVQ) || "[]"); } catch(e) {}
 let pvRec;                 // undefined=还没问过 / true=录像正常 / false=录像中断 / null=服务无响应
+let pvInfo = {};           // /api/health 的磁盘 / 告警字段（[打包录像] C）
 let pvSending = false;
+// 结束扫码（[打包录像] C ③），规则与服务端 store.add_scan 一致：同台上一次扫的就是这个号 → 再扫 = 这单结束（闭环）；
+// 5 秒内重扫 = 误扫忽略；中间扫过别的号 / PAUSE、或开始已超过 30 分钟 → 新一段。本页先判，扫码员立刻看到结果。
+const PVL = "pv_last", PV_FAST_MS = 5000, PV_CLOSED_MAX_MS = 1800000;
+let pvLast = null; try { pvLast = JSON.parse(localStorage.getItem(PVL) || "null"); } catch(e) {}
+function pvKind(code) {
+  if (!PV) return "start";
+  const now = Date.now();
+  if (code !== "PAUSE" && pvLast && pvLast.code === code) {
+    if (now - (pvLast.endAt || pvLast.at) < PV_FAST_MS) return "fast";
+    if (!pvLast.endAt && now - pvLast.at <= PV_CLOSED_MAX_MS) {
+      pvLast.endAt = now; try { localStorage.setItem(PVL, JSON.stringify(pvLast)); } catch(e) {}
+      return "end";
+    }
+  }
+  pvLast = { code, at: now }; try { localStorage.setItem(PVL, JSON.stringify(pvLast)); } catch(e) {}
+  return "start";
+}
 function pvSave() { try { localStorage.setItem(PVQ, JSON.stringify(pvQueue)); } catch(e) {} }
 function pvNotify(code) {
   if (!PV) return;
@@ -508,17 +526,23 @@ async function pvFlush() {
 function pvRender() {
   if (!PV) return;
   const el = $("pvst"); el.hidden = false;
-  const q = pvQueue.length ? ` · 待发 ${pvQueue.length}` : "";
-  if (pvRec === true) { el.className = "ok"; el.textContent = "● 录像正常" + q; }
+  let q = pvQueue.length ? ` · 待发 ${pvQueue.length}` : "";
+  if (pvInfo.disk === "full") q += ` · ⚠ 磁盘满（剩 ${pvInfo.disk_free_gib} GiB），录像已暂停`;
+  else if (pvInfo.disk === "warn" || pvInfo.disk === "low") q += ` · ⚠ 磁盘剩 ${pvInfo.disk_free_gib} GiB`;
+  if (pvInfo.alert) q += " · ⚠ " + pvInfo.alert;
+  if (pvRec === true && (pvInfo.alert || pvInfo.disk === "warn" || pvInfo.disk === "low")) { el.className = "bad"; el.textContent = "● 录像正常" + q; }
+  else if (pvRec === true) { el.className = "ok"; el.textContent = "● 录像正常" + q; }
   else if (pvRec === false) { el.className = "bad"; el.textContent = "● 录像中断" + q; }
   else if (pvRec === null) { el.className = "bad"; el.textContent = "● 录像服务无响应" + q; }
   else { el.className = ""; el.textContent = "录像…" + q; }
 }
 async function pvHealth() {
   let now;
-  try { now = !!(await (await fetch("/api/health", { cache: "no-store" })).json()).recording; } catch(e) { now = null; }
+  try { pvInfo = await (await fetch("/api/health", { cache: "no-store" })).json(); now = !!pvInfo.recording; } catch(e) { now = null; pvInfo = {}; }
   if (pvRec !== undefined && pvRec === true && now !== true) {     // 正常 → 中断：红屏 + 报警一次，顶栏常驻红标
-    setState("bad", "录像中断", "", now === null ? "录像服务没有响应（程序没开 / 已退出）" : "摄像头没有在录（USB 松了 / 被别的程序占用）",
+    setState("bad", "录像中断", "", now === null ? "录像服务没有响应（程序没开 / 已退出）"
+      : pvInfo.blocked ? "磁盘满了，录像已暂停（删掉最旧的录像后仍不够）"
+      : "摄像头没有在录（USB 松了 / 被别的程序占用 / 画面卡住正在重启）",
       "扫码照常记录有货，但这段时间<b>没有录像证据</b>：先别打包，通知 Anna");
     beepBad();
   }
@@ -533,11 +557,22 @@ function handleScan(raw) {
   if (!code) return;
   unlockAudio();
   if (code === "PAUSE") {                       // 暂停码：结束当前录像片段；不进有货、不计分批清点
-    pvNotify(code);
+    pvKind(code); pvNotify(code);
     setState("idle", "暂停", "", PV ? "上一单的录像片段已结束。回来后直接扫下一单" : "本页没有连录像服务，暂停码不起作用", "");
     beepCP(); pushRecent("暂停", false); return;
   }
-  if (isLP(code)) pvNotify(code);               // 录像：不看白名单，只要是 LP 就记（重复的由服务按 60 秒去重）
+  if (isLP(code)) {                             // 录像：不看白名单，只要是 LP 就记
+    const k = pvKind(code);                     // 只在录像服务托管时有 end / fast；直接双击打开恒为 start，行为不变
+    if (k === "fast") {
+      setState("idle", "已忽略", "", "同号扫码过快（5 秒内），已忽略。这单打完再扫一次 = 结束", code);
+      pushRecent("忽略", false); return;
+    }
+    pvNotify(code);
+    if (k === "end") {
+      setState("ok", "结束", "", "这单录像已闭环（扫了结束码）。接着扫下一单", code);
+      beepOK(); pushRecent("结束", false); return;
+    }
+  }
   if (whitelist.size === 0) {
     setState("bad", "未载入清单", "", "请先「载入扫码清单」再扫码", "");
     beepBad(); return;

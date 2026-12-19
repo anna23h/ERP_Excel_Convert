@@ -1,5 +1,8 @@
 """recorder：ffmpeg 连续录像，按 segment_time 分段写 mkv（PRD 5.1），退出后自动重启。
 
+画面冻结（ffmpeg 还活着、分段却 freeze_s 秒不变大：取帧卡住 / 摄像头掉线）→ 杀掉重启（[打包录像] C ③）。
+磁盘腾不出空间时 janitor 调 block() 暂停录像，空间回来 unblock() 再录。
+
 dshow 采集 → drawtext 叠「台号 + 本地时间」水印 → 硬件 HEVC → segment mkv。
 参数用列表传给 subprocess（不经 shell），所以只需 ffmpeg 滤镜层的转义，不需要 .bat 的 %% 转义。
 """
@@ -111,8 +114,48 @@ def build_cmd(cfg, encoder, source=None):
              "-strftime", "1", "-reset_timestamps", "1", "-segment_format", "matroska", pattern])
 
 
+def write_alert(cfg, msg, log=print):
+    """告警：打到控制台 + 追加 logs/alerts.log。"""
+    line = f"{datetime.now().isoformat(timespec='seconds')} [{cfg['desk_id']}] {msg}"
+    log("⚠ " + line)
+    try:
+        with open(os.path.join(cfg["logs_dir"], "alerts.log"), "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def newest_segment_sig(cfg):
+    """本台最新分段的 (文件名, 大小)；没有分段返回 None。文件名带时间，按名排序即按时间。"""
+    try:
+        names = sorted(n for n in os.listdir(cfg["segments_dir"])
+                       if n.upper().startswith(cfg["desk_id"].upper() + "_") and n.lower().endswith(".mkv"))
+    except OSError:
+        return None
+    if not names:
+        return None
+    try:
+        return names[-1], os.path.getsize(os.path.join(cfg["segments_dir"], names[-1]))
+    except OSError:
+        return None
+
+
+class FreezeWatch:
+    """喂 (时刻, 最新分段签名)；签名 freeze_s 秒没变（含一直没有分段）→ frozen。"""
+
+    def __init__(self, freeze_s, started):
+        self.freeze_s = freeze_s
+        self.sig, self.changed = None, started
+
+    def feed(self, now, sig):
+        if sig != self.sig:
+            self.sig, self.changed = sig, now
+            return False
+        return now - self.changed > self.freeze_s
+
+
 class Recorder:
-    """守护 ffmpeg：退出后 restart_delay_s 秒重启，每次退出写告警日志。"""
+    """守护 ffmpeg：退出后 restart_delay_s 秒重启；画面冻结杀掉重启；每次都写告警日志。"""
 
     def __init__(self, cfg, log=print, source=None):
         self.cfg, self.log, self.source = cfg, log, source
@@ -120,21 +163,49 @@ class Recorder:
         self.encoder = None
         self.restarts = 0
         self.last_error = None
+        self.last_alert = None       # (epoch, 文字)：给扫码页 / 查询页顶栏
+        self.blocked = None          # 非 None = 暂停录像的原因（磁盘腾不出空间）
         self._stop = threading.Event()
 
     def alert(self, msg):
-        line = f"{datetime.now().isoformat(timespec='seconds')} [{self.cfg['desk_id']}] {msg}"
-        self.log("⚠ " + line)
-        try:
-            with open(os.path.join(self.cfg["logs_dir"], "alerts.log"), "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except OSError:
-            pass
+        self.last_alert = (time.time(), msg)
+        write_alert(self.cfg, msg, self.log)
+
+    def block(self, reason):
+        """暂停录像（不重启），直到 unblock()。"""
+        if self.blocked is None:
+            self.alert("暂停录像：" + reason)
+        self.blocked = reason
+        p = self.proc
+        if p and p.poll() is None:
+            p.terminate()
+
+    def unblock(self):
+        if self.blocked is not None:
+            self.blocked = None
+            self.alert("磁盘空间恢复，继续录像")
+
+    def _wait(self, proc, started):
+        """等 ffmpeg 退出；中途发现画面冻结就杀掉。返回 (退出码, 是否冻结)。"""
+        watch = FreezeWatch(self.cfg["freeze_s"], started)
+        step = max(1.0, min(5.0, self.cfg["freeze_s"] / 6))
+        while True:
+            try:
+                return proc.wait(step), False
+            except subprocess.TimeoutExpired:
+                pass
+            if self.blocked is None and watch.feed(time.time(), newest_segment_sig(self.cfg)):
+                proc.kill()
+                return proc.wait(), True
 
     def run(self):
         self.encoder = self.encoder or probe_encoder(self.cfg, self.log)
         errlog = os.path.join(self.cfg["logs_dir"], "ffmpeg.log")
         while not self._stop.is_set():
+            if self.blocked is not None:
+                self.last_error = self.blocked
+                self._stop.wait(10)
+                continue
             cmd = build_cmd(self.cfg, self.encoder, self.source)
             started = time.time()
             with open(errlog, "a", encoding="utf-8") as ef:
@@ -143,11 +214,14 @@ class Recorder:
                 self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=ef,
                                              creationflags=NO_WIN)
                 _kill_with_parent(self.proc)
-                code = self.proc.wait()
-            if self._stop.is_set():
-                break
+                code, frozen = self._wait(self.proc, started)
+            if self._stop.is_set() or self.blocked is not None:
+                continue
             self.restarts += 1
-            self.last_error = f"ffmpeg 退出码 {code}，运行 {time.time() - started:.0f} 秒（详见 logs/ffmpeg.log）"
+            if frozen:
+                self.last_error = f"画面冻结：录像分段 {self.cfg['freeze_s']} 秒没有变大（取帧卡住 / 摄像头掉线），已强制结束"
+            else:
+                self.last_error = f"ffmpeg 退出码 {code}，运行 {time.time() - started:.0f} 秒（详见 logs/ffmpeg.log）"
             self.alert("录像中断：" + self.last_error + f"；{self.cfg['restart_delay_s']} 秒后重启")
             self._stop.wait(self.cfg["restart_delay_s"])
 

@@ -31,24 +31,77 @@ def cfg_for(tmp_path, **kw):
 
 
 # —— store ——
-def test_add_scan_dedups_same_desk_within_60s(tmp_path):
+def test_add_scan_end_scan_fast_and_new_segment(tmp_path):
     st = S.Store(str(tmp_path / "t.db"))
-    a, dup_a = st.add_scan("lp001", T0, "DESK1", 60)
-    b, dup_b = st.add_scan("LP001", T0 + 30, "DESK1", 60)
-    c, dup_c = st.add_scan("LP001", T0 + 90, "DESK1", 60)       # 60 秒后再扫 → 新一次（切新片段）
-    d, dup_d = st.add_scan("LP001", T0 + 95, "DESK2", 60)       # 别的台不去重
-    assert (dup_a, dup_b, dup_c, dup_d) == (False, True, False, False)
-    assert a == b and len({a, c, d}) == 3
-    assert [r["scan_id"] for r in st.lookup("lp001")] == [d, c, a]
+    a, k1 = st.add_scan("lp001", T0, "DESK1")
+    _, k2 = st.add_scan("LP001", T0 + 3, "DESK1")             # 5 秒内重扫 = 误扫忽略
+    e, k3 = st.add_scan("LP001", T0 + 90, "DESK1")            # 中间没扫别的 → 结束扫码
+    _, k4 = st.add_scan("LP001", T0 + 92, "DESK1")            # 刚扫完结束码又扫 → 忽略
+    c, k5 = st.add_scan("LP001", T0 + 120, "DESK1")           # 已结束、5 秒后再扫 → 新一段
+    d, k6 = st.add_scan("LP001", T0 + 95, "DESK2")            # 别的台各管各
+    assert (k1, k2, k3, k4, k5, k6) == ("start", "fast", "end", "fast", "start", "start")
+    assert e == a and len({a, c, d}) == 3
+    assert S.parse_utc(st.get_scan(a)["end_at_utc"]) == pytest.approx(T0 + 90, abs=0.01)
+    assert [r["scan_id"] for r in st.lookup("lp001")] == [c, d, a]
+
+
+def test_add_scan_other_code_between_or_too_late_is_new_segment(tmp_path):
+    st = S.Store(str(tmp_path / "t.db"))
+    a, _ = st.add_scan("LP001", T0, "DESK1")
+    st.add_scan("LP002", T0 + 30, "DESK1")
+    b, k = st.add_scan("LP001", T0 + 60, "DESK1")             # 中间扫过别的号 → 新一段
+    assert k == "start" and b != a and st.get_scan(a)["end_at_utc"] is None
+    _, k = st.add_scan("LP001", T0 + 60 + 1801, "DESK1")      # 30 分钟后才再扫 → 新一段
+    assert k == "start"
+    st.add_scan("LP003", T0 + 5000, "DESK1")
+    st.add_scan("PAUSE", T0 + 5010, "DESK1")
+    assert st.add_scan("LP003", T0 + 5020, "DESK1")[1] == "start"   # 中间扫过 PAUSE → 新一段
+
+
+def test_end_scan_after_timeout_clip_requeues(tmp_path):
+    st = S.Store(str(tmp_path / "t.db"))
+    a, _ = st.add_scan("LP001", T0, "DESK1")
+    st.upsert_clip(st.get_scan(a), T0 - 10, T0 + 600, "timeout", "x.mp4")
+    assert st.add_scan("LP001", T0 + 700, "DESK1")[1] == "end"
+    assert st.clip_for_scan(a)["status"] == "pending"
+
+
+def test_old_db_gets_end_column(tmp_path):
+    import sqlite3
+    db = str(tmp_path / "old.db")
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE scans (id INTEGER PRIMARY KEY, tracking_no TEXT NOT NULL, scanned_at_utc TEXT NOT NULL, "
+                "scanned_at_local TEXT NOT NULL, desk_id TEXT NOT NULL, weight_g INTEGER, operator TEXT)")
+    con.commit()
+    con.close()
+    st = S.Store(db)
+    a, _ = st.add_scan("LP001", T0, "DESK1")
+    assert st.add_scan("LP001", T0 + 60, "DESK1")[1] == "end"
+
+
+def test_stats_per_day_and_desk(tmp_path):
+    st = S.Store(str(tmp_path / "t.db"))
+    a, _ = st.add_scan("LP001", T0, "DESK1")
+    b, _ = st.add_scan("LP002", T0 + 100, "DESK1")
+    c, _ = st.add_scan("LP001", T0 + 200, "DESK1")            # 当天同号第二段 → 重复
+    st.add_scan("PAUSE", T0 + 300, "DESK1")
+    st.add_scan("LP009", T0 + 50, "DESK2")
+    for sid, status in ((a, "closed"), (b, "bad"), (c, "timeout")):
+        st.upsert_clip(st.get_scan(sid), T0, T0 + 1, status, "x")
+    rows = {r["desk_id"]: r for r in st.stats("2026-12-14")}
+    assert rows["DESK1"] == {"day": "2026-12-14", "desk_id": "DESK1", "total": 3, "repeat": 1,
+                             "closed": 1, "bad": 1, "timeout": 1}
+    assert rows["DESK2"]["pending"] == 1 and rows["DESK2"]["total"] == 1
+    assert st.stats("2026-12-15") == []
 
 
 def test_pause_is_never_deduped_and_ends_previous(tmp_path):
     st = S.Store(str(tmp_path / "t.db"))
-    a, _ = st.add_scan("LP001", T0, "DESK1", 60)
-    st.add_scan("PAUSE", T0 + 5, "DESK1", 60)
-    _, dup = st.add_scan("PAUSE", T0 + 6, "DESK1", 60)
-    st.add_scan("LP002", T0 + 3, "DESK2", 60)
-    assert dup is False
+    a, _ = st.add_scan("LP001", T0, "DESK1")
+    st.add_scan("PAUSE", T0 + 5, "DESK1")
+    _, kind = st.add_scan("PAUSE", T0 + 6, "DESK1")
+    st.add_scan("LP002", T0 + 3, "DESK2")
+    assert kind == "start"
     nxt = st.next_scan(st.get_scan(a))
     assert nxt["tracking_no"] == "PAUSE" and S.parse_utc(nxt["scanned_at_utc"]) == pytest.approx(T0 + 5, abs=0.01)
     assert [s["tracking_no"] for s in st.scans_without_clip()] == ["LP001", "LP002"]   # PAUSE 不出片段
@@ -61,6 +114,12 @@ CFG = {"pre_s": 10, "post_s": 5, "timeout_s": 600, "clip_delay_s": 20}
 def test_plan_next_scan_defines_end():
     assert C.plan(T0, T0 + 100, T0 + 125, CFG) == (T0 - 10, T0 + 105, "ok")
     assert C.plan(T0, T0 + 100, T0 + 124, CFG) is None          # 结束点 +20 秒前不截
+
+
+def test_plan_end_scan_wins_over_next_and_timeout():
+    assert C.plan(T0, T0 + 100, T0 + 125, CFG, end_ts=T0 + 60) == (T0 - 10, T0 + 65, "closed")
+    assert C.plan(T0, None, T0 + 84, CFG, end_ts=T0 + 60) is None
+    assert C.plan(T0, None, T0 + 2000, CFG, end_ts=T0 + 900) == (T0 - 10, T0 + 905, "closed")   # 打包超过 10 分钟也以结束码为准
 
 
 def test_plan_timeout_without_next_or_next_too_late():
@@ -118,8 +177,8 @@ def test_clip_spans_segments_and_marks_timeout(tmp_path):
     cfg = cfg_for(tmp_path, pre_s=3, post_s=2, timeout_s=8, gop=15)
     make_segments(cfg, "DESK1", [T0, T0 + 10, T0 + 20])
     st = S.Store(cfg["db_path"])
-    a, _ = st.add_scan("LP0001", T0 + 6, "DESK1", 60)      # 下一次在 +12 → 片段 3 ~ 14，跨两段
-    b, _ = st.add_scan("LP0002", T0 + 12, "DESK1", 60)     # 之后没有扫码 → timeout：9 ~ 20
+    a, _ = st.add_scan("LP0001", T0 + 6, "DESK1")      # 下一次在 +12 → 片段 3 ~ 14，跨两段
+    b, _ = st.add_scan("LP0002", T0 + 12, "DESK1")     # 之后没有扫码 → timeout：9 ~ 20
     stats = C.run_once(st, cfg, now=T0 + 3600)
     assert stats == {"ok": 1, "timeout": 1}
     ca, cb = st.clip_for_scan(a), st.clip_for_scan(b)
@@ -135,10 +194,10 @@ def test_clip_across_recording_gap_and_missing_video(tmp_path):
     cfg = cfg_for(tmp_path, pre_s=2, post_s=2, timeout_s=60, gop=15)
     make_segments(cfg, "DESK1", [T0, T0 + 30])                # 10–30 秒没有录像
     st = S.Store(cfg["db_path"])
-    a, _ = st.add_scan("LP0001", T0 + 5, "DESK1", 60)
-    st.add_scan("LP0002", T0 + 33, "DESK1", 60)
-    c, _ = st.add_scan("LP0003", T0 + 500, "DESK1", 60)      # 完全没录像
-    st.add_scan("PAUSE", T0 + 510, "DESK1", 60)
+    a, _ = st.add_scan("LP0001", T0 + 5, "DESK1")
+    st.add_scan("LP0002", T0 + 33, "DESK1")
+    c, _ = st.add_scan("LP0003", T0 + 500, "DESK1")      # 完全没录像
+    st.add_scan("PAUSE", T0 + 510, "DESK1")
     C.run_once(st, cfg, now=T0 + 3600)
     ca, cc = st.clip_for_scan(a), st.clip_for_scan(c)
     assert ca["status"] == "ok" and "1 处中断" in ca["error"]
@@ -151,8 +210,8 @@ def test_clip_waits_while_recording_lags(tmp_path):
     cfg = cfg_for(tmp_path, pre_s=2, post_s=2, timeout_s=60, gop=15)
     make_segments(cfg, "DESK1", [T0])                         # 录像只写到 +10
     st = S.Store(cfg["db_path"])
-    a, _ = st.add_scan("LP0001", T0 + 5, "DESK1", 60)
-    st.add_scan("LP0002", T0 + 15, "DESK1", 60)               # 片段要到 +17
+    a, _ = st.add_scan("LP0001", T0 + 5, "DESK1")
+    st.add_scan("LP0002", T0 + 15, "DESK1")               # 片段要到 +17
     assert C.run_once(st, cfg, now=T0 + 40)["pending"] == 1
     assert st.clip_for_scan(a)["status"] == "pending"
     C.run_once(st, cfg, now=T0 + 3600)                        # 过了 stale_s 就按现有的收
@@ -164,7 +223,7 @@ def test_clip_waits_while_recording_lags(tmp_path):
 def live(tmp_path):
     cfg = cfg_for(tmp_path, port=0)
     app = {"cfg": cfg, "store": S.Store(cfg["db_path"]), "log": lambda m: None,
-           "stop": threading.Event(), "wake": threading.Event()}
+           "stop": threading.Event(), "wake": threading.Event(), "h264": SV.H264Jobs(cfg)}
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), SV.make_handler(app))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield app, f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -184,7 +243,8 @@ def test_api_scan_lookup_health_and_pages(live):
     _, _, b = _req(base + "/api/scan", {"tracking_no": "lp123", "at": at})
     r1 = json.loads(b)
     _, _, b = _req(base + "/api/scan", {"tracking_no": "LP123"})
-    assert r1["dup"] is False and json.loads(b)["dup"] is True
+    r2 = json.loads(b)
+    assert r1["kind"] == "start" and r2["kind"] == "fast" and r2["dup"] is True
     with pytest.raises(urllib.error.HTTPError):
         _req(base + "/api/scan", {"tracking_no": "LP 1;drop"})
     d = json.loads(_req(base + "/api/lookup?no=lp123")[2])
@@ -198,7 +258,7 @@ def test_api_scan_lookup_health_and_pages(live):
 def test_clip_range_request(live, tmp_path):
     app, base = live
     st = app["store"]
-    sid, _ = st.add_scan("LP9", T0, "DESK1", 60)
+    sid, _ = st.add_scan("LP9", T0, "DESK1")
     f = tmp_path / "x.mp4"
     f.write_bytes(bytes(range(256)) * 4)
     st.upsert_clip(st.get_scan(sid), T0 - 10, T0 + 5, "ok", str(f))
@@ -219,3 +279,195 @@ def test_second_instance_cannot_bind_same_port(tmp_path):
             SV.serve(cfg, with_recorder=False)
     finally:
         first.server_close()
+
+
+# —— [打包录像] C：结束扫码闭环 / 片段校验 / H.264 ——
+@needs_ff
+def test_end_scan_gives_closed_clip(tmp_path):
+    cfg = cfg_for(tmp_path, pre_s=2, post_s=1, timeout_s=60, gop=15)
+    make_segments(cfg, "DESK1", [T0])
+    st = S.Store(cfg["db_path"])
+    a, _ = st.add_scan("LP0001", T0 + 3, "DESK1")
+    assert st.add_scan("LP0001", T0 + 8, "DESK1")[1] == "end"   # 片段 1 ~ 9
+    assert C.run_once(st, cfg, now=T0 + 3600) == {"closed": 1}
+    about(cfg, st.clip_for_scan(a)["file_path"], 8)
+    assert not [f for f in os.listdir(os.path.dirname(st.clip_for_scan(a)["file_path"])) if f.endswith(".part")]
+
+
+@needs_ff
+def test_verify_flags_broken_and_wrong_length(tmp_path):
+    cfg = cfg_for(tmp_path, gop=15)
+    make_segments(cfg, "DESK1", [T0])
+    seg = C.list_segments(cfg["segments_dir"], "DESK1")[0][2]
+    assert C.verify(cfg, seg, 10, codec="h264")[0] is True
+    ok, note = C.verify(cfg, seg, 30)
+    assert not ok and "时长" in note
+    ok, note = C.verify(cfg, seg, 10, codec="hevc")
+    assert not ok and "编码 h264" in note
+    junk = tmp_path / "junk.mp4"
+    junk.write_bytes(b"\0" * 4096)
+    ok, note = C.verify(cfg, str(junk), 10)
+    assert not ok and "解不出画面" in note
+
+
+@needs_ff
+def test_bad_clip_is_marked_bad(tmp_path, monkeypatch):
+    cfg = cfg_for(tmp_path, pre_s=2, post_s=1, timeout_s=60, gop=15)
+    make_segments(cfg, "DESK1", [T0])
+    st = S.Store(cfg["db_path"])
+    a, _ = st.add_scan("LP0001", T0 + 3, "DESK1")
+    st.add_scan("LP0002", T0 + 6, "DESK1")
+    monkeypatch.setattr(C, "probe_duration", lambda cfg, p: 0.5)      # 模拟写坏：时长对不上
+    C.run_once(st, cfg, now=T0 + 3600)
+    c = st.clip_for_scan(a)
+    assert c["status"] == "bad" and "校验不通过" in c["error"] and os.path.exists(c["file_path"])
+
+
+@needs_ff
+def test_to_h264_scales_down_only(tmp_path):
+    cfg = cfg_for(tmp_path, gop=15, h264_height=120)
+    make_segments(cfg, "DESK1", [T0], length=3)
+    seg = C.list_segments(cfg["segments_dir"], "DESK1")[0][2]
+    out = C.to_h264(cfg, seg, str(tmp_path / "a.h264.mp4"))
+    assert ", 160x120" in C._info(cfg, out) and C._codec(cfg, out) == "h264"
+    out = C.to_h264(dict(cfg, h264_height=1080), seg, str(tmp_path / "b.h264.mp4"))
+    assert ", 320x240" in C._info(cfg, out)                         # 不放大
+
+
+@needs_ff
+def test_api_h264_convert_then_download(live, tmp_path):
+    app, base = live
+    cfg, st = app["cfg"], app["store"]
+    make_segments(cfg, "DESK1", [T0], length=3)
+    clip = tmp_path / "LP7.mp4"
+    shutil.copy(C.list_segments(cfg["segments_dir"], "DESK1")[0][2], clip)
+    sid, _ = st.add_scan("LP7", T0, "DESK1")
+    st.upsert_clip(st.get_scan(sid), T0, T0 + 3, "ok", str(clip))
+    cid = st.clip_for_scan(sid)["id"]
+    assert json.loads(_req(f"{base}/api/h264/{cid}")[2])["state"] == "none"
+    with pytest.raises(urllib.error.HTTPError):
+        _req(f"{base}/clip/{cid}?h264=1&dl=1")
+    assert json.loads(_req(f"{base}/api/h264/{cid}", {})[2])["state"] in ("converting", "ready")
+    for _ in range(100):
+        if json.loads(_req(f"{base}/api/h264/{cid}")[2])["state"] == "ready":
+            break
+        time.sleep(0.1)
+    code, h, body = _req(f"{base}/clip/{cid}?h264=1&dl=1")
+    assert code == 200 and "LP7_H264.mp4" in h["Content-Disposition"] and len(body) > 1000
+    assert [r["action"] for r in st.q("SELECT action FROM access_log")] == ["download_h264"]
+
+
+def test_api_stats(live):
+    app, base = live
+    _req(base + "/api/scan", {"tracking_no": "LP1"})
+    rows = json.loads(_req(base + "/api/stats?days=1")[2])
+    assert rows[0]["total"] == 1 and rows[0]["pending"] == 1
+
+
+# —— [打包录像] C：画面冻结 ——
+def test_freeze_watch():
+    w = R.FreezeWatch(30, started=0)
+    assert w.feed(1, None) is False                 # 刚开，还没分段
+    assert w.feed(30, None) is False
+    assert w.feed(31, None) is True                 # 开了 30 秒还一直没有分段
+    w = R.FreezeWatch(30, started=0)
+    assert [w.feed(t, ("a", n)) for t, n in ((5, 1), (20, 2), (45, 2), (51, 2))] == [False, False, False, True]
+    assert w.feed(52, ("b", 0)) is False            # 切到新分段 = 有进展
+
+
+def test_recorder_kills_frozen_process(tmp_path):
+    cfg = cfg_for(tmp_path, freeze_s=1)
+    rec = R.Recorder(cfg, log=lambda m: None)
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    t = time.time()
+    code, frozen = rec._wait(p, time.time())
+    assert frozen and p.poll() is not None and time.time() - t < 10
+
+
+# —— [打包录像] C：清理与磁盘 ——
+def _touch(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"x")
+
+
+class FakeRec:
+    def __init__(self):
+        self.blocked, self.alerts = None, []
+
+    def alert(self, m):
+        self.alerts.append(m)
+
+    def block(self, reason):
+        self.blocked = reason
+
+    def unblock(self):
+        self.blocked = None
+
+
+def test_janitor_purges_by_retention(tmp_path):
+    from packing_video import janitor as J
+    cfg = cfg_for(tmp_path)
+    st = S.Store(cfg["db_path"])
+    now = datetime(2026, 12, 19, 12, 0).timestamp()
+    old_seg = os.path.join(cfg["segments_dir"], "DESK1_20261204_110000.mkv")   # 15 天前
+    new_seg = os.path.join(cfg["segments_dir"], "DESK1_20261206_130000.mkv")   # 13 天前
+    old_clip = os.path.join(cfg["clips_dir"], "20260620", "LP1.mp4")           # 182 天前
+    new_clip = os.path.join(cfg["clips_dir"], "20260625", "LP2.mp4")
+    for p in (old_seg, new_seg, old_clip, new_clip):
+        _touch(p)
+    sid, _ = st.add_scan("LP1", now - 182 * 86400, "DESK1")
+    st.upsert_clip(st.get_scan(sid), 0, 1, "closed", old_clip)
+    assert J.purge_old(cfg, st, now) == (1, 1)
+    assert not os.path.exists(old_seg) and os.path.exists(new_seg)
+    assert not os.path.exists(old_clip) and os.path.exists(new_clip)
+    assert st.clip_for_scan(sid)["status"] == "expired"
+
+
+def test_janitor_disk_states(tmp_path, monkeypatch):
+    from packing_video import janitor as J
+    cfg = cfg_for(tmp_path, disk_min_gib=5, disk_warn_pct=15, keep_recent_s=7200)
+    st = S.Store(cfg["db_path"])
+    now = datetime(2026, 12, 19, 12, 0).timestamp()
+    segs = [os.path.join(cfg["segments_dir"], f"DESK1_20261219_{h:02d}0000.mkv") for h in (8, 9, 10, 11)]
+    cache = os.path.join(cfg["clips_dir"], "20261219", "LP1.h264.mp4")
+    for p in segs + [cache]:
+        _touch(p)
+    free = {"gib": 50.0}
+    monkeypatch.setattr(J, "disk", lambda cfg: (free["gib"] * J.GIB, free["gib"]))   # 总量 100 GiB
+    rec, jan = FakeRec(), None
+    jan = J.Janitor(cfg, st, rec, log=lambda m: None)
+    assert jan.run_once(now) == "ok"
+    free["gib"] = 10
+    assert jan.run_once(now) == "warn" and len(rec.alerts) == 1
+    assert jan.run_once(now) == "warn" and len(rec.alerts) == 1            # 不重复报
+
+    real_rm = J._rm
+
+    def rm_and_free(p):                                                    # 每删一个分段腾 3 GiB
+        ok = real_rm(p)
+        free["gib"] += 3 if p.endswith(".mkv") else 0
+        return ok
+    monkeypatch.setattr(J, "_rm", rm_and_free)
+    free["gib"] = 4
+    assert jan.run_once(now) == "low" and rec.blocked is None
+    assert not os.path.exists(cache)                                       # 先删 H.264 缓存
+    assert [os.path.exists(p) for p in segs] == [False, False, True, True]  # 4+3+3=10 ≥ 2×5 就停；最近 2 小时不删
+
+    free["gib"] = 1
+    monkeypatch.setattr(J, "_rm", lambda p: real_rm(p))                    # 删了也腾不出
+    assert jan.run_once(now) == "full" and rec.blocked
+    free["gib"] = 40
+    assert jan.run_once(now) == "ok" and rec.blocked is None
+
+
+def test_health_reports_alert_and_disk(tmp_path):
+    from packing_video import janitor as J
+    cfg = cfg_for(tmp_path)
+    rec = R.Recorder(cfg, log=lambda m: None)
+    rec.alert("录像中断：画面冻结")
+    jan = J.Janitor(cfg, S.Store(cfg["db_path"]), rec, log=lambda m: None)
+    jan.run_once()
+    h = SV.health(cfg, rec, jan=jan)
+    assert h["alert"] == "录像中断：画面冻结" and h["disk"] in ("ok", "warn", "low") and h["disk_free_gib"] > 0
+    assert SV.health(cfg, rec, now=time.time() + 400, jan=jan)["alert"] is None

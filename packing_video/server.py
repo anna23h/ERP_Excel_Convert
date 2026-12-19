@@ -8,22 +8,74 @@ import os
 import socket
 import threading
 import time
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import clipper, recorder
+from . import clipper, janitor, recorder
 from . import store as S
 
+ALERT_SHOW_S = 300      # 最近一次告警在扫码页 / 查询页顶栏挂 5 分钟
 
-def health(cfg, rec=None, now=None):
+
+def health(cfg, rec=None, now=None, jan=None):
+    now = time.time() if now is None else now
     age = recorder.latest_segment_age(cfg, now)
     ok = age is not None and age <= cfg["stale_s"]
     if rec is not None and (rec.proc is None or rec.proc.poll() is not None):
         ok = False
-    return {"recording": ok, "desk_id": cfg["desk_id"],
-            "segment_age_s": None if age is None else round(age, 1),
-            "restarts": rec.restarts if rec else None,
-            "last_error": rec.last_error if rec else None}
+    alert = None
+    if rec is not None and rec.last_alert and now - rec.last_alert[0] <= ALERT_SHOW_S:
+        alert = rec.last_alert[1]
+    out = {"recording": ok, "desk_id": cfg["desk_id"],
+           "segment_age_s": None if age is None else round(age, 1),
+           "restarts": rec.restarts if rec else None,
+           "last_error": rec.last_error if rec else None,
+           "blocked": rec.blocked if rec else None,
+           "alert": alert}
+    out.update(jan.info() if jan else {"disk": None, "disk_free_gib": None, "disk_free_pct": None})
+    return out
+
+
+class H264Jobs:
+    """下载时转 H.264（[打包录像] C ④）：一个片段同时只转一次，转好缓存在片段旁。"""
+
+    def __init__(self, cfg):
+        self.cfg, self.lock, self.jobs = cfg, threading.Lock(), {}   # clip_id → "converting" / 错误文字
+
+    def state(self, clip):
+        path = clip.get("file_path")
+        if path and os.path.exists(clipper.h264_path(path)):
+            return {"state": "ready"}
+        with self.lock:
+            j = self.jobs.get(clip["id"])
+        if j == "converting":
+            return {"state": "converting"}
+        return {"state": "failed", "error": j} if j else {"state": "none"}
+
+    def start(self, clip):
+        cur = self.state(clip)
+        if cur["state"] in ("ready", "converting"):
+            return cur
+        with self.lock:
+            if self.jobs.get(clip["id"]) == "converting":
+                return {"state": "converting"}
+            self.jobs[clip["id"]] = "converting"
+
+        def work():
+            try:
+                clipper.to_h264(self.cfg, clip["file_path"])
+                res = None
+            except Exception as e:  # noqa: BLE001
+                res = str(e)[-400:]
+            with self.lock:
+                if res:
+                    self.jobs[clip["id"]] = res
+                else:
+                    self.jobs.pop(clip["id"], None)
+
+        threading.Thread(target=work, name=f"h264-{clip['id']}", daemon=True).start()
+        return {"state": "converting"}
 
 
 def parse_client_ts(s, now):
@@ -80,7 +132,19 @@ def make_handler(app):
             if p == "/scan":
                 return self._file(cfg["scan_html"], "text/html; charset=utf-8")
             if p == "/api/health":
-                return self._send(200, health(cfg, app.get("recorder")))
+                return self._send(200, health(cfg, app.get("recorder"), jan=app.get("janitor")))
+            if p == "/api/stats":
+                try:
+                    days = max(1, min(180, int((qs.get("days") or ["14"])[0])))
+                except ValueError:
+                    days = 14
+                since = (datetime.now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+                return self._send(200, st.stats(since))
+            if p.startswith("/api/h264/"):
+                clip = self._clip_row(p)
+                if not clip:
+                    return self._send(404, {"error": "片段不存在"})
+                return self._send(200, app["h264"].state(clip))
             if p == "/api/lookup":
                 no = (qs.get("no") or [""])[0].strip().upper()
                 if not no:
@@ -96,18 +160,31 @@ def make_handler(app):
 
         do_HEAD = do_GET
 
-        def _clip(self, p, qs):
+        def _clip_row(self, p):
             try:
                 clip = st.get_clip(int(p.rsplit("/", 1)[1]))
             except ValueError:
-                clip = None
+                return None
             if not clip or not clip.get("file_path") or not os.path.exists(clip["file_path"]):
+                return None
+            return clip
+
+        def _clip(self, p, qs):
+            clip = self._clip_row(p)
+            if not clip:
                 return self._send(404, {"error": "片段不存在"})
-            path, size = clip["file_path"], os.path.getsize(clip["file_path"])
+            path = clip["file_path"]
+            h264 = "h264" in qs
+            if h264:
+                path = clipper.h264_path(path)
+                if not os.path.exists(path):
+                    return self._send(404, {"error": "H.264 还没转好"})
+            size = os.path.getsize(path)
             dl = "dl" in qs
             rng0 = self.headers.get("Range", "")
             if self.command == "GET" and (not rng0 or rng0.startswith("bytes=0-")):   # 播放器拖动产生的后续区间请求不重复记
-                st.log_access(clip["tracking_no"], "download" if dl else "view", self.client_address[0], time.time())
+                action = ("download_h264" if h264 else "download") if dl else "view"
+                st.log_access(clip["tracking_no"], action, self.client_address[0], time.time())
             start, end = 0, size - 1
             rng = self.headers.get("Range")
             if rng and rng.startswith("bytes="):
@@ -129,7 +206,9 @@ def make_handler(app):
             if rng:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             if dl:
-                name = os.path.basename(path)
+                name = os.path.basename(clip["file_path"])
+                if h264:
+                    name = os.path.splitext(name)[0] + "_H264.mp4"
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
             self.end_headers()
             if self.command == "HEAD":
@@ -157,10 +236,15 @@ def make_handler(app):
                     return self._send(400, {"error": "运单号格式不对"})
                 now = time.time()
                 ts = parse_client_ts(d.get("at"), now)
-                sid, dup = st.add_scan(code, ts, d.get("desk_id") or cfg["desk_id"], cfg["dedup_s"],
-                                       operator=d.get("operator") or None)
+                sid, kind = st.add_scan(code, ts, d.get("desk_id") or cfg["desk_id"], cfg["fast_s"],
+                                        cfg["closed_max_s"], operator=d.get("operator") or None)
                 app["wake"].set()
-                return self._send(200, {"ok": True, "scan_id": sid, "dup": dup})
+                return self._send(200, {"ok": True, "scan_id": sid, "kind": kind, "dup": kind == "fast"})
+            if p.startswith("/api/h264/"):
+                clip = self._clip_row(p)
+                if not clip:
+                    return self._send(404, {"error": "片段不存在"})
+                return self._send(200, app["h264"].start(clip))
             if p.startswith("/api/retry/"):
                 try:
                     scan = st.get_scan(int(p.rsplit("/", 1)[1]))
@@ -208,6 +292,16 @@ def clip_loop(app, interval=10):
         app["wake"].clear()
 
 
+def janitor_loop(app):
+    jan = app["janitor"]
+    while not app["stop"].is_set():
+        try:
+            jan.run_once()
+        except Exception as e:  # noqa: BLE001 — 后台线程不能死
+            app["log"](f"⚠ janitor 出错：{e}")
+        app["stop"].wait(app["cfg"]["janitor_interval_s"])
+
+
 def serve(cfg, with_recorder=True, log=print, source=None, open_browser=False):
     """先占端口再开录像：端口被占 = 已有一个在运行，抛 OSError，不会两个进程抢摄像头。"""
     from . import settings
@@ -218,9 +312,17 @@ def serve(cfg, with_recorder=True, log=print, source=None, open_browser=False):
         raise PortBusy(f"端口 {cfg['port']} 已被占用（{e}）") from e
     app = {"cfg": cfg, "store": S.Store(cfg["db_path"]), "log": log,
            "stop": threading.Event(), "wake": threading.Event()}
+    app["h264"] = H264Jobs(cfg)
     if with_recorder:
         app["recorder"] = recorder.Recorder(cfg, log, source)
+    app["janitor"] = janitor.Janitor(cfg, app["store"], app.get("recorder"), log)
+    try:   # 先清一轮再开录像：磁盘满时不至于一开就写失败
+        app["janitor"].run_once()
+    except Exception as e:  # noqa: BLE001
+        log(f"⚠ janitor 出错：{e}")
+    if with_recorder:
         app["recorder"].start()
+    threading.Thread(target=janitor_loop, args=(app,), name="janitor", daemon=True).start()
     threading.Thread(target=clip_loop, args=(app,), name="clipper", daemon=True).start()
     httpd.RequestHandlerClass = make_handler(app)
     base = base_url(cfg)
