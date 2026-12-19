@@ -6,6 +6,7 @@
 二期（R15）：扫处方药盒上的二维码（DataMatrix）→ 定位产品、自动填批次 / MHD，停在数量格。
 仓库的 Zebra DS2208 扫二维码不带回车，所以二维码靠停顿 0.3 秒结束；同一盒（PZN + 序列号）扫第二次拦下。
 """
+import json
 import os
 import sys
 import tkinter as tk
@@ -72,6 +73,29 @@ def _card(parent, title=None):
     return outer, inner
 
 
+# R23：触屏软键盘。批次格用全键盘（数字一排 + QWERTY 字母同屏，不用切页）；MHD / 数量格用数字小键盘
+KB_FULL = ("1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM./")
+KB_NUM = ("789", "456", "123", ".0")
+PREF_FILE = "lot_scan_界面设置.json"     # 本机界面设置（软键盘开 / 关），放进度文件夹，不进 git；R12 自动清理不碰它
+
+
+def _load_pref(state_dir):
+    try:
+        with open(os.path.join(state_dir, PREF_FILE), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_pref(state_dir, pref):
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        with open(os.path.join(state_dir, PREF_FILE), "w", encoding="utf-8") as f:
+            json.dump(pref, f, ensure_ascii=False)
+    except OSError:
+        pass   # 存不了只是下次回到默认（开），不影响录入
+
+
 def _mhd_txt(iso):
     return date.fromisoformat(iso).strftime("%d.%m.%Y") if iso else ""
 
@@ -84,12 +108,15 @@ class ScanWindow(tk.Toplevel):
         self.pending_serial = None    # 刚扫的二维码这一盒的 serial_key，确认录入时记进进度（R15）
         self._pause = None            # 停顿计时器：二维码不带回车，停 0.3 秒算扫完（R15）
         self._layout_warned = False   # 键盘布局不一致只提示一次（R14）
+        self.kb_target, self.kb_kind = None, None   # 软键盘当前往哪一格输入、显示哪种（R23）
+        self.kb_var = tk.BooleanVar(value=bool(_load_pref(sess.state_dir).get("keyboard", True)))
         self.title("扫码录入批次 / 效期 — " + os.path.basename(sess.export_path))
         # 按 DPI 放大窗口（Windows 200% 缩放时固定 1280×760 像素装不下，右半边和「生成导入表」被截掉），封顶不超屏
         k = _dpi_k(self)
         w = min(int(1280 * k), self.winfo_screenwidth() - 40)
         h = min(int(760 * k), self.winfo_screenheight() - int(100 * k))
         self.geometry("%dx%d" % (w, h))
+        self._win_h = h
         self.minsize(min(int(1000 * k), w), min(int(620 * k), h))
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._build()
@@ -123,8 +150,10 @@ class ScanWindow(tk.Toplevel):
         ttk.Button(top, text="生成导入表", style="Scan.Primary.TButton", command=self._export).pack(
             side="right", padx=14, pady=8)
         tk.Label(top, text="✓ 每一步都已自动保存", bg=CARD, fg=MUTED, font=("", 10)).pack(side="right")
+        tk.Checkbutton(top, text="触屏软键盘", variable=self.kb_var, command=self._kb_toggle, takefocus=0,
+                       bg=CARD, activebackground=CARD, fg=INK, font=("", 10)).pack(side="right", padx=(0, 16))
 
-        body = tk.PanedWindow(self, orient="horizontal", bg=BG, bd=0, sashwidth=10, showhandle=False)
+        body = self.body = tk.PanedWindow(self, orient="horizontal", bg=BG, bd=0, sashwidth=10, showhandle=False)
         body.pack(fill="both", expand=True, padx=12, pady=12)
 
         # 左：当前供应商的产品总表
@@ -171,8 +200,10 @@ class ScanWindow(tk.Toplevel):
         self.scan_e.pack(fill="x", ipady=4)
         self.scan_e.bind("<Return>", lambda e: self._on_scan())
         # R20：提示条两行——第一行大字只写结论 / 下一步，第二行灰色小字写原因与补充（没有就不显示）
-        self.msg_box = tk.Frame(scan, bg=MSG_BG["info"], padx=10, pady=8)
-        self.msg_box.pack(fill="x", pady=(8, 0))
+        # 提示条和 ③ 录入挂在窗口本身、pack 进各自位置：R24 录入画面要把它们原样搬到屏幕中间（Tk 只许搬进父件的后代）
+        self.scan_card = scan
+        self.msg_box = tk.Frame(self, bg=MSG_BG["info"], padx=10, pady=8)
+        self.msg_box.pack(in_=scan, fill="x", pady=(8, 0))
         self.msg = tk.Label(self.msg_box, font=("", 15, "bold"), fg=INK, anchor="w", justify="left",
                             wraplength=int(620 * _dpi_k(self)))
         self.msg.pack(fill="x")
@@ -181,8 +212,9 @@ class ScanWindow(tk.Toplevel):
         scan.bind("<Configure>", lambda e: [w.configure(wraplength=max(e.width - 40, 200)) for w in (self.msg, self.msg2)])
 
         # ③ 录入（先放底部，② 再占中间剩下的高度）
-        c3, form_c = _card(right, "③ 录入")
-        c3.pack(side="bottom", fill="x", padx=(10, 0), pady=(10, 0))
+        c3, form_c = _card(self, "③ 录入")
+        c3.pack(in_=right, side="bottom", fill="x", padx=(10, 0), pady=(10, 0))
+        self.c3, self.right = c3, right
         form = tk.Frame(form_c, bg=CARD); form.pack(fill="x")
         self.lot_var, self.mhd_var, self.qty_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.lot_e = self._field(form, "批次", self.lot_var, 0, 16)
@@ -198,14 +230,21 @@ class ScanWindow(tk.Toplevel):
         self.ok_btn.grid(row=1, column=3, padx=(4, 0), sticky="ns")
         self.mhd_hint = tk.Label(form, bg=CARD, fg=MUTED, font=("", 10))
         self.mhd_hint.grid(row=2, column=1, sticky="w")
-        tk.Label(form_c, bg=CARD, fg=MUTED, font=("", 10), justify="left", anchor="w", text=(
+        self.form_hint = tk.Label(form_c, bg=CARD, fg=MUTED, font=("", 10), justify="left", anchor="w", text=(
             "批次 ⏎ → MHD ⏎（05.28 / 05.2028 / 31.05.2028）→ 数量 ⏎，数量默认是还差的件数。\n"
             "扫处方药二维码：批次和 MHD 自动填好，核对数量 ⏎（同一批次多盒扫一盒就行）。\n"
-            "同一批次再录一次 = 数量累加；不同批次 = 新增一行。")).pack(fill="x", pady=(8, 0))
+            "同一批次再录一次 = 数量累加；不同批次 = 新增一行。"))
+        self.form_hint.pack(fill="x", pady=(8, 0))
+        self._build_kb(form_c)
+        # R23：光标进批次 / MHD / 数量格弹软键盘，回到扫码框收起
+        self.scan_e.bind("<FocusIn>", lambda e: self._kb_hide(), add="+")
+        for w, kind in ((self.lot_e, "full"), (self.mhd_e, "num"), (self.qty_e, "num")):
+            w.bind("<FocusIn>", lambda e, w=w, kind=kind: self._kb_show(w, kind), add="+")
 
         # ② 当前产品 + 已录批次
         c2, prod = _card(right, "② 当前产品")
         c2.pack(fill="both", expand=True, padx=(10, 0), pady=(10, 0))
+        self.c2 = c2
         self.p_name = tk.Label(prod, font=("", 16, "bold"), bg=CARD, fg=INK, anchor="w", justify="left",
                                wraplength=int(620 * _dpi_k(self)))
         self.p_name.pack(fill="x")
@@ -226,6 +265,7 @@ class ScanWindow(tk.Toplevel):
         self.lots.pack(fill="both", expand=True)
         self.lots.bind("<Double-1>", lambda e: self._edit_selected())
         prod.bind("<Configure>", lambda e: self.p_name.configure(wraplength=max(e.width - 10, 200)))
+        self._build_stage()
         self._show_product()
 
     def _field(self, parent, label, var, col, width):
@@ -235,6 +275,173 @@ class ScanWindow(tk.Toplevel):
                      highlightthickness=1, highlightbackground="#D1D5DB", highlightcolor=BLUE)
         e.grid(row=1, column=col, sticky="w", padx=(0, 10), ipady=3)
         return e
+
+    # ---------------------------------------------------------------- 软键盘（R23）
+    def _build_kb(self, parent):
+        """两套键盘建好后藏着，按格切换。按键 takefocus=0、直接往格里插字，不走 KeyPress——不触发 R15 停顿判二维码。"""
+        k = _dpi_k(self)
+        # R24：键盘只在居中录入画面里出现，整宽排开。键高约 1.7 cm（96 DPI 下 64 像素）；
+        # 窗口高度被屏幕封顶时（如 1080p + 150% 缩放）按窗口高 8% 缩，下限约 1.1 cm
+        size = max(int(40 * k), min(int(64 * k), int(self._win_h * 0.08)))
+        self.kb_box = tk.Frame(parent, bg=CARD)
+        self.kb_frames = {}
+
+        def key(f, text, r, c, cmd, span=1, bg="#F3F4F6", fg=INK, font=("", 20, "bold")):
+            b = tk.Button(f, text=text, command=cmd, takefocus=0, font=font, bg=bg, fg=fg, relief="flat",
+                          activebackground="#DBEAFE", bd=0, highlightthickness=0, width=1, padx=0, pady=0)
+            b.grid(row=r, column=c, columnspan=span, sticky="nsew", padx=2, pady=2)
+            return b
+
+        full = tk.Frame(self.kb_box, bg=CARD)
+        for r, row in enumerate(KB_FULL):
+            for c, ch in enumerate(row):
+                key(full, ch, r, c * 2, lambda ch=ch: self._kb_type(ch), span=2,
+                    bg="#E0E7FF" if ch.isdigit() else "#F3F4F6")      # 数字行浅蓝，一眼分开
+        key(full, "⌫", 0, 20, self._kb_back, span=3, font=("", 18))
+        key(full, "清空", 1, 20, self._kb_clear, span=3, font=("", 15, "bold"))
+        key(full, "⏎", 2, 20, self._kb_enter, span=3, bg=BLUE, fg="white").grid(rowspan=2)
+        for c in range(23):
+            full.grid_columnconfigure(c, weight=1, uniform="kb")
+        for r in range(4):
+            full.grid_rowconfigure(r, minsize=size)
+        self.kb_frames["full"] = full
+
+        num = tk.Frame(self.kb_box, bg=CARD)
+        for r, row in enumerate(KB_NUM):
+            for c, ch in enumerate(row):
+                key(num, ch, r, c, lambda ch=ch: self._kb_type(ch), span=2 if ch == "0" else 1)
+        key(num, "⌫", 0, 3, self._kb_back, font=("", 18))
+        key(num, "清空", 1, 3, self._kb_clear, font=("", 15, "bold"))
+        key(num, "⏎", 2, 3, self._kb_enter, bg=BLUE, fg="white").grid(rowspan=2)
+        for c in range(4):
+            num.grid_columnconfigure(c, minsize=int(size * 1.9), uniform="num")
+        for r in range(4):
+            num.grid_rowconfigure(r, minsize=size)
+        self.kb_frames["num"] = num
+
+    def _kb_show(self, widget, kind):
+        self.kb_target = widget
+        if not self.kb_var.get():
+            return
+        if self.kb_kind != kind:
+            for f in self.kb_frames.values():
+                f.pack_forget()
+            self.kb_frames[kind].pack(anchor="center" if kind == "num" else None,
+                                      fill="x" if kind == "full" else None)
+            self.kb_kind = kind
+        self._stage_enter()
+
+    def _kb_hide(self):
+        self._stage_leave()
+        self.kb_target = None
+
+    # ---------------------------------------------------------------- 居中录入画面（R24）
+    def _build_stage(self):
+        """录批次 / MHD / 数量时整个窗口换成这一屏：只留当前产品、提示条、③ 录入和整宽大键盘，放在屏幕中间。"""
+        self.stage = tk.Frame(self, bg=BG)
+        self.stage_col = col = tk.Frame(self.stage, bg=BG)
+        col.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.86)
+        head = tk.Frame(col, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        head.pack(fill="x")
+        ttk.Button(head, text="← 回到扫码 (Esc)", style="Scan.TButton", takefocus=0,
+                   command=self._cancel_edit).pack(side="right", padx=14, pady=10, anchor="n")
+        self.st_name = tk.Label(head, bg=CARD, fg=INK, font=("", 22, "bold"), anchor="w", justify="left")
+        self.st_name.pack(fill="x", padx=14, pady=(10, 0))
+        self.st_info = tk.Label(head, bg=CARD, fg=INK, font=("", 15), anchor="w", justify="left")
+        self.st_info.pack(fill="x", padx=14, pady=(2, 12))
+        head.bind("<Configure>", lambda e: self.st_name.configure(wraplength=max(e.width - 260, 200)))
+        self.in_stage = False
+
+    def _stage_refresh(self):
+        m = self.cur
+        if m is None:
+            self.st_name.configure(text="（还没有选中产品）")
+            self.st_info.configure(text="")
+            return
+        p = self.s.products[m]
+        self.st_name.configure(text=p["name"])
+        self.st_info.configure(text="PZN %s　　应收 %s　已录 %s　还差 %s" % (
+            " / ".join(sorted(p["pzns"])) or p["code"], S.fmt_qty(p["soll"]),
+            S.fmt_qty(self.s.total(m)), S.fmt_qty(self.s.remaining(m))))
+
+    def _stage_enter(self):
+        if self.in_stage:
+            return
+        self.in_stage = True
+        self._stage_refresh()
+        self.body.pack_forget()
+        self.stage.pack(fill="both", expand=True, padx=12, pady=12)
+        self.msg_box.pack_forget()
+        self.msg_box.pack(in_=self.stage_col, fill="x", pady=(10, 0))
+        self.c3.pack_forget()
+        self.c3.pack(in_=self.stage_col, fill="x", pady=(10, 0))
+        self.msg_box.lift(); self.c3.lift()      # 两者比 stage 先建，不 lift 会被盖住
+        self.form_hint.pack_forget()
+        self.kb_box.pack(fill="x", pady=(14, 0))
+        for e in (self.lot_e, self.mhd_e, self.qty_e):
+            e.configure(font=("", 22))
+
+    def _stage_leave(self):
+        if not self.in_stage:
+            return
+        self.in_stage = False
+        self.kb_box.pack_forget()
+        self.form_hint.pack(fill="x", pady=(8, 0))
+        for e in (self.lot_e, self.mhd_e, self.qty_e):
+            e.configure(font=("", 16))
+        self.stage.pack_forget()
+        self.msg_box.pack_forget()
+        self.msg_box.pack(in_=self.scan_card, fill="x", pady=(8, 0))
+        self.c3.pack_forget()
+        self.c3.pack(in_=self.right, side="bottom", fill="x", padx=(10, 0), pady=(10, 0), before=self.c2)
+        self.body.pack(fill="both", expand=True, padx=12, pady=12)
+
+    def _kb_toggle(self):
+        _save_pref(self.s.state_dir, {"keyboard": bool(self.kb_var.get())})
+        if not self.kb_var.get():
+            target = self.kb_target
+            self._kb_hide()
+            self.kb_target = target
+        elif self.kb_target is not None:
+            self._kb_show(self.kb_target, "full" if self.kb_target is self.lot_e else "num")
+        if self.kb_target is not None:
+            self.kb_target.focus_set()
+
+    def _kb_type(self, ch):
+        w = self.kb_target
+        if w is None:
+            return
+        if w.selection_present():
+            w.delete("sel.first", "sel.last")
+        w.insert("insert", ch)
+        w.focus_set()
+
+    def _kb_back(self):
+        w = self.kb_target
+        if w is None:
+            return
+        if w.selection_present():
+            w.delete("sel.first", "sel.last")
+        else:
+            i = w.index("insert")
+            if i > 0:
+                w.delete(i - 1)
+        w.focus_set()
+
+    def _kb_clear(self):
+        w = self.kb_target
+        if w is None:
+            return
+        w.delete(0, "end")
+        w.focus_set()
+
+    def _kb_enter(self):
+        """⏎ 键 = 在当前格按回车。"""
+        w = self.kb_target
+        act = {self.lot_e: self._on_lot, self.mhd_e: self._on_mhd, self.qty_e: self._commit}.get(w)
+        if act:
+            w.focus_set()
+            act()
 
     # ---------------------------------------------------------------- 提示
     MSG_SYM = {"ok": "✓ ", "warn": "⚠ ", "err": "✕ ", "info": ""}
@@ -270,6 +477,7 @@ class ScanWindow(tk.Toplevel):
             pass
 
     def _focus_scan(self):
+        self._kb_hide()          # R23：不只靠 FocusIn——窗口没拿到系统焦点时 FocusIn 会晚到
         self.scan_e.focus_set()
         self.scan_e.select_range(0, "end")
 
@@ -316,6 +524,8 @@ class ScanWindow(tk.Toplevel):
         for i, l in enumerate(self.s.record(m)["lots"]):
             self.lots.insert("", "end", iid=str(i), values=(l["lot"], _mhd_txt(l["mhd"]), S.fmt_qty(l["qty"])))
         self.nolot_btn.configure(text="取消「包装无批次」" if st == "nolot" else "包装无批次")
+        if self.in_stage:
+            self._stage_refresh()
         self._tree_row(m)
         if self.tree.exists(m):
             self.tree.selection_set(m)
