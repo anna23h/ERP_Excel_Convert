@@ -162,10 +162,18 @@ def test_load_kits_missing(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- sheet
 def test_sheet_outputs(tmp_path, kits):
-    files, lines = R.cmd_sheet(_std_exports(tmp_path), 139, str(tmp_path), kits)
+    files, lines = R.cmd_sheet(_std_exports(tmp_path), 139, str(tmp_path), kits, with_sheet=True)
     names = [os.path.basename(f) for f in files]
     assert names == ["汇总139.xlsx", "点货表_汇总139.xlsx", "汇总139_Credit导入.xlsx",
                      "汇总140.xlsx", "点货表_汇总140.xlsx", "汇总140_Credit导入.xlsx"]
+    # 默认（[退货入库] C）不出点货表：应收清单藏在汇总表里给扫码点货读
+    files2, _ = R.cmd_sheet(_std_exports(tmp_path), 139, str(tmp_path / "d"), kits)
+    assert [os.path.basename(f) for f in files2] == ["汇总139.xlsx", "汇总139_Credit导入.xlsx",
+                                                     "汇总140.xlsx", "汇总140_Credit导入.xlsx"]
+    meta, parcels = R.read_summary(files2[0])
+    assert meta["n"] == 139 and meta["vendor_ref"].startswith("汇总139")
+    assert [pc["lp"] for pc in parcels] == sorted(pc["lp"] for pc in parcels)
+    assert sum(it["soll"] for pc in parcels for it in pc["items"]) > 0
     assert any("已打包" in l for l in lines)
     s = list(load_workbook(files[0]).active.iter_rows(values_only=True))
     assert s[0] == ("SCP单号", "LP单号", "SKU", "产品名称", "数量")
@@ -180,12 +188,12 @@ def test_sheet_bad_start(tmp_path, kits):
 def test_sheet_warns_kit_like_sku_missing_from_table(tmp_path, kits):
     p = _export(tmp_path / "a.xlsx", [_row("SCP1", "LP1", "B", "已出库", "AN1", "New_12345678x2", "t", 1, 1, 1,
                                            "2026-11-03 18:54:07")])
-    _, lines = R.cmd_sheet([p], 139, str(tmp_path), kits)
+    _, lines = R.cmd_sheet([p], 139, str(tmp_path), kits, with_sheet=True)
     assert any("New_12345678x2" in l and "名字像套件" in l for l in lines)
 
 
 def test_credit_file(tmp_path, kits):
-    files, _ = R.cmd_sheet(_std_exports(tmp_path), 139, str(tmp_path), kits)
+    files, _ = R.cmd_sheet(_std_exports(tmp_path), 139, str(tmp_path), kits, with_sheet=True)
     wb = load_workbook(files[2])
     rows = list(wb["account.move"].iter_rows(values_only=True))
     assert rows[0] == tuple(R.CREDIT_COLS)
@@ -207,7 +215,7 @@ def test_credit_rounding_and_unit_warnings(tmp_path, kits):
         _row("SCP1", "LP1", "B", "已出库", "AN1", "A_12345678", "t", 3, 3.33, 10, "2026-11-03 18:54:07"),
         _row("SCP2", "LP2", "B", "已出库", "AN1", "B_12345679", "t", 1, 5, 6, "2026-11-03 18:54:07"),
     ])
-    files, lines = R.cmd_sheet([p], 139, str(tmp_path), kits)
+    files, lines = R.cmd_sheet([p], 139, str(tmp_path), kits, with_sheet=True)
     assert any("SCP1" in l and "除不尽" in l for l in lines)
     assert any("SCP2" in l and "商品单价 5.00 ≠" in l for l in lines)
     chk = list(load_workbook(files[2])["核对"].iter_rows(values_only=True))
@@ -221,7 +229,7 @@ def _rows(ws):
 
 
 def _make_sheet(tmp_path, kits):
-    files, _ = R.cmd_sheet(_std_exports(tmp_path), 139, str(tmp_path), kits)
+    files, _ = R.cmd_sheet(_std_exports(tmp_path), 139, str(tmp_path), kits, with_sheet=True)
     return files[1]
 
 

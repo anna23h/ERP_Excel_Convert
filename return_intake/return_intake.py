@@ -5,8 +5,11 @@
 
   sheet  天猫「异常拦截」按退货批次导出 VoAbnormalOrderExport*.xlsx（可多份，一行一个订单产品）--start N
          → 同一「大包号」并为一批，批间按记录创建时间升序编号 汇总N、N+1 …
-         → 每批：汇总N.xlsx（SCP / LP / SKU / 品名 / 数量）+ 点货表_汇总N.xlsx（一个产品一行，按 LP 排）
+         → 每批：汇总N.xlsx（SCP / LP / SKU / 品名 / 数量；隐藏页 `_应收` 给扫码点货读）
                  + 汇总N_Credit导入.xlsx（out_refund 草稿：订单原 SKU × 订单数量，单价 = 订单金额 ÷ 数量）
+                 [--with-sheet] + 点货表_汇总N.xlsx（一个产品一行，按 LP 排；后备，扫码枪坏了时手填）
+  ——默认（[退货入库] C，2026-12-19）点货走 return_scan.py 扫码窗口，窗口里直接出下面 po / lot 两步的同样产出；
+    下面两个子命令是 Excel 点货表的后备路线。
   po     填好的 点货表_汇总N.xlsx（可多份）
          → 差异清单_汇总N.xlsx（包裹没到 / 少收 / 多收 / 多出产品 / 不可售）
          → 汇总N_PO导入.xlsx（按实收可售件数新建退货 PO；产品按 SKU 文本认，税由 Odoo 自动带出）
@@ -90,6 +93,10 @@ CREDIT_COLS = ["move_type", "partner_id/.id", "journal_id/.id", "fiscal_position
 
 META_SHEET = "_meta"
 META_KIND = "return_intake_v2"      # v2：隐藏列存 SKU（v1 存 Odoo 产品 id，离线版读不了）
+#: 汇总N.xlsx 里给扫码点货读的隐藏页（[退货入库] C）：一个产品一行，点货口径（套件已折成基础品）
+SUMMARY_KIND = "return_intake_summary_v1"
+DUE_SHEET = "_应收"
+DUE_COLS = ["LP", "SCP", "SKU", "PZN", "品名", "应收"]
 SHEET = "点货"
 ARRIVED, MISSING = "到", "未到"      # 由实收推出：包裹所有行实收 0 = 未到
 
@@ -311,7 +318,17 @@ def credit_ref(n, batch):
 
 
 # ---------------------------------------------------------------- 3. 写汇总表 / 点货表 / credit
-def write_summary(path, n, batch):
+def _write_meta(wb, kind, n, batch):
+    meta = wb.create_sheet(META_SHEET)
+    for k, v in (("kind", kind), ("n", n), ("vendor_ref", vendor_ref(n, batch)), ("bag", batch["bag"]),
+                 ("batch_nos", ",".join(batch["batch_nos"])), ("orders", len(batch["orders"])),
+                 ("made", date.today().isoformat())):
+        meta.append([k, v])
+    meta.sheet_state = "hidden"
+
+
+def write_summary(path, n, batch, parcels=None):
+    """汇总表（给人看）；给了 parcels 就另写隐藏页 `_应收` + `_meta`，扫码点货读它（[退货入库] C）。"""
     wb = Workbook()
     ws = wb.active
     ws.title = f"汇总{n}"
@@ -331,8 +348,44 @@ def write_summary(path, n, batch):
     for col, w in zip("ABCDE", (18, 20, 28, 60, 7)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
+    if parcels is not None:
+        due = wb.create_sheet(DUE_SHEET)
+        due.append(DUE_COLS)
+        for pc in parcels:
+            for it in pc["items"]:
+                name = it["name"] + (f"（{'；'.join(it['notes'])}）" if it["notes"] else "")
+                due.append([pc["lp"], pc["scp"], it["sku"], it["pzn"], name, it["soll"]])
+        due.sheet_state = "hidden"
+        _write_meta(wb, SUMMARY_KIND, n, batch)
     wb.save(path)
     return tot
+
+
+def read_summary(path):
+    """汇总N.xlsx → (meta, parcels)，parcels = [{lp, scp, items:[{sku, pzn, name, soll}]}]，按 LP 排（同点货表）。"""
+    fn = os.path.basename(path)
+    try:
+        wb = load_workbook(path, read_only=True)
+    except Exception as e:  # noqa: BLE001  不是 xlsx / 被占用
+        raise InputError(f"{fn} 打不开：{e}")
+    try:
+        if META_SHEET not in wb.sheetnames or DUE_SHEET not in wb.sheetnames:
+            raise InputError(f"{fn} 不是本工具新生成的汇总表（没有给扫码用的应收清单）——"
+                             f"请用新版重新跑第 ① 步，或改用 Excel 点货表")
+        meta = {r[0]: r[1] for r in wb[META_SHEET].iter_rows(values_only=True) if r and r[0]}
+        if meta.get("kind") != SUMMARY_KIND:
+            raise InputError(f"{fn} 不是本工具生成的汇总表")
+        parcels = OrderedDict()
+        rows = list(wb[DUE_SHEET].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    for r in rows[1:]:
+        if not r or not r[0]:
+            continue
+        lp, scp, sku, pzn, name, soll = (list(r) + [None] * 6)[:6]
+        pc = parcels.setdefault(str(lp).strip(), {"lp": str(lp).strip(), "scp": _txt(scp), "items": []})
+        pc["items"].append({"sku": _txt(sku), "pzn": _txt(pzn), "name": _txt(name), "soll": L.num(soll) or 0})
+    return meta, list(parcels.values())
 
 
 def credit_lines(batch):
@@ -441,12 +494,7 @@ def write_sheet(path, n, batch, parcels):
         for col in (C_SKU, C_PZN, C_LOT, C_MHD):
             ws.cell(rr, col).number_format = "@"
 
-    meta = wb.create_sheet(META_SHEET)
-    for k, v in (("kind", META_KIND), ("n", n), ("vendor_ref", vendor_ref(n, batch)), ("bag", batch["bag"]),
-                 ("batch_nos", ",".join(batch["batch_nos"])), ("orders", len(batch["orders"])),
-                 ("made", date.today().isoformat())):
-        meta.append([k, v])
-    meta.sheet_state = "hidden"
+    _write_meta(wb, META_KIND, n, batch)
 
     help_ = wb.create_sheet("说明", 1)
     for line in SHEET_HELP:
@@ -475,7 +523,8 @@ SHEET_HELP = [
 ]
 
 
-def cmd_sheet(paths, start, dest=None, kits_path=None):
+def cmd_sheet(paths, start, dest=None, kits_path=None, with_sheet=False):
+    """with_sheet：另出 Excel 点货表（后备，扫码枪坏了时手填；[退货入库] C 起默认不出）。"""
     if start is None or start <= 0:
         raise InputError("起始汇总号要填正整数（如 139）")
     batches = read_exports(paths)
@@ -492,16 +541,19 @@ def cmd_sheet(paths, start, dest=None, kits_path=None):
         n = start + k
         parcels = assemble(b, kits)
         s = unique_path(os.path.join(dest, f"汇总{n}.xlsx"))
-        tot = write_summary(s, n, b)
-        c = unique_path(os.path.join(dest, f"点货表_汇总{n}.xlsx"))
-        write_sheet(c, n, b, parcels)
+        tot = write_summary(s, n, b, parcels)
+        files.append(s)
+        if with_sheet:
+            c = unique_path(os.path.join(dest, f"点货表_汇总{n}.xlsx"))
+            write_sheet(c, n, b, parcels)
+            files.append(c)
         cr = unique_path(os.path.join(dest, f"汇总{n}_Credit导入.xlsx"))
         amount, warns = write_credit(cr, n, b)
-        files += [s, c, cr]
+        files.append(cr)
         n_items = sum(len(p["items"]) for p in parcels)
         soll = sum(it["soll"] for p in parcels for it in p["items"])
         lines.append(f"汇总{n}: 大包 {b['bag']}（{', '.join(b['batch_nos'])}）{len(b['orders'])} 单 / "
-                     f"{fmt_q(tot)} 件；点货表 {len(parcels)} 包 {n_items} 行，实物应收 {fmt_q(soll)} 件")
+                     f"{fmt_q(tot)} 件；{len(parcels)} 包 {n_items} 个产品，实物应收 {fmt_q(soll)} 件")
         lines.append(f"  credit：{credit_ref(n, b)}，{sum(len(o['lines']) for o in b['orders'])} 行，"
                      f"合计 {amount:.2f} EUR")
         for w in warns:
@@ -783,28 +835,36 @@ def cmd_po(paths, dest=None, kits_path=None):
         raise StopError("点货表有下面这些问题，改好再跑（没有出任何文件）：\n  " + "\n  ".join(problems))
     files, lines = [], []
     for p, meta, parcels in sheets:
-        n = meta["n"]
-        qty = po_qty(parcels)
-        rows = diff_rows(parcels)
-        arrived = [pc for pc in parcels if pc["arrived"] == ARRIVED]
-        got = sum(l["got"] or 0 for pc in arrived for it in pc["items"] for l in it["lots"])
-        bad = sum(l["bad"] or 0 for pc in arrived for it in pc["items"] for l in it["lots"])
-        soll = sum(it["soll"] for pc in parcels for it in pc["items"])
-        totals = [("包裹", f"{len(arrived)} / {len(parcels)} 到"), ("应收", fmt_q(soll)), ("实收", fmt_q(got)),
-                  ("不可售", fmt_q(bad)), ("入库（进 PO）", fmt_q(sum(qty.values())))]
-        d = unique_path(os.path.join(dest, f"差异清单_汇总{n}.xlsx"))
-        write_diff(d, n, rows, totals)
-        files.append(d)
-        lines.append(f"汇总{n}: " + "，".join(f"{k} {v}" for k, v in totals) + f"；差异 {len(rows)} 行")
-        if qty:
-            po = unique_path(os.path.join(dest, f"汇总{n}_PO导入.xlsx"))
-            info = {it["sku"]: (it["pzn"] or pzn_of(it["sku"]), it["name"])
-                    for pc in parcels for it in pc["items"]}
-            write_po(po, meta["vendor_ref"], qty, info)
-            files.append(po)
-            lines.append(f"  PO：{meta['vendor_ref']}，{len(qty)} 行 {fmt_q(sum(qty.values()))} 件")
-        else:
-            lines.append("  没有可入库的货，不出 PO 导入表")
+        f, ln = po_files(meta["n"], meta["vendor_ref"], parcels, dest)
+        files += f
+        lines += ln
+    return files, lines
+
+
+def po_files(n, vref, parcels, dest):
+    """一批（点货表读回或扫码点货）→ 差异清单 + PO 导入表。→ (files, lines)。"""
+    files, lines = [], []
+    qty = po_qty(parcels)
+    rows = diff_rows(parcels)
+    arrived = [pc for pc in parcels if pc["arrived"] == ARRIVED]
+    got = sum(l["got"] or 0 for pc in arrived for it in pc["items"] for l in it["lots"])
+    bad = sum(l["bad"] or 0 for pc in arrived for it in pc["items"] for l in it["lots"])
+    soll = sum(it["soll"] for pc in parcels for it in pc["items"])
+    totals = [("包裹", f"{len(arrived)} / {len(parcels)} 到"), ("应收", fmt_q(soll)), ("实收", fmt_q(got)),
+              ("不可售", fmt_q(bad)), ("入库（进 PO）", fmt_q(sum(qty.values())))]
+    d = unique_path(os.path.join(dest, f"差异清单_汇总{n}.xlsx"))
+    write_diff(d, n, rows, totals)
+    files.append(d)
+    lines.append(f"汇总{n}: " + "，".join(f"{k} {v}" for k, v in totals) + f"；差异 {len(rows)} 行")
+    if qty:
+        po = unique_path(os.path.join(dest, f"汇总{n}_PO导入.xlsx"))
+        info = {it["sku"]: (it["pzn"] or pzn_of(it["sku"]), it["name"])
+                for pc in parcels for it in pc["items"]}
+        write_po(po, vref, qty, info)
+        files.append(po)
+        lines.append(f"  PO：{vref}，{len(qty)} 行 {fmt_q(sum(qty.values()))} 件")
+    else:
+        lines.append("  没有可入库的货，不出 PO 导入表")
     return files, lines
 
 
@@ -839,6 +899,11 @@ def cmd_lot(export_path, sheet_paths, dest=None, kits_path=None):
     sheets, problems = _read_sheets(sheet_paths, kits_path)   # 多出产品认 SKU 与 po 那步同一口径
     if problems:
         raise StopError("点货表有问题，先改好：\n  " + "\n  ".join(problems))
+    return lot_files(export_path, lots_by_code(sheets), dest, what="点货表")
+
+
+def lot_files(export_path, want, dest=None, what="点货表", where=None):
+    """入库单导出 + {SKU: [(row, lot, mhd, 件数)]} → Lot_Import + Lot_Check。where(row) → 核对清单里的位置说明。"""
     wb = load_workbook(export_path)
     if L.is_entry_sheet(wb):
         raise InputError("这是 Lot_Entry 录入表，要的是 Odoo 入库单导出（Inventory → Transfers → Export）")
@@ -854,7 +919,6 @@ def cmd_lot(export_path, sheet_paths, dest=None, kits_path=None):
             if code in codes_in_export:
                 raise StopError(f"{code} 在入库单导出里出现在两个 move 上，请分开导出")
             codes_in_export[code] = (pid_, mid, mv, name)
-    want = lots_by_code(sheets)
 
     miss = sorted(set(want) - set(codes_in_export))
     extra = sorted(set(codes_in_export) - set(want))
@@ -864,15 +928,15 @@ def cmd_lot(export_path, sheet_paths, dest=None, kits_path=None):
             dem = codes_in_export[code][2]["demand"]
             tot = sum(q for *_, q in lots)
             if abs(dem - tot) > 1e-9:
-                diff.append(f"{code}：入库单应收 {fmt_q(dem)}，点货表可售 {fmt_q(tot)}")
+                diff.append(f"{code}：入库单应收 {fmt_q(dem)}，{what}可售 {fmt_q(tot)}")
     if miss or extra or diff:
         msg = []
         if miss:
-            msg.append("点货表有、入库单没有：" + ", ".join(miss))
+            msg.append(f"{what}有、入库单没有：" + ", ".join(miss))
         if extra:
-            msg.append("入库单有、点货表没有：" + ", ".join(extra))
+            msg.append(f"入库单有、{what}没有：" + ", ".join(extra))
         msg += diff
-        raise StopError("入库单和点货表对不上（导出的是这批 PO 的入库单吗？）：\n  " + "\n  ".join(msg))
+        raise StopError(f"入库单和{what}对不上（导出的是这批 PO 的入库单吗？）：\n  " + "\n  ".join(msg))
 
     blocks = []
     for code, (pid_, mid, mv, name) in codes_in_export.items():
@@ -882,6 +946,8 @@ def cmd_lot(export_path, sheet_paths, dest=None, kits_path=None):
                        "loc_to": mv["loc_to"], "code": code, "name": name, "soll": mv["demand"],
                        "row": lots[0][0],
                        "entries": [(row, lot, mhd, q) for row, lot, mhd, q in lots]})
+        if where:
+            blocks[-1]["where"] = where
     dest = out_dir(dest)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     imp = os.path.join(dest, f"Lot_Import_{stamp}.xlsx")
@@ -904,6 +970,8 @@ def main(argv=None):
     a = sub.add_parser("sheet", help="异常拦截订单导出 → 汇总表 + 点货表 + Credit 导入表")
     a.add_argument("exports", nargs="+", help="VoAbnormalOrderExport*.xlsx，可多份")
     a.add_argument("--start", type=int, required=True, help="第一批的汇总号（如 139）")
+    a.add_argument("--with-sheet", action="store_true",
+                   help="另出 Excel 点货表（后备：扫码枪坏了时手填；默认只出汇总表 + Credit，点货用扫码窗口）")
     b = sub.add_parser("po", help="填好的点货表 → 差异清单 + PO 导入表")
     b.add_argument("sheets", nargs="+", help="点货表_汇总N.xlsx，可多份")
     c = sub.add_parser("lot", help="Odoo 入库单导出 + 点货表 → Lot_Import + Lot_Check")
@@ -915,7 +983,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         if args.cmd == "sheet":
-            files, lines = cmd_sheet(args.exports, args.start, args.out, args.kits)
+            files, lines = cmd_sheet(args.exports, args.start, args.out, args.kits, args.with_sheet)
         elif args.cmd == "po":
             files, lines = cmd_po(args.sheets, args.out, args.kits)
         else:

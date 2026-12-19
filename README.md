@@ -14,7 +14,7 @@
 | `扫码/` | **运单扫码回流**——**非独立流水线**：VO 拉单阶段一↔阶段二之间的可选替换段（单文件 HTML，零依赖，跑在仓库机）；同台也混扫直邮的 `PTYY` / `SF` 运单，按渠道分开计数、分批清点，导出 `直邮实际发货_<店>_YYYYMMDD.csv` 给直邮代发（ISSUES-扫码回流 [扫码] D） | 浏览器打开 `扫码/扫码回流.html` | [扫码/README.md](扫码/README.md) + [下方章节](#运单扫码回流替代纸质勾选--手工转录) | 在用 |
 | `packing_video/` | **打包台录像 + 按运单号调取**（天猫调包投诉举证：每台 Windows 笔记本 ffmpeg 连续录像 5 分钟一段 + 台号时间水印；`扫码回流.html` 由本服务托管时，每次 LP / 直邮 PTYY / 清单内 SF / `PAUSE` 扫码旁路写 SQLite；下一次扫码后自动 `-c copy` 截出上一单片段 `clips/YYYYMMDD/<运单号>.mp4`；本机查询页按运单号播放 / 下载、写访问日志；打完再扫同号 = 结束闭环，截后自动校验，分段留 14 天 / 片段留 180 天自动清理并盯磁盘，画面冻结自动重启，查询页可下载 1080p H.264 给天猫、看每日统计；录像、片段、库只在录制机本地） | 仓库电脑：双击 `PackingVideo.exe`（`build_packing_video_exe.bat` 打包，自带 Python 运行时 + ffmpeg）；源码：`python -m packing_video.pv probe` → `serve`（浏览器开 `http://localhost:8765/scan` 扫码、`/` 查询） | [packing_video/README.md](packing_video/README.md) + [启动说明/运行指令.md](启动说明/运行指令.md) 二十七 | 建设中（2026-12-14 起 MVP，待 MX Brio 现场验证） |
 | `vo_orders/export_kits.py` | **套件对照表导出**（Odoo 只读 BoM → `套件对照表.csv`，同事不连 Odoo 也能让面单按货聚合把套件归到基础品，ISSUES [拣货面单] S） | `python3 vo_orders/export_kits.py [-o 路径]`（开发机跑，文件发给同事放程序旁） | [产出文件](#产出文件) 段的「套件对照表（离线）」 + 脚本 docstring | 在用 |
-| `return_intake/` | **天猫退货入库**（ECMS 异常拦截订单导出 → 汇总表 + 点货表 + 退款 Credit 导入表；仓库拆包时**一次点货**填实收 / 不可售 / 批次 / MHD → 差异清单 + 按实收建退货 PO 的导入表 → PO 确认后入库单导出 + 点货表 → Lot_Import；**全程不连 Odoo**（套件靠 `套件对照表.csv`），**数据对不上整表不出**） | `python -m return_intake.return_intake sheet <导出…> --start N` → `po <点货表…>` → `lot <入库单导出> <点货表…>`；VOTool「退货入库」标签页同三步；有 skill | [下方章节](#天猫退货入库ecms-退货包裹--一次点货) + 脚本 docstring | 建设中（2026-11-27 起，点货 / lot 待仓库实测） |
+| `return_intake/` | **天猫退货入库**（ECMS 异常拦截订单导出 → 汇总表 + 退款 Credit 导入表；仓库拆包时**扫码点货**（扫面单 LP → 扫产品 PZN / 二维码 → 批次 / MHD / 数量，另记不可售、多出产品）→ 窗口里直接出差异清单 + 按实收建退货 PO 的导入表 → PO 确认后入库单导出 → 窗口里出 Lot_Import；Excel 点货表手填留作后备；**全程不连 Odoo**（套件靠 `套件对照表.csv`），**数据对不上整表不出**） | VOTool「退货入库」标签页：① 汇总表 + Credit → ② 扫码点货；`python -m return_intake.return_intake sheet <导出…> --start N` + `python -m return_intake.return_scan <汇总N.xlsx>`；后备 `sheet --with-sheet` → `po <点货表…>` → `lot <入库单导出> <点货表…>`；有 skill | [下方章节](#天猫退货入库ecms-退货包裹--一次点货) + 脚本 docstring | 建设中（2026-11-27 起，点货 / lot 待仓库实测） |
 | **二、B2B 销售与出口** | | | | |
 | `so_import/` | **SO 导入表**（客户 Bestellung PDF → 填进 Odoo 导出的空 sale.order 模板 → 可直接导入的 SO 表；PZN 经 Odoo API 精确匹配，**匹配异常整表不出**） | `python3 -m so_import.so_from_pdf <PDF> <sale.order.xlsx>`（无 GUI，需 Odoo 凭据 + `requirements-pdf.txt`）；有 skill。一次性：`python3 -m so_import.backfill_ref <PDF 文件夹>` 给旧 SO 回填 Bestellung 号 | [下方章节](#so-导入表客户-bestellung-pdf--odoo-销售单) + 脚本 docstring | 在用（2026-10-13 起） |
 | `packing_list/` | **出口箱单**（B2B，SO 或出库单导出 → Packing List 半成品；出库单带批次/效期；`--so` 直连 Odoo 并按箱规主数据预估箱号/托盘/毛重/体积） | VO 拉单 GUI 的「箱单」标签页；或 `python3 packing_list/packing_list.py <sale.order.xlsx 或 stock.picking.xlsx>`；或 `python3 packing_list/packing_list.py --so S04162 [S…]`（只 CLI） | [下方章节](#出口箱单b2b) | 在用 |
@@ -45,7 +45,7 @@
 | `tmall_margin/tmall_margin.py` | **天猫真实业绩 vs 采购成本**（天猫后台履约单导出 → 按天猫结算供货价算销售额，扣退货 credit，按窗口内采购加权均价算成本 → 毛利；另比 Odoo VO_/GW_ 销售单净价偏差；另出 Odoo 待调价清单） | `python3 -m tmall_margin.tmall_margin <导出…> --start 2026-01-01 --end 2026-12-10`（无 GUI，需 Odoo 凭据） | [下方章节](#天猫真实业绩-vs-采购成本) + 脚本 docstring | 在用（2026-12-12 起） |
 | `odoo_api/stock_report.py` | **库存周报**（销量 × 在手 × 安全库存 三合一）——**已搁置**，2026-11-08 起周频定时改跑 `restock.py`；拉数函数仍被它复用 | `python3 odoo_api/discover.py`（环境探针）→ `python3 odoo_api/stock_report.py` | [odoo_api/README.md](odoo_api/README.md) | 搁置 |
 | **六、底座（不单独运行）** | | | | |
-| `common/` | 跨流水线共享层（Excel 排版 / 供应商简称 / 采购画像 / Supply Remark 分段 / 本地 config；2026-12-13 起另有 Odoo 只读查询原语 `odoo_query`、套件折算与对照表 `kits`、PZN 归一 `pzn`、去税净价 `tax`、PDF 读取 `pdfdoc`、`StopError`、进度输出 `log`）。**流水线之间不互相 import，被第二条流水线用到的函数搬进这里** | 不单独运行 | — | — |
+| `common/` | 跨流水线共享层（Excel 排版 / 供应商简称 / 采购画像 / Supply Remark 分段 / 本地 config；2026-12-13 起另有 Odoo 只读查询原语 `odoo_query`、套件折算与对照表 `kits`、PZN 归一 `pzn`、去税净价 `tax`、PDF 读取 `pdfdoc`、`StopError`、进度输出 `log`；2026-12-19 起扫码录入共用层：条码 / 二维码解析 `scancode`、录入会话骨架 `scan_session`、Tk 扫码窗口骨架 `scan_tk`，入库批次与退货扫码点货共用）。**流水线之间不互相 import，被第二条流水线用到的函数搬进这里** | 不单独运行 | — | — |
 | `odoo_api/` | **Odoo 只读客户端**（`odoo_client.py`：XML-RPC、只读白名单在客户端挡写；`discover.py` 字段探查）。2026-12-13 起只放客户端，业务流水线已迁出 | 不单独运行 | [odoo_api/README.md](odoo_api/README.md) | 在用 |
 | `shared_skills/` | **共享版 skill 打包**（给同事的英文 skill：仓库源 SKILL.md + 原样复制的脚本 → 仓库外的 skill 文件夹 + zip + 中英使用说明 + 合成样例；校验 frontmatter、拒绝连 Odoo / 绝对路径，冒烟跑通才出 zip）。目前只有 `invoice-reprice` | `python3 shared_skills/build.py [-o <仓库外目录>]` | [启动说明/运行指令.md](启动说明/运行指令.md) 二十一 + 脚本 docstring | 在用（2026-11-18 起） |
 
@@ -799,31 +799,48 @@ Claude 侧流程见 `.claude/skills/SAD水印归类/SKILL.md`。
 
 ## 天猫退货入库（ECMS 退货包裹 → 一次点货）
 
-`return_intake/return_intake.py`（ISSUES [退货入库] A，2026-11-27；B 离线 + credit + GUI，2026-12-07）。天猫 ECMS 退回来的包裹要核对（LP 单号对不对、
-产品和订单一致吗）再重新入库，入库时还要录批次 / MHD，并给天猫开一张退款 credit。目标是**货只点一次**。跑法见
-[运行指令 · 二十二](启动说明/运行指令.md)；同事用 VOTool「退货入库」标签页（三个按钮对应三步）；Claude 侧流程见 `.claude/skills/退货入库/SKILL.md`。
+`return_intake/return_intake.py`（ISSUES [退货入库] A，2026-11-27；B 离线 + credit + GUI，2026-12-07）+ `return_intake/return_scan*.py`
+（[退货入库] C 扫码点货，2026-12-19）。天猫 ECMS 退回来的包裹要核对（LP 单号对不对、产品和订单一致吗）再重新入库，
+入库时还要录批次 / MHD，并给天猫开一张退款 credit。目标是**货只点一次**。跑法见
+[运行指令 · 二十二](启动说明/运行指令.md)；同事用 VOTool「退货入库」标签页；Claude 侧流程见 `.claude/skills/退货入库/SKILL.md`。
 
 **全程不连 Odoo**（同事电脑没有 key）：产品、数量、单价都取自天猫导出（与 Odoo 销售单逐行一致，12-06 实查）；
 套件 → 基础品用 `套件对照表.csv`（`vo_orders/export_kits.py` 导出，VOTool 面单同一份；找仓库根 / `output/` / 程序旁，`--kits` 可指定）；
 退货 PO / credit 的供应商、财政位置、日记账、科目、税的 Odoo id 来自以往退货单，写死在脚本里。
 
+```
+VoAbnormalOrderExport ─①─> 汇总N.xlsx（含隐藏应收清单）+ 汇总N_Credit导入.xlsx
+汇总N.xlsx ─②扫码点货─> 差异清单_汇总N.xlsx + 汇总N_PO导入.xlsx ─Odoo 导入确认─> 入库单导出 ─同一窗口─> Lot_Import + Lot_Check
+```
+
 1. **`sheet`**：`VoAbnormalOrderExport*.xlsx`（天猫「异常拦截」按退货申请批次导出的订单明细，一行一个订单产品；可多份，同一 `大包号` 并为一批，批间按 `记录创建时间` 升序编号，起始号 `--start` 由用户给；旧的 `VoAbnormalBatchExport` 不再支持）
-   → `汇总N.xlsx`（SCP / LP / SKU / 品名 / 数量）
-   + `点货表_汇总N.xlsx`（一个产品一行、按 LP 排，单组件套件写成基础品 × 系数照实物点；PZN 取 SKU 里的 7–8 位数字，品名是天猫标题）
+   → `汇总N.xlsx`（SCP / LP / SKU / 品名 / 数量；另有隐藏页 `_应收` + `_meta`：每个包裹应有的产品，点货口径——单组件套件写成基础品 × 系数，PZN 取 SKU 里的 7–8 位数字，品名是天猫标题。扫码点货读它）
    + `汇总N_Credit导入.xlsx`（account.move 导入，新建草稿 `out_refund`：客户同退货 PO、Customer Invoices、财政位置 Nicht-EU、
    Payment Reference `汇总N ECMS退货包裹 DD.MM.YYYY M单`、Terms 列本批 SCP；行 = **订单原 SKU × 订单数量**（套件不拆），
    单价 = 订单金额 ÷ 数量，税 Steuerfreie Ausfuhr、科目 8120，行描述由 Odoo 按产品生成；与点货结果无关。另有「核对」页逐行比订单金额，除不尽 / 与商品单价不同标 ⚠）。
-2. **仓库在电脑上填点货表**（一个产品一行，LP / SCP 每行都写，不涂底色）：每行勾「到」或「未到」（填 1 显示 ✓，Excel 365 可把两列转成复选框）；勾「到」件数和应收一样就不填实收，不一样才填；整包没到就该包每行勾「未到」；另填不可售、批次、MHD；第二个批次插行续写；多出的产品插行填 PZN（或 SKU）。
-3. **`po`**：读回点货表 → `差异清单_汇总N.xlsx`（包裹未到 / 少收 / 多收 / 多出产品 / 不可售 / 备注）
+   `--with-sheet`（VOTool 后备区勾「① 时同时出 Excel 点货表」）另出 `点货表_汇总N.xlsx`，见下面「后备」。
+2. **扫码点货**（`return_scan.py` + `return_scan_gui.py`；VOTool「② 扫码点货」，选 `汇总N.xlsx`，跑完 ① 自动填好）：
+   - **扫面单 LP 码 → 左边列出这一包应有的产品**（不在本批 → 红字放一边）；扫下一个 LP 即算上一包点完，上一包没录的产品按**少收**（实收 0）。扫过的包可以再扫回来接着点；误扫且还没录货的包可「误扫这包，撤回」。
+   - 扫产品 PZN 一维码 / 处方药二维码 → 录批次 / MHD / 数量（= 可售件数）。录入规则、二维码自动填批次 / MHD、同一盒防重扫、键盘布局提醒、触屏软键盘 + 居中录入画面、改 / 删 / 撤销，**全部和入库批次扫码录入同一套**（代码在 `common/scancode.py`、`common/scan_session.py`、`common/scan_tk.py`）。
+   - 「不可售…」记破损 / 拆封 / 过期件数（不录批次、不入库，进差异清单）；「包装无批次」记件数；「备注…」抄到差异清单。
+   - 包里没有的 PZN → 问「记为多出产品？」：本批别的包有它就用那个 SKU，否则在本地（本批应收 + 套件对照表）认唯一 SKU，认不出让人填 SKU。
+   - 每一步原子存盘 + 只追加的操作记录（exe 旁 `退货扫码进度/`；源码 `output/return_scan/`，按汇总号 + 大包号 + 应收清单认），重开同一张汇总表问接着点还是重新开始；60 天没动的进度自动删。**扫码、出 PO、出批次都在仓库同一台 Windows 上做**（批次只在这台的进度文件里，用户 12-19 定）。
+3. **「出 PO + 差异清单」**（窗口顶栏）：**没扫过的 LP = 整包未到**，出表前列出来要人确认一次。
+   → `差异清单_汇总N.xlsx`（包裹未到 / 少收 / 多收 / 多出产品 / 不可售 / 备注）
    + `汇总N_PO导入.xlsx`：**按实收可售件数**（实收 − 不可售）新建退货 PO——供应商同以往退货 PO、
-   财政位置 Nicht-EU、Vendor Reference `汇总N   M单ECMS退货包裹YYYY年MM月DD日`、单价 0、产品按 SKU 文本认、**不写税**（Odoo 按财政位置自动带出 19%/7% Einfuhrumsatzsteuer，2026-12-06 实测）、同产品合并一行、技术名表头无 `id` 列（导入即新建）。
-   多出产品只填了 PZN 的，在本地（点货表 + 套件对照表）找唯一 SKU，找不到让仓库填 SKU。
+   财政位置 Nicht-EU、Vendor Reference `汇总N   M单ECMS退货包裹YYYY年MM月DD日`、单价 0、产品按 SKU 文本认、**不写税**（Odoo 按财政位置自动带出 19%/7% Einfuhrumsatzsteuer，2026-12-06 实测）、同产品合并一行、技术名表头无 `id` 列（导入即新建）。可多次出（文件名不覆盖）。
 4. 用户在 Odoo 导入、确认 PO，用入库批次录入那张导出模板导出入库单。
-5. **`lot`**：入库单导出 + 点货表 → `Lot_Import_*.xlsx` + `Lot_Check_*.xlsx`（复用 `lot_entry` 的 MHD 解析、校验和导入格式；同产品同批次跨包合并）。
+5. **「出批次导入表…」**（同一窗口，选入库单导出）→ `Lot_Import_*.xlsx` + `Lot_Check_*.xlsx`（复用 `lot_entry` 的校验和导入格式；同产品同批次跨包合并；核对清单位置写 LP）。
 
-**护栏（退出码 2，不出任何文件）**：导出里同一 SCP + SKU 出现两次、一单拆在两个大包；同一张点货表给了两份；
-点货表有行没勾「到 / 未到」也没填实收、两个都勾、勾了未到又填实收、不可售 > 实收、多批次缺实收或批次、批次格式不对、MHD 认不出 / 已过期 / 超 10 年 / 有 MHD 没批次、多出产品的 PZN 在本地认不出唯一 SKU；
-`lot` 时入库单与点货表的产品或件数对不上。退出码 1：找不到套件对照表、导出缺列 / 是旧 Batch 导出 / 没有大包号或批次号、起始号不是正整数、离线版之前的旧点货表。
+**后备：Excel 点货表手填**（扫码枪坏了时；VOTool 勾「扫码枪坏了？显示 Excel 点货表手填」）：`sheet --with-sheet` 出 `点货表_汇总N.xlsx`（一个产品一行、按 LP 排）
+→ 仓库在电脑上填：每行勾「到」或「未到」（填 1 显示 ✓，Excel 365 可把两列转成复选框）；勾「到」件数和应收一样就不填实收，不一样才填；整包没到就该包每行勾「未到」；另填不可售、批次、MHD；第二个批次插行续写；多出的产品插行填 PZN（或 SKU）
+→ **`po`** 读回点货表出同样的差异清单 + PO 导入表（多出产品只填了 PZN 的，在本地找唯一 SKU，找不到让仓库填 SKU）
+→ **`lot`**：入库单导出 + 点货表 → Lot_Import + Lot_Check。两条路的产出同一格式、同一口径（`po_files` / `lot_files` 共用）。
+
+**护栏（退出码 2 / 窗口里报错，不出任何文件）**：导出里同一 SCP + SKU 出现两次、一单拆在两个大包；入库单与扫码点货 / 点货表的产品或件数对不上。
+扫码时当场拦：批次格式不对、MHD 认不出 / 已过期 / 超 10 年、同一盒二维码扫两次、同批次 MHD 不一致。
+Excel 后备另有：同一张点货表给了两份；点货表有行没勾「到 / 未到」也没填实收、两个都勾、勾了未到又填实收、不可售 > 实收、多批次缺实收或批次、批次格式不对、MHD 认不出 / 已过期 / 超 10 年 / 有 MHD 没批次、多出产品的 PZN 在本地认不出唯一 SKU。
+退出码 1：找不到套件对照表、导出缺列 / 是旧 Batch 导出 / 没有大包号或批次号、起始号不是正整数、离线版之前的旧点货表、扫码点货选的不是新版汇总表。
 只 ⚠ 提醒：`异常拦截状态` 不是 `已出库`（包裹可能还没到仓）；SKU 名字像套件但对照表里没有（对照表过期）；credit 除不尽 / 单价不一致。
 **离线后不再检查**（Odoo 导入时才会报）：汇总号已被占用、产品已归档 / 非库存品、SKU 在 Odoo 不存在、多组件套件（对照表里没有）。
 
@@ -986,6 +1003,7 @@ Python + pandas + openpyxl。
 - [x] **面单按 SKU 聚合 + 分隔页**（`build_excel.order_by_sku` + `sort_labels.render_separators`，ISSUES [拣货面单] O）：2026-11-24 转正为默认，VOTool 阶段一固定用它（ISSUES [拣货面单] R；CLI `--face-order time` 可回到老排列），选单照旧，面单按货成组（套件归基础品、总件数多的先打包、组内多件单在前且按面单生成时间、多品订单最后，ISSUES [拣货面单] Q）；隐藏 sheet `分隔页` → 面单排序在运单 ≥3 张的 SKU 组下面插分隔页（ISSUES [拣货面单] P；要 reportlab（已进 requirements.txt 与 VOTool.exe）+ 中文字体）。
 - [x] **LP 清单**（`build_excel.build_lp_text` / `_write_lplist`，ISSUES [拣货面单] M）：阶段一每店多出 `…LP清单.txt`，取自 `build_scanlist`（与扫码清单同源同批），每 100 个一段（天猫一次下载上限），供操作员复制去天猫下载面单，再走面单排序。
 - [ ] **入库批次扫码录入**（`lot_entry/lot_scan.py` + `lot_scan_gui.py`，ISSUES [入库批次] R11，2026-12-18）：VOTool「入库批次」页「扫码录入」→ 选供应商 → 扫 PZN 条码 → 录批次 / MHD / 数量（累加、多批次、改、删、撤销）→ 直接出 Lot_Import + Lot_Check（调 `build_import`，与走录入表同格式，单测逐格对过）；每步原子存盘 + 操作记录，重开同一份导出可续录。Mac 上无头驱动通过；**待 Windows 重打 VOTool.exe、扫码枪实扫、真导一次**。二期 DataMatrix（R15，2026-12-18）：扫处方药二维码自动填批次 / MHD、停在数量格；DS2208 扫二维码不带回车，靠停顿 0.3 秒结束；同一盒按序列号拦重复；模拟按键通过，**待仓库真枪实扫**。
+- [ ] **天猫退货扫码点货**（`return_intake/return_scan*.py`，ISSUES [退货入库] C，2026-12-19）：不填点货表——扫面单 LP → 扫产品录批次 / MHD / 数量、不可售、多出产品 → 窗口里直接出差异清单 + PO 导入表，PO 确认后同一窗口出批次导入表；扫码录入界面与入库批次共用（`common/scancode.py` / `scan_session.py` / `scan_tk.py`，`lot_scan` 原名转发）；Excel 点货表留作后备（`sheet --with-sheet`）。单测 + Mac 无头驱动（窗口 + VOTool）通过；**待 Windows 重打 VOTool.exe、仓库真枪点一批、Odoo 真导一次**。
 - [ ] **天猫退货入库**（`return_intake/`，ISSUES [退货入库] A / B）：sheet / po 已用 汇总138 真实数据核对（汇总表、PO 与手工版逐格一致）；12-07 改为离线 + Credit 导入表 + VOTool 标签页，Credit 导入已在 Odoo 实测通过（税率正确），新 PO 表头待实测；仓库实填点货表与 lot 一步待实测。
 - [x] **套件对照表离线**（`vo_orders/export_kits.py` + `safety_dynamic.load_kits` / `build_excel.load_kit_map`，ISSUES [拣货面单] S）：程序旁有 `套件对照表.csv` 就只用它、不连 Odoo；没有才连 Odoo。
 - [x] **面单排序**（`vo_orders/sort_labels.py` + VOTool「面单排序」页，ISSUES [拣货面单] L）：天猫下载的面单 PDF（每份 ≤100 页）按每页 LP 号对上拣货表+面单「面单」sheet 的 `VO Tracking No`，重排合并成一份；某页无 LP/多 LP、同单两页、同一 PDF 选两次、缺单、多单任一出现就整份不出（CLI 退出码 2，GUI 弹窗 + 日志列全）。依赖 `pypdfium2`（进主 requirements）。

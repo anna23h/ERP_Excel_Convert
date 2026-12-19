@@ -9,6 +9,7 @@
 另有「货代合并」「箱单」「入库批次」「退货入库」四个标签页，与拉单两阶段互不相干，各自独立使用。
 """
 import os
+import re
 import sys
 import threading
 import traceback
@@ -30,6 +31,7 @@ from packing_list import packing_list  # noqa: E402
 from lot_entry import lot_entry  # noqa: E402
 from lot_entry import lot_scan_gui  # noqa: E402
 from return_intake import return_intake  # noqa: E402
+from return_intake import return_scan_gui  # noqa: E402
 
 EXCEL_TYPES = [("Excel / CSV", "*.xlsx *.xls *.csv"), ("所有文件", "*.*")]
 PDF_TYPES = [("PDF", "*.pdf"), ("所有文件", "*.*")]
@@ -102,6 +104,9 @@ class App:
         # 退货入库（ISSUES: [退货入库] B）：离线，三步各一个按钮
         self.ri_exports = tk.StringVar()       # 天猫异常拦截订单导出(可多份)
         self.ri_start = tk.StringVar()         # 起始汇总号
+        self.ri_with_sheet = tk.BooleanVar(value=False)   # 另出 Excel 点货表(后备，[退货入库] C)
+        self.ri_summary = tk.StringVar()       # ① 出的 汇总N.xlsx → 扫码点货
+        self.ri_fallback = tk.BooleanVar(value=False)     # 显示 Excel 点货表后备区
         self.ri_sheets = tk.StringVar()        # 填好的点货表(可多份)
         self.ri_picking = tk.StringVar()       # Odoo 入库单导出
 
@@ -297,7 +302,7 @@ class App:
                        "每一步自动保存，死机或关掉后再打开同一份导出可以接着录。").pack(anchor="w", pady=(16, 6))
         self._action_row(t5, "▶  扫码录入", self._run_lot_scan, open_btn=False)
 
-        # 退货入库标签(ISSUES: [退货入库] B)：天猫退货包裹 → 点货表 + credit → PO → 批次，全程不连 Odoo
+        # 退货入库标签(ISSUES: [退货入库] B / C)：天猫退货包裹 → 汇总表 + credit → 扫码点货(窗口里出 PO、批次)，全程不连 Odoo
         t6 = ttk.Frame(nb, padding=14); nb.add(t6, text="  退货入库  ")
         self._file_row(t6, "退货订单导出:", self.ri_exports, multi=True)
         fr6 = ttk.Frame(t6); fr6.pack(fill="x", pady=4)
@@ -307,13 +312,23 @@ class App:
         ttk.Label(fr6, text="必填", width=4, font=("", 9), foreground="#2563eb").pack(side="right", padx=(4, 0))
         self._hint(t6, "① 天猫后台「异常拦截」按退货申请批次导出的订单明细(VoAbnormalOrderExport，可多份)。"
                        "同一大包为一批，依次编号 汇总N、N+1…；起始号自己确认 Odoo 里还没用过。")
-        self._action_row(t6, "①  点货表 + Credit", self._run_ri_sheet, open_btn=False, pady=(4, 10))
-        self._file_row(t6, "填好的点货表:", self.ri_sheets, multi=True)
-        self._hint(t6, "② 仓库填好的 点货表_汇总N.xlsx(可多份) → 差异清单 + PO 导入表。")
-        self._action_row(t6, "②  差异清单 + PO", self._run_ri_po, open_btn=False, pady=(4, 10))
-        self._file_row(t6, "入库单导出:", self.ri_picking)
-        self._hint(t6, "③ PO 在 Odoo 确认后导出它的入库单(入库批次同一导出模板)，配上面的点货表 → 批次导入表。")
-        self._action_row(t6, "③  批次导入表", self._run_ri_lot, pady=(4, 0))
+        self._action_row(t6, "①  汇总表 + Credit", self._run_ri_sheet, open_btn=False, pady=(4, 10))
+        self._file_row(t6, "汇总表:", self.ri_summary)
+        self._hint(t6, "② 选 ① 出的 汇总N.xlsx(跑完 ① 自动填好) → 扫码点货：扫面单 LP 码，再扫包裹里的产品、录批次 / MHD / 数量。"
+                       "点完在窗口里点「出 PO + 差异清单」；PO 在 Odoo 确认、导出入库单后，回窗口点「出批次导入表…」。"
+                       "每一步自动保存，关掉再打开同一张汇总表可以接着点。")
+        self._action_row(t6, "②  扫码点货", self._run_ri_scan, pady=(4, 10))
+        # 后备(用户 12-19 定保留)：扫码枪坏了时走 Excel 点货表手填，平时收起
+        ttk.Checkbutton(t6, text="扫码枪坏了？显示 Excel 点货表手填(后备)", variable=self.ri_fallback,
+                        command=self._ri_toggle_fallback).pack(anchor="w", pady=(10, 0))
+        fb = self.ri_fb_frame = ttk.Frame(t6)
+        ttk.Checkbutton(fb, text="① 时同时出 Excel 点货表", variable=self.ri_with_sheet).pack(anchor="w", pady=(4, 4))
+        self._file_row(fb, "填好的点货表:", self.ri_sheets, multi=True)
+        self._hint(fb, "仓库填好的 点货表_汇总N.xlsx(可多份) → 差异清单 + PO 导入表。")
+        self._action_row(fb, "差异清单 + PO", self._run_ri_po, open_btn=False, pady=(4, 10))
+        self._file_row(fb, "入库单导出:", self.ri_picking)
+        self._hint(fb, "PO 在 Odoo 确认后导出它的入库单(入库批次同一导出模板)，配上面的点货表 → 批次导入表。")
+        self._action_row(fb, "批次导入表", self._run_ri_lot, pady=(4, 0))
 
     # ---------- helpers ----------
     def _pick_file(self, var, types=EXCEL_TYPES):
@@ -559,9 +574,36 @@ class App:
         if not start.isdigit() or int(start) <= 0:
             messagebox.showwarning("起始汇总号", "请填起始汇总号(正整数，如 139)")
             return
-        self._write("【退货入库 ①】读退货订单导出 → 汇总表 + 点货表 + Credit 导入表…")
+        with_sheet = self.ri_with_sheet.get()
+        self._write("【退货入库 ①】读退货订单导出 → 汇总表 + Credit 导入表%s…" % (" + 点货表" if with_sheet else ""))
         outdir = self.outdir.get()
-        self._bg(lambda: self._ri_call(return_intake.cmd_sheet, exports, int(start), outdir))
+
+        def sheet(*a):
+            files, lines = return_intake.cmd_sheet(*a)
+            summ = [f for f in files if re.fullmatch(r"汇总\d+\.xlsx", os.path.basename(f))]
+            if summ:                                   # 扫码点货的输入顺手填好(几批时先填第一批)
+                self.root.after(0, lambda: self.ri_summary.set(summ[0]))
+                if len(summ) > 1:
+                    lines.append("共 %d 批：扫码点货先填了第一批，其余批次点完后在「汇总表」里换" % len(summ))
+            return files, lines
+        self._bg(lambda: self._ri_call(sheet, exports, int(start), outdir, None, with_sheet))
+
+    def _ri_toggle_fallback(self):
+        if self.ri_fallback.get():
+            self.ri_fb_frame.pack(fill="x")
+        else:
+            self.ri_fb_frame.pack_forget()
+
+    def _run_ri_scan(self):
+        path = self.ri_summary.get().strip()
+        if not path:
+            messagebox.showwarning("缺少文件", "请先选 ① 出的 汇总N.xlsx")
+            return
+        outdir = self.outdir.get()
+        os.makedirs(outdir, exist_ok=True)
+        self._write("【扫码点货】打开 " + os.path.basename(path))
+        return_scan_gui.open_scan(self.root, path, outdir,
+                                  on_export=lambda lines: [self._write(ln) for ln in lines])
 
     def _run_ri_po(self):
         sheets = [p.strip() for p in self.ri_sheets.get().split(";") if p.strip()]

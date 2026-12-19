@@ -97,6 +97,9 @@ Odoo 入库单导出 ──①──> Lot_Entry_*.xlsx ──操作员填──>
 不打印、不抄写：同一份 Odoo 入库单导出 → 扫 PZN 条码 → 在电脑上录 → **直接出 `Lot_Import` / `Lot_Check`**，不经录入表、不经 ②。
 校验与导入格式全部调本目录 `lot_entry.py` 的现成函数（`read_export` / `group_by_vendor` / `parse_mhd` / `check_block` / `build_import`），
 同样的录入，走扫码与走录入表出来的导入表逐格相同（单测对过）。打印录入表那条路保留，两条任选。
+条码 / 二维码解析、录入会话骨架（录 / 改 / 删 / 撤销 / 存盘）和扫码窗口骨架（软键盘、录入画面）2026-12-19 搬进 `common/scancode.py`、
+`common/scan_session.py`、`common/scan_tk.py`，与退货扫码点货（`return_intake/return_scan*.py`，ISSUES [退货入库] C）共用；
+`lot_scan.py` / `lot_scan_gui.py` 原名转发，这里只剩「按供应商」的部分和出表。改扫码录入的行为，多半要改 common 里的，两边一起生效。
 
 ```
 Odoo 入库单导出 ──> 扫码窗口（选供应商 → 扫码 → 批次 / MHD / 数量）──> Lot_Import_*.xlsx + Lot_Check_*.xlsx ──> 导入 Odoo
