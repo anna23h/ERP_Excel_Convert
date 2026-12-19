@@ -255,6 +255,18 @@ def test_api_scan_lookup_health_and_pages(live):
     assert app["store"].q("SELECT action FROM access_log") == [{"action": "lookup"}]
 
 
+def test_api_scan_accepts_direct_ship_waybills(live):
+    """三渠道混扫（ISSUES-扫码回流 [扫码] D）：直邮 PTYY / SF 运单和 LP 一样进 scans、一样能查、各自开始 / 结束。"""
+    app, base = live
+    for no in ("ptyy00000000010", "SF0000000000123", "LP0001"):
+        assert json.loads(_req(base + "/api/scan", {"tracking_no": no, "at": S.utc_iso(time.time() - 60)})[2])["kind"] == "start"
+    assert json.loads(_req(base + "/api/scan", {"tracking_no": "LP0001"})[2])["kind"] == "end"
+    assert json.loads(_req(base + "/api/lookup?no=PTYY00000000010")[2])["scans"][0]["desk_id"] == "DESK1"
+    assert json.loads(_req(base + "/api/lookup?no=sf0000000000123")[2])["scans"]
+    page = _req(base + "/scan")[2].decode("utf-8")
+    assert "PTYY" in page and "不在 SF 清单" in page                      # 托管的是新版扫码页
+
+
 def test_clip_range_request(live, tmp_path):
     app, base = live
     st = app["store"]

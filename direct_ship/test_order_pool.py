@@ -198,3 +198,59 @@ def test_confirm_sheet_round_trips_through_cancel(pool):
     assert P.main(["cancel", f, "--customer", "X"]) == 0
     assert opened(P.load_events(P.pool_dir("X"))) == {("O1", A): 1}
     assert P.main(["cancel", "--orders", "O99", "--customer", "X"]) == 2
+
+
+# —— 扫码清单 / 扫码页导出的 CSV（ISSUES-扫码回流 [扫码] D）——
+def _csv(path, rows):
+    import csv
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerows(rows)
+    return str(path)
+
+
+def test_write_scanlist_groups_waybill_lines_and_skips_missing(tmp_path):
+    p = tmp_path / "s.csv"
+    ls = [dict(R("O1", A, 2, "SF0000000000001"), state=P.READY, use=B_), dict(R("O2", C, 1, ""), state=P.MOVE),
+          dict(R("O1", C, 1, "SF0000000000001"), state=P.READY, use=None), dict(R("O3", A, 1, "SF0000000000002"), state=P.MOVE)]
+    n, miss = P.write_scanlist(str(p), "K", ls)
+    rows = D.read_sheet_rows(str(p))
+    assert (n, miss) == (2, ["O2"]) and list(rows[0]) == P.SCAN_HEADS
+    assert [r[:5] for r in rows[1:]] == [("1", "SF0000000000001", "O1", B_, "2"), ("1", "SF0000000000001", "O1", C, "1"),
+                                         ("2", "SF0000000000002", "O3", A, "1")]
+    assert all(r[5] == "K" for r in rows[1:])
+
+
+def test_cli_scanlist_from_customer_sheet_without_pool(pool, capsys, monkeypatch):
+    out = pool / "out"
+    src = sheet(pool / "a.xlsx", [("", "O1", " SF0000000000001", A, "x", 1, "某某"), ("", "O2", "SF0000000000002", B_, "y", 2, "某某"),
+                                  ("", "O3", "", A, "x", 1, "某某")])
+    assert P.main(["scanlist", src, src, "--customer", "K", "-o", str(out)]) == 0
+    f = next(out.glob("直邮扫码清单_K_*.csv"))
+    rows = D.read_sheet_rows(str(f))
+    assert [r[1:5] for r in rows[1:]] == [("SF0000000000001", "O1", A, "1"), ("SF0000000000002", "O2", B_, "2")]
+    assert "某某" not in f.read_text(encoding="utf-8-sig")
+    assert "O3" in capsys.readouterr().out
+    assert not (pool / "output" / "direct_ship" / "订单池").exists()          # 不进池
+
+
+def test_ship_reads_scan_export_csv(pool):
+    P.main(["import", sheet(pool / "a.xlsx", [("", "1000000000000000001", "SF1", "01234567", "x", 1, ""),
+                                               ("", "O2", "SF2", B_, "x", 1, "")]), "--customer", "X"])
+    f = _csv(pool / "直邮实际发货_X_20260102.csv",
+             [["店铺", "订单号", "快递单号", "商品PNZ码", "销售数量"], ["X", "1000000000000000001", "SF1", "01234567", "1"]])
+    assert P.main(["ship", f, "--date", "2026-01-02", "--customer", "X"]) == 0
+    assert opened(P.load_events(P.pool_dir("X"))) == {("O2", B_): 1}
+    qty, parcels, n = D.read_shipments(f)
+    assert (dict(qty), parcels, n) == ({"01234567": 1}, 1, 1)
+
+
+def test_plan_also_writes_scanlist_of_shippable_orders(pool, monkeypatch):
+    P.main(["import", sheet(pool / "a.xlsx", [("2026-01-01 08:00:00", "O1", "PTYY00000000010", A, "x", 1, ""),
+                                               ("2026-01-01 09:00:00", "O2", "PTYY00000000020", B_, "x", 1, ""),
+                                               ("2026-01-01 10:00:00", "O3", "PTYY00000000030", C, "x", 1, "")]),
+            "--customer", "X"])
+    monkeypatch.setattr(P, "odoo_state", lambda m, codes: ({A: 5, B_: 5}, {A: 5}, {B_: 5}, set(), []))
+    files, _ = P.cmd_plan("X", "S1", str(pool / "out"))
+    rows = D.read_sheet_rows(files[2])
+    assert os.path.basename(files[2]).startswith("直邮扫码清单_X_")
+    assert [(r[1], r[6]) for r in rows[1:]] == [("PTYY00000000010", P.READY), ("PTYY00000000020", P.MOVE)]   # 缺货的 O3 不进

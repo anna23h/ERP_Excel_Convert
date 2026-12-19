@@ -4,9 +4,10 @@
 每张单从「客户发来」到「寄出 / 取消」都留在池里；没寄出的自动进下一次分单，不用人记。
 
     import  客户的发货表（周末的也要导）→ 进池。键 = 订单号 + 商品码，重复导入不重复算。
-    ship    仓库的实际发货表（带订单号）→ 核销。
+    ship    仓库的实际发货表（带订单号；xlsx，或扫码页导出的「直邮实际发货_….csv」）→ 核销。
     cancel  客户回填的补订确认表（「还要发吗」写了「取消」的行），或 --orders 直接给订单号。
-    plan    未发订单按下单时间排队，分四份 + 还要补订多少；另出一张给客户填的确认表。只读 Odoo。
+    plan    未发订单按下单时间排队，分四份 + 还要补订多少；另出一张给客户填的确认表，和一份扫码清单（可直接发 + 待调拨）。只读 Odoo。
+    scanlist 不连 Odoo、不进池：把客户的发货表直接转成扫码清单（没有主单 / 订单池的客户用，比如 SF 运单那家）。
     status  不连 Odoo，看每张发货表还剩几单没发。
 
 口径：
@@ -22,6 +23,7 @@
 退出码：0 成功（要留意的以 ⚠ 打印）；1 输入 / 用法错误；2 护栏停下（不写入、不出表）。
 """
 import argparse
+import csv
 import hashlib
 import html
 import json
@@ -90,10 +92,9 @@ def _text(v):
 def read_orders(path):
     """发货表 / 实际发货表 → [dict(order, code, qty, track, time, name)]。任何一行缺订单号 / 商品码 / 件数就整张停。"""
     try:
-        wb = load_workbook(path, read_only=True, data_only=True)
+        rows = D.read_sheet_rows(path)
     except Exception as e:
         raise D.InputError(f"打不开 {path}：{e}")
-    rows = list(wb.worksheets[0].iter_rows(values_only=True))
     need = (D.ORDER_HEADS, D.PZN_HEADS, D.QTY_HEADS)
     hdr = next((i for i, r in enumerate(rows[:10]) if all(D._find_col(r, h) is not None for h in need)), None)
     if hdr is None:
@@ -570,6 +571,48 @@ def status_lines(events):
     return msg + [f"  {s}：{len(o)} 单，剩 {len(left[s])}" for s, o in tot.items()]
 
 
+SCAN_HEADS = ["序号", "运单号", "订单号", "商品PNZ码", "件数", "店", "状态"]
+
+
+def write_scanlist(path, customer, lines):
+    """扫码页（扫码/扫码回流.html）的直邮白名单（ISSUES-扫码回流 [扫码] D）。一包多品占多行，同一运单号的行连着放、序号相同。
+    「店」= 客户简称：扫码页按它分开计数、导出「直邮实际发货_{店}_{日期}.csv」。不写品名和收件人。→ (单数, 没有运单号的订单)。"""
+    by_track, no_track = OrderedDict(), []
+    for l in lines:
+        if l["track"]:
+            by_track.setdefault(l["track"], []).append(l)
+        else:
+            no_track.append(l["order"])
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(SCAN_HEADS)
+        for i, (track, ls) in enumerate(by_track.items(), 1):
+            for l in ls:
+                w.writerow([i, track, l["order"], l.get("use") or l["code"], l["qty"], customer, l.get("state", "")])
+    return len(by_track), sorted(set(no_track))
+
+
+def scanlist_name(folder, customer, day):
+    return unique_path(os.path.join(folder, f"直邮扫码清单_{customer}_{day.strftime('%Y%m%d')}.csv"))
+
+
+def cmd_scanlist(customer, paths, out):
+    parsed = [(p, read_orders(p)) for p in paths]                # 全部读得懂才写
+    lines, seen = [], set()
+    for _, rows in parsed:
+        for r in rows:
+            k = (r["order"], r["code"], r["track"])
+            if k not in seen:                                     # 同一张表导两次 / 两张表有重复行：只算一次
+                seen.add(k)
+                lines.append(r)
+    path = scanlist_name(D.outdir_for(out), customer, date.today())
+    n, miss = write_scanlist(path, customer, lines)
+    msg = [f"✓ 扫码清单 {n} 单 {sum(l['qty'] for l in lines if l['track'])} 件（{len(parsed)} 张表）"]
+    if miss:
+        msg.append(f"⚠ {len(miss)} 单没有运单号，没进清单：" + "、".join(miss[:8]) + ("…" if len(miss) > 8 else ""))
+    return [path], msg
+
+
 def cmd_plan(customer, master_no, out):
     events = load_events(pool_dir(customer))
     if not events:
@@ -599,6 +642,10 @@ def cmd_plan(customer, master_no, out):
              unique_path(os.path.join(folder, f"直邮补订确认_{customer}_{stamp}.xlsx"))]
     write_plan(files[0], opened, restock, today)
     write_confirm(files[1], opened, restock)
+    files.append(scanlist_name(folder, customer, today))
+    n_scan, miss = write_scanlist(files[2], customer, [l for l in opened if l["state"] in (READY, MOVE)])
+    if miss:
+        warns.append(f"{len(miss)} 单可发但没有运单号，没进扫码清单：" + "、".join(miss[:8]) + ("…" if len(miss) > 8 else ""))
     n = Counter(s for _, s in {(l["order"], l["state"]) for l in opened})
     msg = [f"{customer} 未发 {len({l['order'] for l in opened})} 单 {sum(l['qty'] for l in opened)} 件："
            + "，".join(f"{s} {n[s]}" for s in STATES)]
@@ -619,11 +666,14 @@ def main(argv=None):
     c = sub.add_parser("cancel", help="客户取消的订单")
     c.add_argument("sheets", nargs="*", help="客户回填的补订确认表")
     c.add_argument("--orders", nargs="+", default=[], help="直接给订单号")
-    p = sub.add_parser("plan", help="分单：可直接发 / 待调拨 / 已订等货 / 需补订，另出给客户的补订确认表")
+    p = sub.add_parser("plan", help="分单：可直接发 / 待调拨 / 已订等货 / 需补订，另出给客户的补订确认表和扫码清单")
     p.add_argument("--master", required=True, help="主单号，如 S04209")
     p.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
     s = sub.add_parser("status", help="每张发货表还剩几单没发（不连 Odoo）")
-    for x in (a, b, c, p, s):
+    k = sub.add_parser("scanlist", help="不连 Odoo、不进池：客户发货表 → 扫码页的直邮扫码清单")
+    k.add_argument("sheets", nargs="+")
+    k.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
+    for x in (a, b, c, p, s, k):
         x.add_argument("--customer", required=True, help="客户简称，决定用哪个池（各次要写一样）")
     args = ap.parse_args(argv)
     files = []
@@ -640,6 +690,8 @@ def main(argv=None):
             msg = cmd_cancel(args.customer, args.sheets, args.orders)
         elif args.cmd == "plan":
             files, msg = cmd_plan(args.customer, args.master, args.out)
+        elif args.cmd == "scanlist":
+            files, msg = cmd_scanlist(args.customer, args.sheets, args.out)
         else:
             msg = status_lines(load_events(pool_dir(args.customer)))
     except D.InputError as e:

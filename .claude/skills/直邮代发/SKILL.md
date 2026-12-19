@@ -63,7 +63,10 @@ python3 -m direct_ship.order_pool import "<客户发货表.xlsx>" --customer <�
 python3 -m direct_ship.order_pool ship "<实际发货表.xlsx>" --date <发货日> --customer <客户>
 python3 -m direct_ship.order_pool plan --master S04209 --customer <客户>
 python3 -m direct_ship.order_pool cancel "<客户回填的确认表.xlsx>" --customer <客户>
+python3 -m direct_ship.order_pool scanlist "<客户发货表.xlsx>" --customer <客户>   # 没有主单的客户：只出扫码清单
 ```
+
+- 打包台扫码（ISSUES-扫码回流 [扫码] D）：`plan` / `scanlist` 出的 `直邮扫码清单_….csv` 交仓库载入扫码页；扫码页导出的 `直邮实际发货_<客户>_<日期>.csv` 就是实际发货表，`so` 和 `ship` 直接用（CSV 也认）。`直邮未知来源_PT_…csv` 是清单外扫到的，交用户核对，不要直接导。
 
 - 两种表别弄混：**客户发来的**（当天所有新订单）走 `import`；**仓库实际寄出的**走 `ship`，`so` 也用这张。分不清就问用户。
 - `--customer` 每次写一样（看 `output/direct_ship/订单池/` 下已有的文件夹名）；`ship --date` 要和每日 SO 的发货日一致。

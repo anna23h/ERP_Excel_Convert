@@ -136,23 +136,26 @@
 "use strict";
 // —— 运单扫码回流（单文件，零依赖）——
 // 载入 stage1 产出的 `YYYY年MM月DD日{店}{n}单 扫码清单.csv` 作封闭白名单；扫 LP(=Tracking) 校验三态：
-//   清单内+首次 → 绿 + 确认音 + 记录 ; 清单内+重复 → 红 + 报警 + 拒绝 ; 不在清单 → 红 + 报警 + 拒绝
+//   清单内+首次 → 绿 + 确认音 + 记录 ; 清单内+重复 → 红 + 报警 + 拒绝 ; 名单外 LP → 黄 + 记录 ; 认不出 → 红 + 拒绝
 // 声音为主异常通道；红色状态挂到下一次成功扫描。收工导出 `有货清单{店}.csv` 投 stage2「有货订单清单」入口。
+// 三渠道混扫（ISSUES-扫码回流 [扫码] D）：同台还会扫直邮的 PTYY / SF 运单，按前缀认渠道，各自计数、各自分批清点，
+// 导出时直邮按清单「店」列各出一份「直邮实际发货_{店}_{日期}.csv」给 direct_ship so / order_pool ship。LP 的规则与产出不变。
 
 const $ = id => document.getElementById(id);
 const body = document.body;
 
-let whitelist = new Map();   // 归一化 Tracking(LP) -> { ref, seq, track, store }（多店合并）
-let scanned = new Map();     // 命中白名单的已扫 Tracking -> { ref, seq, track, store, at }（=各店有货集合）
-let offlist = new Map();     // 名单外(未知来源)已扫 LP -> { track, at }（黄屏记录，单独导出）
+let whitelist = new Map();   // 归一化运单号 -> { ref, seq, track, store, chan, lines? }（多店合并；直邮的 lines=[{ref,pzn,qty}]）
+let scanned = new Map();     // 命中白名单的已扫运单号 -> { ref, seq, track, store, chan, lines?, at }（=各店有货集合）
+let offlist = new Map();     // 名单外(未知来源)已扫 LP / PTYY -> { track, chan, at }（黄屏记录，单独导出）
 let buf = "";                // 扫码枪逐字符缓冲
 let lastKeyTs = 0;
 
 // —— 分批清点：每扫满 N 件停一次，把「收工清点」拆进扫描过程，把误差定位范围从全天缩到 N ——
 let cpEnabled = true;        // 默认开启（可在底栏关闭）
 let cpN = 10;               // 每批件数；与打包员定的物理单元容量对齐（现场核验后可在页面上改）
-let cpSince = 0;            // 距上次检查点已成功扫入的件数（只计绿色，重复/未知来源不计）
-let cpLog = [];            // 检查点记录 [{idx,at,size,result:'ok'|'mismatch',final}]，供刷新恢复与收工复盘
+let cpSince = { LP: 0 };    // 各渠道距上次检查点已扫入的件数（三家承运商各一摞，分开数）。天猫只计绿色；直邮绿 + 黄都计（都是要交承运商的包裹）
+let cpShow = "LP";          // 进度条显示哪个渠道（最近一次计数的那个）
+let cpLog = [];            // 检查点记录 [{idx,at,size,result:'ok'|'mismatch',final,chan}]，供刷新恢复与收工复盘
 let cpActive = false;      // 浮层展示中 → 扫码暂停，让操作员专心清点
 let cpCur = null;         // 当前浮层 { size, final }
 let cpPending = null;     // 收尾检查点（收工导出触发）ack 后要执行的回调
@@ -184,7 +187,16 @@ setInterval(tick, 1000); tick();
 
 // —— 归一化 ——
 const norm = s => String(s == null ? "" : s).trim().toUpperCase();
-const isLP = s => /^LP\d+$/.test(s);          // LP 结构（LP+数字）；不匹配=非 LP 格式
+// 渠道：按运单号前缀认（ISSUES-扫码回流 [扫码] D）。客户名不写进本文件（仓库公开），直邮的「店」取自扫码清单的「店」列。
+//   needList：必须在已载入的清单里才算——天猫面单上本来就有 SF 号的条码，名单外的 SF 当误扫红屏，也不通知录像。
+const CHANNELS = [
+  { key: "LP", re: /^LP\d+$/,      name: "天猫" },
+  { key: "PT", re: /^PTYY\d{11}$/, name: "直邮 PT", direct: true },
+  { key: "SF", re: /^SF\d{13}$/,   name: "直邮 SF", direct: true, needList: true },
+];
+const CH = Object.fromEntries(CHANNELS.map(c => [c.key, c]));
+const chanOf = s => CHANNELS.find(c => c.re.test(s)) || null;
+const chanKey = s => (chanOf(norm(s)) || CH.LP).key;   // 认不出前缀的清单行 / 老存档按天猫算（老清单全是 LP）
 
 // —— CSV 解析（简单：本文件字段无逗号/引号，按行列切；剥 utf-8-sig BOM）——
 function parseCSV(text) {
@@ -214,8 +226,19 @@ function setState(kind, big, seq, detail, sub) {
   $("detail").innerHTML = detail || "";
   $("sub").textContent = sub || "";
 }
+function usedChans() {                       // 今天出现过的渠道（清单 / 已扫 / 名单外），按 CHANNELS 顺序
+  const seen = new Set();
+  for (const m of [whitelist, scanned, offlist]) for (const v of m.values()) seen.add(v.chan || "LP");
+  return CHANNELS.map(c => c.key).filter(k => seen.has(k));
+}
+const mixed = () => usedChans().some(k => k !== "LP");   // 只有天猫时，界面和原来一模一样
 function updateCount() {
-  $("count").innerHTML = '已扫 ' + scanned.size + ' <small>/ ' + whitelist.size + ' 单</small>';
+  if (!mixed()) $("count").innerHTML = '已扫 ' + scanned.size + ' <small>/ ' + whitelist.size + ' 单</small>';
+  else {
+    const n = (m, k) => [...m.values()].filter(v => (v.chan || "LP") === k).length;
+    $("count").innerHTML = usedChans().map(k => CH[k].name + ' ' + (n(scanned, k) + n(offlist, k)) +
+      (n(whitelist, k) ? ' <small>/ ' + n(whitelist, k) + '</small>' : '')).join(' <small>·</small> ');   // 没载入该渠道清单就不写「/ 0」
+  }
   const u = $("unknown");
   u.textContent = '未知来源 ' + offlist.size;
   u.classList.toggle("hot", offlist.size > 0);
@@ -234,7 +257,8 @@ function renderCpBar() {
   bar.hidden = false;
   while (bar.children.length > cpN) bar.removeChild(bar.lastChild);   // 增量增删（cpN 变了才动），不整段重建
   while (bar.children.length < cpN) { const s = document.createElement("span"); s.className = "seg"; bar.appendChild(s); }
-  for (let i = 0; i < cpN; i++) bar.children[i].className = "seg" + (i < cpSince ? " on" : "");
+  const x = cpSince[cpShow] || 0;
+  for (let i = 0; i < cpN; i++) bar.children[i].className = "seg" + (i < x ? " on" : "");
 }
 // —— 分批清点 —— 顶栏「本批 x/N」+ 对不上累计 + 进度条；关闭时全隐藏
 function updateCpProg() {
@@ -242,7 +266,9 @@ function updateCpProg() {
   if (!cpEnabled) { el.hidden = true; renderCpBar(); return; }
   el.hidden = false;
   const miss = cpLog.filter(c => c.result === "mismatch").length;
-  el.textContent = "本批 " + cpSince + "/" + cpN + (miss ? "  对不上 " + miss : "");
+  el.textContent = (mixed()
+    ? "本批 " + usedChans().map(k => CH[k].name + " " + (cpSince[k] || 0) + "/" + cpN).join(" · ")
+    : "本批 " + (cpSince.LP || 0) + "/" + cpN) + (miss ? "  对不上 " + miss : "");
   el.classList.toggle("hot", miss > 0);
   renderCpBar();
 }
@@ -253,23 +279,31 @@ function syncCpUI() {
   $("cpcfg").classList.toggle("off", !cpEnabled);
   updateCpProg();
 }
-// 弹出检查点浮层：size=本批应有件数；final=收尾批（不足 N）；onAck=点掉后要跑的回调
-function showCheckpoint(size, final, onAck) {
-  cpActive = true; cpCur = { size, final: !!final }; cpPending = onAck || null;
-  $("cpbig").textContent = final ? "收尾清点" : "清点这一批";
-  $("cpsub").innerHTML = "应为 <b>" + size + "</b> 件，数一下刚才这一" + (final ? "批" : "摞") + "，对上再继续";
+// 弹出检查点浮层：size=本批应有件数；final=收尾批（不足 N）；onAck=点掉后要跑的回调；chan=哪个渠道的那一摞
+function showCheckpoint(size, final, onAck, chan) {
+  chan = chan || "LP";
+  cpActive = true; cpCur = { size, final: !!final, chan }; cpPending = onAck || null;
+  const who = mixed() ? " · " + CH[chan].name : "";
+  $("cpbig").textContent = (final ? "收尾清点" : "清点这一批") + who;
+  $("cpsub").innerHTML = "应为 <b>" + size + "</b> 件，数一下刚才这一" + (final ? "批" : "摞") +
+    (mixed() ? "<b>" + CH[chan].name + "</b>包裹" : "") + "，对上再继续";
   $("cp").hidden = false;
   beepCP();
 }
 // 点掉浮层：记录本检查点结果 → 归零本批计数 → 继续（或跑收尾回调）
 function ackCheckpoint(result) {
   if (!cpActive || !cpCur) return;
-  cpLog.push({ idx: cpLog.length + 1, at: new Date().toISOString(), size: cpCur.size, result, final: cpCur.final });
-  cpSince = 0; cpActive = false; cpCur = null;
+  cpLog.push({ idx: cpLog.length + 1, at: new Date().toISOString(), size: cpCur.size, result, final: cpCur.final, chan: cpCur.chan });
+  cpSince[cpCur.chan] = 0; cpActive = false; cpCur = null;
   $("cp").hidden = true; buf = "";          // 清掉浮层期间可能积累的杂散字符
   persist(); updateCpProg();
   const cb = cpPending; cpPending = null;
   if (cb) cb(result);
+}
+function cpCount(chan) {                      // 记入一件 → 该渠道本批 +1，满 N 弹清点
+  if (!cpEnabled) return;
+  cpSince[chan] = (cpSince[chan] || 0) + 1; cpShow = chan; updateCpProg();
+  if (cpSince[chan] >= cpN) showCheckpoint(cpN, false, null, chan);
 }
 $("cpok").addEventListener("click",  () => ackCheckpoint("ok"));
 $("cpbad").addEventListener("click", () => ackCheckpoint("mismatch"));
@@ -356,25 +390,26 @@ function mergePayload(raw) {
   let n = 0;
   for (const it of (d.whitelist || [])) {               // 先重建白名单：已扫恢复按白名单过滤，白名单须先在位
     const k = norm(it.track);
-    if (k && !whitelist.has(k)) whitelist.set(k, it);    // 只增不删（同日多份清单取并集，本工具白名单本就只增）
+    if (k && !whitelist.has(k)) whitelist.set(k, Object.assign({ chan: chanKey(k) }, it));    // 只增不删（同日多份清单取并集，本工具白名单本就只增）
   }
   for (const it of (d.scanned || [])) {
     const k = norm(it.track);
-    if (whitelist.has(k) && !scanned.has(k)) { scanned.set(k, it); n++; }
+    if (whitelist.has(k) && !scanned.has(k)) { scanned.set(k, Object.assign({ chan: chanKey(k) }, it)); n++; }
   }
   for (const it of (d.offlist || [])) {
     const k = norm(it.track);
     if (whitelist.has(k)) {                             // 之前名单外、现在其清单已载入 → 迁回有货集合
       if (!scanned.has(k)) {
         const w = whitelist.get(k);
-        scanned.set(k, { ref: w.ref, seq: w.seq, track: w.track, store: w.store, at: it.at }); n++;
+        scanned.set(k, { ref: w.ref, seq: w.seq, track: w.track, store: w.store, chan: w.chan, lines: w.lines, at: it.at }); n++;
       }
     } else if (!offlist.has(k)) {
-      offlist.set(k, it);
+      offlist.set(k, Object.assign({ chan: chanKey(k) }, it));
     }
   }
   if (d.cp) {                                            // 恢复分批清点位置：本批计数、检查点记录、配置
-    if (typeof d.cp.since === "number") cpSince = d.cp.since;
+    if (typeof d.cp.since === "number") cpSince = { LP: d.cp.since };          // 老存档：只有天猫一摞
+    else if (d.cp.since && typeof d.cp.since === "object") cpSince = Object.assign({ LP: 0 }, d.cp.since);
     if (Array.isArray(d.cp.log)) cpLog = d.cp.log;
     if (typeof d.cp.n === "number" && d.cp.n >= 1) cpN = d.cp.n;
     if (typeof d.cp.enabled === "boolean") cpEnabled = d.cp.enabled;
@@ -412,7 +447,7 @@ syncCpUI();                            // 启动即把分批清点默认态（�
 (async function startupRestore() {
   let restored = 0;
   try { restored = await restore(); } catch(e) {}
-  if (!whitelist.size) return;                       // 今日无存档（新的一天/新机器）→ 保持初始「载入清单」态
+  if (!whitelist.size && !offlist.size) return;      // 今日无存档（新的一天/新机器）→ 保持初始「载入清单」态
   $("export").disabled = false; $("reset").disabled = false;
   updateCount(); syncCpUI();                         // 恢复的已扫计数、分批清点进度/配置同步到界面
   const dist = new Map();
@@ -447,12 +482,24 @@ $("file").addEventListener("change", async e => {
     const cRef   = colOf(header, ["Order Reference", "订单号"]);
     const cSeq   = colOf(header, ["序号"]);
     const cStore = colOf(header, ["店", "channel", "渠道"]);
+    const cPzn   = colOf(header, ["商品PNZ码", "商品PZN码", "PZN"]);   // 直邮扫码清单（order_pool plan / scanlist）才有
+    const cQty   = colOf(header, ["件数", "销售数量", "数量"]);
     if (!cTrack || !cRef) { bad.push(f.name + "(缺列)"); continue; }
+    if (rows.some(r => (CH[chanKey(r[cTrack])] || {}).direct) && (!cPzn || !cQty)) { bad.push(f.name + "(直邮清单缺 商品PNZ码 / 件数 列)"); continue; }
+    const mine = new Set();                   // 本文件里已出现的运单号：一包多品占多行，并成一条
     for (const r of rows) {
       const k = norm(r[cTrack]);
       if (!k) continue;
       const st = cStore ? (r[cStore] || "") : "";
-      whitelist.set(k, { ref: r[cRef], seq: cSeq ? r[cSeq] : "", track: r[cTrack], store: st });
+      const chan = chanKey(k);
+      if (CH[chan].direct) {
+        const line = { ref: r[cRef], pzn: r[cPzn], qty: r[cQty] };
+        if (mine.has(k)) { whitelist.get(k).lines.push(line); continue; }
+        whitelist.set(k, { ref: r[cRef], seq: cSeq ? r[cSeq] : "", track: k, store: st, chan, lines: [line] });
+      } else {
+        whitelist.set(k, { ref: r[cRef], seq: cSeq ? r[cSeq] : "", track: r[cTrack], store: st, chan });
+      }
+      mine.add(k);
       anyOk = true;
     }
   }
@@ -481,7 +528,7 @@ $("file").addEventListener("change", async e => {
 
 // —— 打包录像联动（packing_video/，ISSUES [打包录像] A）——
 // 只在页面由录像服务托管（http://localhost:8765/scan）时启用；直接双击打开本文件（file://）时以下全部不生效，行为与原来一致。
-// LP 格式的扫码（绿/黄/重复都算，录像证据不依赖白名单）和 PAUSE 码旁路发给服务写 scans 表；
+// 认得出渠道的扫码（LP / PTYY 绿/黄/重复都算，录像证据不依赖白名单；SF 只认清单内的）和 PAUSE 码旁路发给服务写 scans 表；
 // 先进本地队列（带扫码时刻）再发，服务暂时连不上也不丢、不阻断扫码，恢复后按原时刻补发。
 const PV = location.protocol.startsWith("http");
 const PVQ = "pv_queue";
@@ -561,7 +608,13 @@ function handleScan(raw) {
     setState("idle", "暂停", "", PV ? "上一单的录像片段已结束。回来后直接扫下一单" : "本页没有连录像服务，暂停码不起作用", "");
     beepCP(); pushRecent("暂停", false); return;
   }
-  if (isLP(code)) {                             // 录像：不看白名单，只要是 LP 就记
+  const ch = chanOf(code);
+  if (ch && ch.needList && !whitelist.has(code)) {   // 名单外的 SF：多半是天猫面单上的 SF 码，红屏拒绝、不通知录像
+    setState("bad", "不在 SF 清单", "", "<b>可能扫到了天猫面单上的 SF 号</b>：天猫包裹请扫面单顶部 LP 一维码。" +
+      "直邮 SF 包裹要先载入当天的「直邮扫码清单」", code);
+    beepBad(); pushRecent("SF?", true); return;
+  }
+  if (ch) {                                     // 录像：不看白名单（SF 上面已要求在清单内），认得出渠道就记
     const k = pvKind(code);                     // 只在录像服务托管时有 end / fast；直接双击打开恒为 start，行为不变
     if (k === "fast") {
       setState("idle", "已忽略", "", "同号扫码过快（5 秒内），已忽略。这单打完再扫一次 = 结束", code);
@@ -573,41 +626,46 @@ function handleScan(raw) {
       beepOK(); pushRecent("结束", false); return;
     }
   }
-  if (whitelist.size === 0) {
+  if (whitelist.size === 0 && !(ch && ch.direct)) {   // 直邮 PTYY 的清单可以不载入（名单外黄屏照记）
     setState("bad", "未载入清单", "", "请先「载入扫码清单」再扫码", "");
     beepBad(); return;
   }
   const hit = whitelist.get(code);
   if (hit) {
+    const chan = hit.chan || "LP", tag = mixed() ? CH[chan].name + " · " : "";
     if (scanned.has(code)) {                    // 清单内 + 重复
       const s = scanned.get(code);
-      setState("bad", "重复", "序号 " + (s.seq||"?"), "该单已扫过，勿重复装箱", s.ref + "  " + s.track);
+      setState("bad", "重复", tag + "序号 " + (s.seq||"?"), "该单已扫过，勿重复装箱", s.ref + "  " + s.track);
       beepBad(); pushRecent("重复 " + (s.seq||"?"), true);
     } else {                                     // 清单内 + 首次 → 记录
-      const rec = { ref: hit.ref, seq: hit.seq, track: hit.track, store: hit.store, at: new Date().toISOString() };
-      scanned.set(code, rec); persist(); updateCount();
-      setState("ok", "OK", "序号 " + (hit.seq||"?"), hit.ref, hit.track);
+      const rec = { ref: hit.ref, seq: hit.seq, track: hit.track, store: hit.store, chan, at: new Date().toISOString() };
+      if (hit.lines) rec.lines = hit.lines;
+      scanned.set(code, rec); persist(); updateCount(); enableOut();
+      setState("ok", "OK", tag + "序号 " + (hit.seq||"?"), hit.ref + (CH[chan].direct && hit.store ? "（" + hit.store + "）" : ""), hit.track);
       beepOK(); pushRecent("✓ " + (hit.seq||"?"), false);
-      if (cpEnabled) {                           // 分批清点：只对成功记入有货的绿色扫描计数
-        cpSince++; updateCpProg();
-        if (cpSince >= cpN) showCheckpoint(cpN, false, null);
-      }
+      cpCount(chan);                             // 分批清点：成功记入有货的计数，各渠道分开
     }
-  } else if (isLP(code)) {                        // LP 结构但不在任何已载入清单
+  } else if (ch) {                                // 认得出渠道（LP / PTYY）但不在任何已载入清单
+    const lp = ch.key === "LP";
     if (offlist.has(code)) {                      // 名单外 + 重复
       setState("bad", "重复(未知来源)", "", "该未知来源运单已扫过，勿重复装箱", code);
       beepBad(); pushRecent("重复", true);
     } else {                                      // 名单外 + 首次 → 黄屏记录（不拒绝）
-      offlist.set(code, { track: code, at: new Date().toISOString() });
-      persist(); updateCount();
-      setState("warn", "未知来源", "已记录", "不在今日任何清单（可能昨日残留/串批）。<b>已记录</b>，收工核对", code);
+      offlist.set(code, { track: code, chan: ch.key, at: new Date().toISOString() });
+      persist(); updateCount(); enableOut();
+      setState("warn", lp ? "未知来源" : ch.name + " 名单外", "已记录", lp
+        ? "不在今日任何清单（可能昨日残留/串批）。<b>已记录</b>，收工核对"
+        : "不在今日的直邮扫码清单（没载入清单 / 缺货单 / 补发旧单）。<b>已记录</b>，收工核对", code);
       beepWarn(); pushRecent("未知 " + offlist.size, false);
+      if (!lp) cpCount(ch.key);                   // 直邮名单外也是要交承运商的包裹，一起数；天猫照旧只数绿色
     }
-  } else {                                        // 非 LP 结构（SF 号 / 订单号 / 二维码等）
-    setState("bad", "不是 LP 单号", "", "扫到了非 LP 条码（可能是 SF 号 / 订单号 / 二维码）。<b>请扫面单顶部 LP 一维码</b>", code);
+  } else {                                        // 认不出（订单号 / 二维码 / 截断的单号等）
+    setState("bad", "不是 LP 单号", "", (mixed() ? "不是 LP / PTYY / SF 运单号" : "扫到了非 LP 条码") +
+      "（可能是 SF 号 / 订单号 / 二维码）。<b>请扫面单顶部 LP 一维码</b>", code);
     beepBad(); pushRecent("非LP", true);
   }
 }
+function enableOut() { $("export").disabled = false; $("reset").disabled = false; }
 
 // —— 键盘楔入采集（扫码枪当键盘打字，末尾回车触发）——
 document.addEventListener("keydown", e => {
@@ -660,14 +718,24 @@ function makeZip(files) {                                // files: [{ name, byte
   const eocd = [].concat(u32(0x06054b50), u16(0), u16(0), u16(central.length), u16(central.length), u32(cdLen), u32(cdStart), u16(0));
   return new Blob([...parts, ...cd, new Uint8Array(eocd)], { type: "application/zip" });
 }
-$("export").addEventListener("click", () => {
-  // 收工=最后一次清点：若本批还有没核对的余数，先弹收尾检查点，点掉再真正导出
-  if (cpEnabled && cpSince > 0) { showCheckpoint(cpSince, true, doExport); return; }
+$("export").addEventListener("click", () => finalCheck());
+function finalCheck() {
+  // 收工=最后一次清点：哪个渠道本批还有没核对的余数，就逐个弹收尾检查点，都点掉再真正导出
+  const k = cpEnabled ? CHANNELS.map(c => c.key).find(x => (cpSince[x] || 0) > 0) : null;
+  if (k) { showCheckpoint(cpSince[k], true, finalCheck, k); return; }
   doExport();
-});
+}
+function ymd() { const d = new Date(), p = n => String(n).padStart(2, "0"); return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()); }
 function doExport() {
-  const byStore = new Map();                       // 店 -> 记录数组
+  const byStore = new Map();                       // 天猫：店 -> 记录数组（与原来完全一样）
+  const direct = new Map();                        // 直邮：店（清单「店」列，没有就用渠道名）-> 记录数组
   for (const r of scanned.values()) {
+    const ch = CH[r.chan || "LP"];
+    if (ch.direct) {
+      const s = r.store || ch.name.replace(/\s+/g, "");
+      if (!direct.has(s)) direct.set(s, []);
+      direct.get(s).push(r); continue;
+    }
     const s = r.store || "";
     if (!byStore.has(s)) byStore.set(s, []);
     byStore.get(s).push(r);
@@ -679,10 +747,24 @@ function doExport() {
     for (const r of recs) csv += [r.seq, r.ref, r.track, s].join(",") + "\n";
     jobs.push(["有货清单" + (s || "") + recs.length + "单.csv", csv]);
   }
-  if (offlist.size) {                              // 名单外单独成文件，仅一列
+  const offLP = [...offlist.values()].filter(r => (r.chan || "LP") === "LP");
+  if (offLP.length) {                              // 天猫名单外单独成文件，仅一列
     let csv = "未知来源运单\n";
-    for (const r of offlist.values()) csv += r.track + "\n";
-    jobs.push(["未知来源运单" + offlist.size + "单.csv", csv]);
+    for (const r of offLP) csv += r.track + "\n";
+    jobs.push(["未知来源运单" + offLP.length + "单.csv", csv]);
+  }
+  for (const [s, recs] of direct) {                // 直邮：实际发货表格式，一包多品一行一品 → direct_ship so / order_pool ship
+    recs.sort((a,b) => (parseInt(a.seq)||0) - (parseInt(b.seq)||0));
+    let csv = "店铺,订单号,快递单号,商品PNZ码,销售数量\n";
+    for (const r of recs) for (const l of (r.lines || [{ ref: r.ref, pzn: "", qty: "" }])) csv += [s, l.ref || r.ref, r.track, l.pzn, l.qty].join(",") + "\n";
+    jobs.push(["直邮实际发货_" + s + "_" + ymd() + ".csv", csv]);
+  }
+  for (const c of CHANNELS.filter(c => c.direct)) { // 直邮名单外：按渠道各一份，仅一列，人工核对后补进实际发货
+    const recs = [...offlist.values()].filter(r => r.chan === c.key);
+    if (!recs.length) continue;
+    let csv = "快递单号\n";
+    for (const r of recs) csv += r.track + "\n";
+    jobs.push(["直邮未知来源_" + c.key + "_" + recs.length + "单.csv", csv]);
   }
   if (!jobs.length) {
     setState("bad", "无可导出", "", "还没扫到任何单", "");
@@ -698,7 +780,9 @@ function doExport() {
     : "";
   setState(miss ? "warn" : "idle", "已导出", "",
     `已打包 <b>${jobs.length}</b> 份为 <b>${zipName}</b>：${jobs.map(j => j[0]).join("、")}${cpTxt}`,
-    "下载后解压，把每份有货清单 CSV 投阶段二；未知来源那份交人工核对");
+    direct.size || offlist.size > offLP.length
+      ? "下载后解压：有货清单 CSV 投阶段二；直邮实际发货 CSV 给直邮代发（so / order_pool ship）；未知来源的交人工核对"
+      : "下载后解压，把每份有货清单 CSV 投阶段二；未知来源那份交人工核对");
 }
 
 // —— 清空今日（彻底重来 / 载错清单换清单）：连白名单+本机今日存档一起清，回到初始载入态 ——
@@ -711,7 +795,7 @@ $("reset").addEventListener("click", () => {
   if (!confirm("清空今日全部：白名单 " + whitelist.size + " 单 + 已扫 " + scanned.size + " 单 + 未知来源 " + offlist.size +
     " 单，并删除本机今日存档，回到载入清单前？\n用于载错清单、要改载别的清单；继续请重新载入。")) return;
   whitelist = new Map(); scanned = new Map(); offlist = new Map();
-  cpSince = 0; cpLog = [];                          // 计数/检查点清零；cpN/cpEnabled 属偏好，内存保留
+  cpSince = { LP: 0 }; cpShow = "LP"; cpLog = [];   // 计数/检查点清零；cpN/cpEnabled 属偏好，内存保留
   purgeToday(); updateCount(); updateCpProg();
   $("export").disabled = true; $("reset").disabled = true;
   setState("idle", "载入清单", "",

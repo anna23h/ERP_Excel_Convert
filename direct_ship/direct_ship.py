@@ -43,6 +43,7 @@
 1 输入 / 用法错误；2 护栏停下（不出表，原因打印在终端）。
 """
 import argparse
+import csv
 import html
 import os
 import re
@@ -193,17 +194,24 @@ def _find_col(header, names):
     return None
 
 
+def read_sheet_rows(path):
+    """第一张表的全部行（tuple）。.csv 按 utf-8-sig 读（扫码页导出的「直邮实际发货_….csv」，ISSUES-扫码回流 [扫码] D），其余按 xlsx。"""
+    if str(path).lower().endswith(".csv"):
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            return [tuple(c.strip() for c in r) for r in csv.reader(f)]
+    wb = load_workbook(path, read_only=True, data_only=True)
+    return list(wb.worksheets[0].iter_rows(values_only=True))
+
+
 def read_shipments(path):
     """→ (OrderedDict pzn → 件数, 包裹数, 行数)。表头在前 10 行里找「商品PNZ码 / PZN」那一行。
 
     包裹 = 不同的快递单号（没有这一列就按订单号，再没有就按行）。一包多品时一个包裹占多行。
     """
     try:
-        wb = load_workbook(path, read_only=True, data_only=True)
+        rows = read_sheet_rows(path)
     except Exception as e:
         raise InputError(f"打不开发货表 {path}：{e}")
-    ws = wb.worksheets[0]
-    rows = list(ws.iter_rows(values_only=True))
     hdr_i = None
     for i, r in enumerate(rows[:10]):
         if _find_col(r, PZN_HEADS) is not None and _find_col(r, QTY_HEADS) is not None:
@@ -247,8 +255,7 @@ def read_shipments(path):
 
 def read_cn_names(path):
     """发货表里的中文品名 → {pzn: 出现最多的那个名}。没有品名列就返回空。"""
-    wb = load_workbook(path, read_only=True, data_only=True)
-    rows = list(wb.worksheets[0].iter_rows(values_only=True))
+    rows = read_sheet_rows(path)
     for i, r in enumerate(rows[:10]):
         c_pzn, c_nm = _find_col(r, PZN_HEADS), _find_col(r, CN_NAME_HEADS)
         if c_pzn is not None and c_nm is not None:
