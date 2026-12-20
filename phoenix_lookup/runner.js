@@ -24,7 +24,17 @@
 //   - 聊天记录上千条后助手明显变慢（每个约 4 秒 → 约 16 秒）。
 window.PHX = (() => {
   const VERSION = 1;
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // 计时走 Web Worker：页面不在前台 / 一阵子没人碰时，浏览器把页面里的 setTimeout 压到约一分钟一次
+  // （2026-12-20 实测：每个 PZN 从 10 秒拖到 1～2 分钟、大量 timeout），Worker 里的计时不受这一档节流。
+  const sleep = (() => {
+    try {
+      const w = new Worker(URL.createObjectURL(new Blob(['onmessage=e=>setTimeout(()=>postMessage(e.data[0]),e.data[1])'],
+        { type: 'text/javascript' })));
+      let id = 0; const cbs = {};
+      w.onmessage = e => { const f = cbs[e.data]; delete cbs[e.data]; if (f) f(); };
+      return ms => new Promise(r => { const k = ++id; cbs[k] = r; w.postMessage([k, ms]); });
+    } catch (e) { return ms => new Promise(r => setTimeout(r, ms)); }
+  })();
   const FORBIDDEN = /bestell/i;
   const AV = { 'phx-cta-light': 'verfügbar', 'phx-alert-light': 'nicht verfügbar', 'phx-yellow-light': 'nachlieferfähig' };
   const clean = s => (typeof s === 'string' ? s.replace(/\u00a0/g, ' ').trim() : s);

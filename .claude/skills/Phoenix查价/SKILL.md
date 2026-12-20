@@ -1,6 +1,6 @@
 ---
 name: Phoenix查价
-description: 按 PZN 批量查 Phoenix Apothekenportal（phoenix-apothekenportal.de）和 / 或 GEHE POINT（gehe-point.de）的进价、阶梯价、库存 / 可订数量和效期并出表或比价表时用。用户说「查 Phoenix 价格 / 效期」「Phoenix 查价」「查 GEHE」「Phoenix 和 GEHE 比价」「去 Phoenix / GEHE 查一下这些 PZN」，或给一张带 PZN / 商品SKU 的 Excel 要查批发商价格时触发。流程：phoenix_lookup pzns 抽 PZN → 用户在内置浏览器登录、打开数字助手 → 装载 runner.js 后台查 → 问过用户后下载结果 JSON → phoenix_lookup xlsx 出表 → 只就黄色行说明。只读，绝不下单。
+description: 按 PZN 批量查 Phoenix Apothekenportal（phoenix-apothekenportal.de）和 / 或 GEHE POINT（gehe-point.de）的进价、阶梯价、库存 / 可订数量和效期并出表或比价表时用。用户说「查 Phoenix 价格 / 效期」「Phoenix 查价」「查 GEHE」「Phoenix 和 GEHE 比价」「去 Phoenix / GEHE 查一下这些 PZN」，或给一张带 PZN / 商品SKU 的 Excel 要查批发商价格时触发；Phoenix 查不到的要「去 dm / Rossmann 复查」零售价和有没有货时也走这里。流程：phoenix_lookup pzns 抽 PZN → 用户在内置浏览器登录、打开数字助手 → 装载 runner.js 后台查 → 问过用户后下载结果 JSON → phoenix_lookup xlsx 出表 → 只就黄色行说明。只读，绝不下单。
 ---
 
 # Phoenix 查价
@@ -34,6 +34,7 @@ python -m phoenix_lookup.phoenix_lookup pzns 05918470 02807988      # 用户直�
 3. 每 1～2 分钟查一次 `PHX.progress()`：`{done, n, total, sec, errors}`。每个 PZN 约 7～10 秒，
    143 个约 20 分钟。`errors` 不空时照常跑完，出表时会标黄。
 4. 需要中途停：`PHX.bg.stop = true`（当前这个查完就停，已查的保留）。
+5. 页面计时已走 Web Worker（2026-12-20），窗口不在前台也不再被节流到一分钟一次；若仍明显变慢（`shop_sec` 几十秒以上），请用户把 Claude 窗口留在前台。分批重跑时 `PHX.start` 会清空上一批，先把好的行另存（如 `window.PHX_OK = PHX.bg.rows.filter(r => !r.shop_err && !r.chat_err)`），下载前合并回 `PHX.bg.rows`。
 
 **禁止**：不点任何「bestellen / In den Warenkorb / Direkt bestellen」，不向助手发 `cIntent:direktBestellen`
 或 `cIntent:Bestellung_Nachlieferung`（脚本已拦截含 bestell 的指令，不要绕过）。
@@ -92,6 +93,38 @@ python -m phoenix_lookup.phoenix_lookup xlsx output/YYYYMMDD/phoenix_src_<名>.j
 
 **GEHE 禁止**：详情页上的 Nachliefern / Defektbestellung / 加购物车 / Bestellen 一律不碰；脚本只 GET，不提交表单。
 
+## dm / Rossmann 复查（Phoenix 查不到的、原表没有 PZN 的）
+
+用户要「复查」「去 dm / Rossmann 查」时走这一节（ISSUES `[Phoenix 查价] C`）。前提：Phoenix 那一批已跑完、结果已下载。
+
+1. 选行 + 取 Odoo 数据（只读）：
+
+   ```bash
+   python -m phoenix_lookup.phoenix_lookup retail output/YYYYMMDD/phoenix_src_<名>.json <Phoenix 结果.json…>
+   ```
+
+   只复查「商品搜索和助手都不认识」的 + 原表没有 PZN 的行；**Phoenix 标了无货 / 可补发的不复查**（用户 2026-12-20 定）。
+   打印的「Odoo 找不到」货号原样告诉用户。
+2. 在内置浏览器**另开两个标签**，分别打开 `https://www.dm.de/` 和 `https://www.rossmann.de/de/`（不用登录）。
+   在每个标签里执行 `phoenix_lookup/retail_runner.js` 全文 → `RTL loaded v1 @dm` / `@rossmann`；
+   `RTL.start([...第 1 步打印的清单...])`（默认每次打开页面间隔 3 秒，**不要调小**）；查 `RTL.progress()`。
+   每个产品约 10～20 秒。`blocked` 不空就停下告诉用户，不重试、不想办法绕开。
+3. 跑完先问用户，再 `RTL.download("retail_dm_<名>_<日期>.json")` / `RTL.download("retail_rossmann_<名>_<日期>.json")`。
+4. 出表：把 Phoenix（及 GEHE）结果和两个 retail 结果一起给 `xlsx`，表里在「查询提示」前多出 dm / Rossmann 各四列，
+   没有 PZN 的行接在后面。
+
+**口径**：先按 Odoo EAN，结果 EAN 完全一致才算；EAN 过时（dm 换新 GTIN 很常见）再按 Odoo 德语品名，
+品名词重合 ≥ 0.75 且最高分唯一才认，**按品名配上的一律黄色、请用户核对**（尤其是规格 / 粒数）。税前价 = 含税零售价 ÷ (1 + Odoo 销项税率)。
+线上或门店有售都算有货；Rossmann「仅门店」的网站不显示价格，税前价留空。
+**禁止**：不调 dm / Rossmann 背后的接口（直接调 dm 搜索接口会被判成爬虫 302 到 /search/crawl），不加购物车、不登录。
+
+## 简版表 / 只有交出去的表时复查（ISSUES `[Phoenix 查价] D`）
+
+- 用户要「写成 1 店表格的形式」「去掉解释和标注」：`python -m phoenix_lookup.phoenix_lookup brief <原表.xlsx> <src.json> <结果.json…>`，
+  复制原表、末尾加 Phoenix 列和 / 或 dm / Rossmann 列，不标色、不加提示列。
+- 手上没有 Phoenix 结果 JSON、只有交出去的表（结果写在某一列）：先对那张表跑 `pzns`，再
+  `retail <src.json> --done-col "<结果列名开头>"`——该列空或写「查不到」的复查，「无货」不复查；查完同样用 `brief` 出表。
+
 ## 查询提示怎么读
 
 | 提示 | 意思 |
@@ -103,3 +136,6 @@ python -m phoenix_lookup.phoenix_lookup xlsx output/YYYYMMDD/phoenix_src_<名>.j
 | 1 件进价不一致 | 详情页与助手的 1 件价不同，两个都报给用户 |
 | 商品搜索出错 / 聊天助手出错 | 只重查这几个：`PHX.start([...])` → 下载 → 出表时把新结果文件放在最后（后面的覆盖前面的） |
 | 未查询 | 结果文件里没有这个 PZN（批次没跑完或漏给文件） |
+| dm / Rossmann 按品名配上，请核对 | Odoo 的 EAN 在网站上搜不到（多半换了新 GTIN），按品名找到的——核对规格 |
+| dm / Rossmann 按 EAN / 品名都没找到 | 该站没有这个产品（附最接近的候选） |
+| 原表没有 PZN，未查 Phoenix | 只做了 dm / Rossmann 复查 |
