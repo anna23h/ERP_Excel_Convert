@@ -87,7 +87,38 @@ def test_packing_conf_missing_stops(monkeypatch):
     from common import localconf
     monkeypatch.setattr(localconf, "get", lambda name, default=None: default)
     with pytest.raises(D.InputError):
-        D.packing_conf()
+        D.packing_conf("S1")
+
+
+def _conf(monkeypatch, val):
+    from common import localconf
+    monkeypatch.setattr(localconf, "get", lambda name, default=None: val if name == D.CUSTOMERS_CONF else default)
+
+
+def test_customer_conf_per_master(monkeypatch):
+    """[直邮代发] AA：前缀 / 包裹费按主单分客户；没阶梯价的客户 tier 为 None，差额恒 0。"""
+    _conf(monkeypatch, {"S1": {"prefix": "LX", "packing": {"base": 3.0, "tier": 100, "high_volume": 2.0}},
+                        "S2": {"prefix": "BR", "packing": {"base": 3.0}}})
+    a, b = D.customer_conf("S1"), D.customer_conf("S2")
+    assert a["prefix"] == "LX" and a["packing"] == dict(base=3.0, tier=100, high_volume=2.0)
+    assert b["prefix"] == "BR" and b["packing"] == dict(base=3.0, tier=None, high_volume=None)
+    assert D.packing_price(5000, b["packing"]) == 3.0
+    assert D.month_adjust(5000, b["packing"]) == 0
+    assert "无阶梯" in D.packing_rule(b["packing"])
+    assert D.daily_name(b["prefix"], date(2026, 12, 22), 5) == "BR20261222-5"
+    assert D.month_name(b["prefix"], "2026-12") == "BR202612-PACK"
+
+
+def test_customer_conf_no_fallback(monkeypatch):
+    """不在表里的主单不回落到别的客户的前缀；前缀 / 阶梯写错也停。"""
+    _conf(monkeypatch, {"S1": {"prefix": "LX", "packing": {"base": 3.0}}})
+    with pytest.raises(D.InputError, match="没有主单 S9"):
+        D.customer_conf("S9")
+    for bad in ({"prefix": "lx", "packing": {"base": 3}}, {"prefix": "LX", "packing": {}},
+                {"prefix": "LX", "packing": {"base": 3, "tier": 100}}):
+        _conf(monkeypatch, {"S1": bad})
+        with pytest.raises(D.InputError):
+            D.customer_conf("S1")
 
 
 def test_refs_round_trip():
@@ -115,10 +146,10 @@ def test_balance_rows_flags_stock_and_price_mismatch():
 
 
 def test_custom_so_names():
-    assert D.daily_name(date(2026, 12, 11), 47) == "LX20261211-47"
-    assert D.month_name("2026-12") == "LX202612-PACK"
+    assert D.daily_name("LX", date(2026, 12, 11), 47) == "LX20261211-47"
+    assert D.month_name("LX", "2026-12") == "LX202612-PACK"
     from invoice import price_check as PC
-    for n in ("S04209", "LX20261211-47", "LX202612-PACK"):
+    for n in ("S04209", "LX20261211-47", "LX202612-PACK", "BR20261222-5", "BR202612-PACK"):
         assert PC.SO_RE.match(n)
     assert not PC.SO_RE.match("INV/2026/11/0069")
 

@@ -36,9 +36,14 @@ ODOO_EXCLUDE_VENDORS = []
 # 不填则写仓库内 output/YYYYMMDD/。
 # B2B_STOCK_OUTDIR = "/path/to/shared/folder"
 
-# 直邮代发包裹费阶梯（direct_ship so / month 用；商业条款，只写在本机 config.py，不进 git）：
-# 每日 SO 按 base 收；当月包裹数 > tier → 整月应 × high_volume，月初 month 出差额 SO 补回。
-# DIRECT_SHIP_PACKING = {"tier": 0, "high_volume": 0.00, "base": 0.00}
+# 直邮代发：每个客户（按主单号）一套单号前缀 + 包裹费（direct_ship so / month 必填，check / ledger 用来核包裹费单价；
+# 商业条款，只写在本机 config.py，不进 git；ISSUES [直邮代发] AA）。
+# 每日 SO 按 base 收；有阶梯的客户当月包裹数 > tier → 整月应 × high_volume，月初 month 出差额 SO 补回；
+# 不写 tier / high_volume = 无阶梯价。主单不在表里 so / month 就停（不会套用别的客户的前缀）。
+# DIRECT_SHIP_CUSTOMERS = {
+#     "S00000": {"prefix": "AA", "packing": {"base": 0.00, "tier": 0, "high_volume": 0.00}},
+#     "S00001": {"prefix": "BB", "packing": {"base": 0.00}},
+# }
 
 # 直邮订单池（direct_ship/order_pool.py）：发货表上的 PZN → 实际可发的 PZN，靠前优先；只用来判断有没有货：
 # DIRECT_SHIP_PZN_SUBST = {"00000000": ["11111111"]}

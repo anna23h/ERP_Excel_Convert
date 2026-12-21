@@ -7,7 +7,8 @@
     已发量 = 以往每日 SO 之和，从 Odoo 现算），跨批拆行、单价写死在导入表里。
   - 包裹费**每日收**（ISSUES [直邮代发] K，2026-12-14 用户定）：每日 SO 末尾一行 Packing Fee × 当天包裹数，
     按**基础价**；月初 `month`：上月包裹超过阈值（整月应按低价）→ 出一张差额 SO（Packing Fee × 当月包裹数 ×
-    (低价 − 基础价)，负数），没超就不出。阈值与两档单价是商业条款，写在 config.py（已 gitignore）的 DIRECT_SHIP_PACKING。
+    (低价 − 基础价)，负数），没超就不出、无阶梯价的客户也不出。阈值与单价是商业条款，写在 config.py（已 gitignore）的
+    DIRECT_SHIP_CUSTOMERS，按主单分客户（ISSUES [直邮代发] AA，2026-12-21 起有第二个客户）。
   - 实物常常先寄走、系统后补收货（ISSUES [直邮代发] D）。每日顺序：补收货进 WH（录真实批次）→ 导入调拨
     WH/Stock → 客户仓库 → `ready` 确认够了 → 确认 SO → 验证出库 → 开票 → `check`。
   - 主单只追加、不改已有行（ISSUES [直邮代发] L）：下单 = 注释行「N月N日下单」+ 正数行；确定不供 = 注释行
@@ -34,7 +35,8 @@
     python3 -m direct_ship.direct_ship ledger --master S04209
 
 单号（Order Reference，导入表 `name` 列写死，不走 S 序列；ISSUES [直邮代发] C）：
-    每日：LX20261211-47（发货日 + 当天包裹数）   月度包裹费：LX202612-PACK
+    每日：LX20261211-47（前缀 + 发货日 + 当天包裹数）   月度包裹费：LX202612-PACK
+    前缀按客户（config.py 的 DIRECT_SHIP_CUSTOMERS[主单]['prefix']，两位大写字母），缺配置 so / month 就停。
 认单靠 Customer Reference（工具写进导入表，别手改）：
     每日：「S04209 2026-12-11-47」      月度：「S04209 2026-12-PACK-1034」（不含中文，ISSUES [直邮代发] J；
     旧写法「… 发货47单」「… 包裹费1034单」照样认）
@@ -72,12 +74,15 @@ PICK_COLS = ["picking_type_id/.id", "location_id/.id", "location_dest_id/.id", "
              "move_ids_without_package/product_id/.id", "move_ids_without_package/name",
              "move_ids_without_package/product_uom_qty", "move_ids_without_package/product_uom/.id",
              "move_ids_without_package/location_id/.id", "move_ids_without_package/location_dest_id/.id"]
-#: 包裹费阶梯（2026-12-12 用户定）在 config.py：
-#:   DIRECT_SHIP_PACKING = {"tier": <单数阈值>, "high_volume": <超过阈值时整月单价>, "base": <基础单价>}
-#: 公开库不写价格；只有 month 子命令要用，缺了就停下。
-PACKING_CONF = "DIRECT_SHIP_PACKING"
+#: 每个直邮客户一套：单号前缀 + 包裹费（ISSUES [直邮代发] AA，2026-12-21 起按主单分客户），写在 config.py：
+#:   DIRECT_SHIP_CUSTOMERS = {
+#:       "<主单号>": {"prefix": "<两位大写字母>", "packing": {"base": <基础单价>, "tier": <单数阈值>, "high_volume": <超过阈值时整月单价>}},
+#:       "<另一主单号>": {"prefix": "...", "packing": {"base": <单价>}},     # 没有 tier / high_volume = 无阶梯价
+#:   }
+#: 公开库不写价格、不写客户名。so / month 缺这一项就停（不回落到别的客户的前缀）；check / ledger 缺了只是不核包裹费单价。
+CUSTOMERS_CONF = "DIRECT_SHIP_CUSTOMERS"
+PREFIX_RE = re.compile(r"^[A-Z]{2}$")
 
-NAME_PREFIX = "LX"
 SO_COLS = ["name", "partner_id/.id", "partner_invoice_id/.id", "partner_shipping_id/.id", "pricelist_id/.id",
            "warehouse_id/.id", "fiscal_position_id/.id", "payment_term_id/.id", "client_order_ref",
            "order_line/product_id/.id", "order_line/name", "order_line/product_uom_qty",
@@ -115,12 +120,12 @@ def month_ref(master, ym, parcels):
     return f"{master} {ym}-PACK-{parcels}"
 
 
-def daily_name(d, parcels):
-    return f"{NAME_PREFIX}{d.strftime('%Y%m%d')}-{parcels}"
+def daily_name(prefix, d, parcels):
+    return f"{prefix}{d.strftime('%Y%m%d')}-{parcels}"
 
 
-def month_name(ym):
-    return f"{NAME_PREFIX}{ym.replace('-', '')}-PACK"
+def month_name(prefix, ym):
+    return f"{prefix}{ym.replace('-', '')}-PACK"
 
 
 def check_name_free(od, name):
@@ -132,24 +137,47 @@ def check_name_free(od, name):
     return f"Odoo 里有 {len(hits)} 张已取消的同名单 {name}，导入后会重名，建议先把旧单改名" if hits else ""
 
 
-def packing_conf():
+CONF_HINT = (f"在 config.py 里加（或补上这张主单）：\n"
+             f'  {CUSTOMERS_CONF} = {{"<主单号>": {{"prefix": "<两位大写字母，如 LX>", '
+             '"packing": {"base": <基础单价>, "tier": <单数阈值，无阶梯就不写>, "high_volume": <超过阈值的整月单价>}}}}')
+
+
+def customer_conf(master):
+    """config.py 里这张主单的客户配置 → dict(prefix, packing=dict(base, tier, high_volume))；无阶梯价时 tier / high_volume 为 None。
+    缺了或格式不对 → InputError（不回落到别的客户的前缀，[直邮代发] AA）。"""
     from common import localconf
-    c = localconf.get(PACKING_CONF) or {}
+    allc = localconf.get(CUSTOMERS_CONF) or {}
+    c = allc.get(master) if isinstance(allc, dict) else None
+    if not isinstance(c, dict):
+        raise InputError(f"config.py 的 {CUSTOMERS_CONF} 里没有主单 {master}（单号前缀 / 包裹费按主单分客户）。" + CONF_HINT)
+    prefix = str(c.get("prefix") or "")
+    if not PREFIX_RE.match(prefix):
+        raise InputError(f"{CUSTOMERS_CONF}[{master}] 的 prefix「{prefix}」要写两位大写字母（如 LX）。" + CONF_HINT)
+    pk = c.get("packing") or {}
     try:
-        return dict(tier=int(c["tier"]), high_volume=float(c["high_volume"]), base=float(c["base"]))
+        base = float(pk["base"])
+        has_tier = pk.get("tier") is not None or pk.get("high_volume") is not None
+        tier = int(pk["tier"]) if has_tier else None
+        high = float(pk["high_volume"]) if has_tier else None
     except (KeyError, TypeError, ValueError):
-        raise InputError(f"config.py 里缺 {PACKING_CONF}（包裹费阶梯）。加一段：\n"
-                         f'  {PACKING_CONF} = {{"tier": <单数阈值>, "high_volume": <超过阈值的整月单价>, '
-                         '"base": <基础单价>}')
+        raise InputError(f"{CUSTOMERS_CONF}[{master}] 的 packing 不对（base 必填；有阶梯价时 tier 和 high_volume 都要写）。"
+                         + CONF_HINT)
+    return dict(prefix=prefix, packing=dict(base=base, tier=tier, high_volume=high))
+
+
+def packing_conf(master):
+    return customer_conf(master)["packing"]
 
 
 def packing_price(parcels, conf):
-    return conf["high_volume"] if parcels > conf["tier"] else conf["base"]
+    return conf["high_volume"] if conf["tier"] is not None and parcels > conf["tier"] else conf["base"]
 
 
 def month_adjust(parcels, conf):
-    """月度差额单价（每包裹）：超过阈值 = 低价 − 基础价（负数），否则 0。"""
-    return round(conf["high_volume"] - conf["base"], 4) if parcels > conf["tier"] else 0.0
+    """月度差额单价（每包裹）：超过阈值 = 低价 − 基础价（负数），否则 0；无阶梯价恒为 0。"""
+    if conf["tier"] is None or parcels <= conf["tier"]:
+        return 0.0
+    return round(conf["high_volume"] - conf["base"], 4)
 
 
 def daily_packing_probs(svc, parcels, pk_id, base=None):
@@ -171,6 +199,8 @@ def daily_packing_probs(svc, parcels, pk_id, base=None):
 
 
 def packing_rule(conf):
+    if conf["tier"] is None:
+        return f"无阶梯价，每包 × {conf['base']:.2f}"
     return f"> {conf['tier']} 单整月 × {conf['high_volume']:.2f}，否则 × {conf['base']:.2f}"
 
 
@@ -1210,7 +1240,8 @@ def plan_daily(ship_qty, batches, consumed, avail):
 
 def cmd_so(path, master, ship_date, out):
     ship_qty, parcels, nrows = read_shipments(path)
-    conf = packing_conf()
+    cust = customer_conf(master)
+    conf = cust["packing"]
     od = connect()
     mso, batches = load_master(od, master)
     daily, _, _ = load_children(od, master)
@@ -1224,7 +1255,7 @@ def cmd_so(path, master, ship_date, out):
     if stops:
         raise StopError("\n  " + "\n  ".join(stops))
     ref = daily_ref(master, ship_date, parcels)
-    name = daily_name(ship_date, parcels)
+    name = daily_name(cust["prefix"], ship_date, parcels)
     note = check_name_free(od, name)
     if note:
         warns.append(note)
@@ -1244,7 +1275,8 @@ def cmd_so(path, master, ship_date, out):
     msg = [f"单号：{name}    Customer Reference：{ref}",
            f"{len(ship_qty)} 个产品 {pieces} 件、{parcels} 个包裹；导入表 {len(lines)} 行，未税合计 {total:.2f}"
            f"（货 {goods:.2f} + 包裹费 {parcels} × {conf['base']:.2f}）",
-           "包裹费按基础价；月初跑 month：上月超过阈值就出差额 SO。"]
+           ("包裹费按基础价；月初跑 month：上月超过阈值就出差额 SO。" if conf["tier"] is not None
+            else "该客户包裹费无阶梯价，月初不用出差额 SO。")]
     msg += [f"⚠ {w}" for w in warns]
     today = defaultdict(float)
     for l in lines:
@@ -1264,7 +1296,8 @@ def cmd_month(ym, master, out):
     """上月包裹费差额（ISSUES [直邮代发] K）：每日 SO 已按基础价收；超过阈值 → 差额 SO（负数），否则不出。"""
     if not re.fullmatch(r"\d{4}-\d{2}", ym):
         raise InputError(f"月份写成 YYYY-MM（如 2026-12），收到「{ym}」")
-    conf = packing_conf()
+    cust = customer_conf(master)
+    conf = cust["packing"]
     od = connect()
     mso, _ = load_master(od, master)
     daily, monthly, _ = load_children(od, master)
@@ -1290,11 +1323,14 @@ def cmd_month(ym, master, out):
     rule = packing_rule(conf)
     rows.append(["合计", f"{len(days)} 天", parcels, None, None, ""])
     msg = [f"{ym}：{len(days)} 天 {parcels} 个包裹（{rule}）"]
+    if conf["tier"] is None:
+        msg.append(f"✓ 该客户包裹费无阶梯价，每日已按 {conf['base']:.2f} 收齐，不出差额 SO")
+        return [], msg + [f"⚠ {w}" for w in warns]
     if not adj:
         msg.append(f"✓ 没超过 {conf['tier']} 单，每日已按基础价 {conf['base']:.2f} 收齐，不用出差额 SO")
         return [], msg + [f"⚠ {w}" for w in warns]
     ref = month_ref(master, ym, parcels)
-    name = month_name(ym)
+    name = month_name(cust["prefix"], ym)
     note = check_name_free(od, name)
     if note:
         warns.append(note)
@@ -1435,7 +1471,7 @@ def cmd_check(name):
                                              ["product_id", "product_uom_qty", "price_unit", "product_type"])
                if l["product_id"] and l.get("product_type") == "service"]
         try:
-            base = packing_conf()["base"]
+            base = packing_conf(m[1])["base"]
         except InputError:
             base = None
         probs += daily_packing_probs(svc, int(m[3]), packing_product(od, None)["id"], base)
@@ -1500,7 +1536,7 @@ def cmd_ledger(master, out):
     warns = []
     day_rows = []
     try:
-        conf = packing_conf()
+        conf = packing_conf(master)
     except InputError as e:
         conf = None
         warns.append(str(e).splitlines()[0] + "，包裹费单价不核")
@@ -1588,7 +1624,7 @@ def main(argv=None):
                     help="只算已到货：剩余 − stock 口径的缺口（WH 已收货的算，已订 / 未收货 PO 不算），出 库存表_已到货_<今天>")
     st = sub.add_parser("stock", help="主单加了新单 / 取消后：全部待补 → 调拨导入表（WH 够）+ 固定的补货清单（可填 ERP 外已订）")
     r = sub.add_parser("ready", help="确认前只读查：客户仓库够不够这张每日 SO；有缺口顺带出调拨导入表")
-    r.add_argument("so", help="每日 SO 号，如 LX20261211-47")
+    r.add_argument("so", help="每日 SO 号，如 LX20261211-47（前缀按客户，见 config.py 的 DIRECT_SHIP_CUSTOMERS）")
     r.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
     c = sub.add_parser("check", help="只读核对一张每日 / 月度 SO：已确认、出库、开票都对")
     c.add_argument("so", help="SO 号，如 S04215")
