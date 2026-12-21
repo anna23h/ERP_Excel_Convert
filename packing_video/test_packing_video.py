@@ -387,6 +387,48 @@ def test_freeze_watch():
     assert w.feed(52, ("b", 0)) is False            # 切到新分段 = 有进展
 
 
+def test_last_run_log_takes_last_start(tmp_path):
+    p = tmp_path / "ffmpeg.log"
+    p.write_text("\n=== t1 start: a\nold error\n\n=== t2 start: b\nCould not set video options\n", encoding="utf-8")
+    out = R.last_run_log(str(p))
+    assert "Could not set video options" in out and "old error" not in out
+    assert R.last_run_log(str(tmp_path / "missing.log")) == ""
+
+
+def test_diagnose_common_camera_failures(tmp_path):
+    cfg = cfg_for(tmp_path)
+    missing = "[in#0 @ 1] Could not find video device with name [Logitech MX Brio] among source devices of type video."
+    called = []
+    msg = R.diagnose(missing, cfg, lambda: called.append(1) or ["HD Pro Webcam C920"])
+    assert "找不到摄像头「Logitech MX Brio」" in msg and "HD Pro Webcam C920" in msg and called
+    assert "一个摄像头都没认到" in R.diagnose(missing, cfg, lambda: [])
+    assert "probe" in R.diagnose(missing, cfg, lambda: None)
+    assert "不支持" in R.diagnose("[in#0 @ 1] Could not set video options", cfg) and cfg["video_size"] in \
+        R.diagnose("Could not set video options", cfg)
+    busy = "[in#0/dshow @ 1] Could not find codec parameters for stream 0 (Video: mjpeg)"
+    assert "占用" in R.diagnose(busy, cfg)
+    called.clear()
+    assert R.diagnose("Some other ffmpeg error", cfg, lambda: called.append(1)) is None and not called
+    assert R._signed(4294967291) == -5 and R._signed(1) == 1
+
+
+def test_recorder_alert_carries_diagnosis(tmp_path):
+    """ffmpeg 一启动就退出：告警里带中文原因和有符号退出码。"""
+    cfg = cfg_for(tmp_path, restart_delay_s=0)
+    script = ("import sys; sys.stderr.write('Could not set video options\\n'); sys.exit(-5 % 256)")
+    rec = R.Recorder(cfg, log=lambda m: None, source=[])
+    rec.encoder = "libx264"
+    alerts = []
+    rec.alert = lambda m: (alerts.append(m), rec._stop.set())
+    real = R.build_cmd
+    R.build_cmd = lambda *a, **k: [sys.executable, "-c", script]
+    try:
+        rec.run()
+    finally:
+        R.build_cmd = real
+    assert alerts and "不支持 config.py 里的画面设置" in alerts[0] and "ffmpeg 退出码" in alerts[0]
+
+
 def test_recorder_kills_frozen_process(tmp_path):
     cfg = cfg_for(tmp_path, freeze_s=1)
     rec = R.Recorder(cfg, log=lambda m: None)

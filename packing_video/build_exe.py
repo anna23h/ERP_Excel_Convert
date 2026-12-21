@@ -46,7 +46,8 @@ README_TXT = '''打包台录像（PackingVideo）使用说明
 1. 插好摄像头和扫码枪。
 2. 双击 PackingVideo.exe：会开一个黑色窗口（录像程序），并自动在浏览器打开扫码页。
 3. 扫码页顶栏出现绿色「● 录像正常」就好了。
-   如果是红色「● 录像中断」：多半是摄像头名不对。在本文件夹地址栏输入 cmd 回车，运行
+   如果是红色「● 录像中断」：看黑色窗口里的 ⚠ 那行，会写原因（找不到摄像头 / 分辨率不支持 / 被别的程序占用）
+   和本机认到的摄像头名。摄像头名不对时，也可以在本文件夹地址栏输入 cmd 回车，运行
        PackingVideo.exe probe
    把列出的摄像头名填进 config.py 的 "camera"，保存，关掉黑色窗口再双击 PackingVideo.exe。
 4. 想开机自动启动：双击 install_autostart.bat（不想要了双击 remove_autostart.bat）。

@@ -1,12 +1,14 @@
 """recorder：ffmpeg 连续录像，按 segment_time 分段写 mkv（PRD 5.1），退出后自动重启。
 
 画面冻结（ffmpeg 还活着、分段却 freeze_s 秒不变大：取帧卡住 / 摄像头掉线）→ 杀掉重启（[打包录像] C ③）。
+ffmpeg 退出时按 logs/ffmpeg.log 最后一次的输出认常见故障（找不到摄像头 / 分辨率不支持 / 被占用），告警里给中文说明。
 磁盘腾不出空间时 janitor 调 block() 暂停录像，空间回来 unblock() 再录。
 
 dshow 采集 → drawtext 叠「台号 + 本地时间」水印 → 硬件 HEVC → segment mkv。
 参数用列表传给 subprocess（不经 shell），所以只需 ffmpeg 滤镜层的转义，不需要 .bat 的 %% 转义。
 """
 import os
+import re
 import subprocess
 import threading
 import time
@@ -112,6 +114,60 @@ def build_cmd(cfg, encoder, source=None):
             ["-an", "-vf", drawtext(cfg)] + encoder_args(encoder, cfg) +
             ["-f", "segment", "-segment_time", str(cfg["segment_time"]), "-segment_atclocktime", "1",
              "-strftime", "1", "-reset_timestamps", "1", "-segment_format", "matroska", pattern])
+
+
+def last_run_log(errlog, max_bytes=20000):
+    """ffmpeg.log 里最后一次启动（最后一个 === 标记之后）的输出；读不到返回空串。"""
+    try:
+        with open(errlog, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - max_bytes))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text.rsplit("\n=== ", 1)[-1]
+
+
+def list_cameras(ffmpeg):
+    """本机 dshow 视频设备名；ffmpeg 跑不起来返回 None。"""
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=15, creationflags=NO_WIN)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return re.findall(r'"([^"]+)" \(video\)', r.stderr)
+
+
+def diagnose(text, cfg, cameras=None):
+    """按 ffmpeg 输出认常见故障，返回给仓库同事看的中文说明；认不出返回 None。
+
+    cameras：callable，返回本机摄像头名列表（只在「找不到摄像头」时才调，省一次 ffmpeg）。
+    """
+    m = re.search(r"Could not find video device with name \[(.+?)\]", text)
+    if m:
+        names = cameras() if cameras else None
+        if names:
+            have = "本机能用的摄像头：" + "、".join(names)
+        elif names is not None:
+            have = "本机一个摄像头都没认到"
+        else:
+            have = "运行 PackingVideo.exe probe 看本机摄像头名"
+        return (f"找不到摄像头「{m.group(1)}」（{have}）。检查摄像头 USB 线是否插好；"
+                "换了摄像头就把 config.py 里的 camera 改成上面的名字")
+    if "Could not set video options" in text:
+        fmt = f"{cfg['video_size']} @ {cfg['framerate']} 帧" + (f" / {cfg['input_format']}" if cfg.get("input_format") else "")
+        return (f"摄像头「{cfg['camera']}」不支持 config.py 里的画面设置（{fmt}）。"
+                "运行 PackingVideo.exe probe 看它支持的分辨率和帧率，改 video_size / framerate")
+    if "Could not run graph" in text or ("dshow" in text and "Could not find codec parameters" in text):
+        return (f"摄像头「{cfg['camera']}」打开了但拿不到画面：多半被别的程序占用"
+                "（Windows 相机、Teams / 视频会议、另一个 PackingVideo 窗口），关掉它们；不行就拔插摄像头")
+    return None
+
+
+def _signed(code):
+    """Windows 把 ffmpeg 的负数退出码报成无符号（-5 → 4294967291），转回来好查。"""
+    return code - (1 << 32) if code is not None and code >= (1 << 31) else code
 
 
 def write_alert(cfg, msg, log=print):
@@ -221,7 +277,9 @@ class Recorder:
             if frozen:
                 self.last_error = f"画面冻结：录像分段 {self.cfg['freeze_s']} 秒没有变大（取帧卡住 / 摄像头掉线），已强制结束"
             else:
-                self.last_error = f"ffmpeg 退出码 {code}，运行 {time.time() - started:.0f} 秒（详见 logs/ffmpeg.log）"
+                hint = diagnose(last_run_log(errlog), self.cfg, lambda: list_cameras(self.cfg["ffmpeg"]))
+                self.last_error = ((hint + "；" if hint else "") +
+                                   f"ffmpeg 退出码 {_signed(code)}，运行 {time.time() - started:.0f} 秒（详见 logs/ffmpeg.log）")
             self.alert("录像中断：" + self.last_error + f"；{self.cfg['restart_delay_s']} 秒后重启")
             self._stop.wait(self.cfg["restart_delay_s"])
 
