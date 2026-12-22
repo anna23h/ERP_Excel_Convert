@@ -40,11 +40,11 @@ if ROOT not in sys.path:
 from openpyxl import Workbook, load_workbook  # noqa: E402
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # noqa: E402
 
-from common import localconf  # noqa: E402
 from common.xlsx import unique_path  # noqa: E402
 from direct_ship import direct_ship as D  # noqa: E402
 
 EPS = D.EPS
+norm_code, candidates, subst_conf = D.norm_code, D.candidates, D.subst_conf      # presort 也用，放在 direct_ship
 DATE_HEADS = ("订单日期", "下单时间", "发送面单时间")
 CANCEL_HEAD = "还要发吗"
 READY, MOVE, WAIT, ORDER = "可直接发", "待调拨", "已订等货", "需补订"
@@ -57,17 +57,6 @@ FILLS = {READY: "E2EFDA", MOVE: "FFF2CC", WAIT: "FCE4D6", ORDER: "F8CBAD"}
 # --------------------------------------------------------------------------
 # 读表
 # --------------------------------------------------------------------------
-def norm_code(v):
-    """PZN → 8 位；更长的条码（如 16 位 GS1）原样留数字；没有数字的留原文。"""
-    s = str(v).strip() if v is not None else ""
-    if re.fullmatch(r"\d+\.0", s):
-        s = s[:-2]
-    digits = re.sub(r"\D", "", s)
-    if not digits:
-        return s.upper()
-    return digits.zfill(8) if len(digits) <= 8 else digits
-
-
 def norm_time(v):
     """→ 'YYYY-MM-DD HH:MM:SS'（能比大小）；认不出返回空。Excel 序列日期也认。"""
     if isinstance(v, datetime):
@@ -193,12 +182,6 @@ def add_event(folder, events, kind, rows, source, day=None):
 # --------------------------------------------------------------------------
 # 重放（纯计算）
 # --------------------------------------------------------------------------
-def candidates(code, subst):
-    """这个商品码可以拿哪些 PZN 发，靠前的优先；自己总在里面。"""
-    alt = [norm_code(c) for c in subst.get(code, [])]
-    return alt if code in alt else alt + [code]
-
-
 def shipped_rows(events):
     """实际寄出的 → [row + date]。同一张表里同单同品占多行合并；同一天的表改过又导一次，同单同品只算第一次。"""
     out = OrderedDict()
@@ -389,7 +372,7 @@ def odoo_state(master_no, codes):
             master[code_of[pid]] -= q
     onhand, _ = D.stock_available(od, mso["stock_loc"])
     wh_loc, _ = D.source_wh(od)
-    usable = D.wh_usable(od, wh_loc, set(code_of))[0]
+    usable = D.wh_usable(od, wh_loc, set(code_of), mso["stock_loc"])[0]     # cust 只算在手，所以调往他仓库的不扣
     for pid, code in code_of.items():
         cust[code] += onhand.get(pid, 0)
         wh[code] += max(usable.get(pid, 0), 0)
@@ -480,10 +463,6 @@ def write_confirm(path, opened, restock):
 # --------------------------------------------------------------------------
 # 子命令
 # --------------------------------------------------------------------------
-def subst_conf():
-    return {norm_code(k): list(v) for k, v in (localconf.get("DIRECT_SHIP_PZN_SUBST") or {}).items()}
-
-
 def cmd_import(customer, paths):
     folder = pool_dir(customer)
     parsed = [(p, read_orders(p)) for p in paths]                # 全部读得懂才写

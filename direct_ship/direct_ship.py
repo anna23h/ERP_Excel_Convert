@@ -22,10 +22,14 @@
     已订 / 未收货 PO 不算；只出 PZN / 中文品名 / 品名 / 已到货库存。
     `so` / `ready` 按「所有未出库每日 SO 件数 − 客户仓库在手 − 在途调入」算缺口：WH 可用够的部分出调拨导入表，
     不够的列「先补收货」并带出该产品未完成的收货单。本工具对 Odoo **只读**。
+  - 收到客户当日发货表就跑 `presort`（ISSUES [直邮代发] AB）：货要清点完才能入库、入库晚于打包发货，所以调拨单在入库前
+    就开好，仓库收货时直接分货。要移 = 当日订单 − max(客户仓库在手 + 在途 − 未出库每日 SO − `--shipped`, 0)，按货源分
+    现货 / 等到货（近 7 天的未完成收货单）/ 没有货源，前两类各出一张调拨导入表，另出一张给仓库的移货清单。
 
 公开库：代码里不写客户名。客户 / 仓库 / 价格表 / 财政位置 / 税都从主单读，主单号由参数给。
 
 用法：
+    python3 -m direct_ship.direct_ship presort <客户当日发货表> --master S04209 [--shipped <已寄出、还没进 Odoo 的实际发货表> …]
     python3 -m direct_ship.direct_ship so <发货表.xlsx> --master S04209 [--date 2026-12-11]
     python3 -m direct_ship.direct_ship month 2026-12 --master S04209
     python3 -m direct_ship.direct_ship stock --master S04209   # 主单加了新单 / 取消后手动跑
@@ -216,6 +220,29 @@ def pzn8(v):
     return s.zfill(8) if s else ""
 
 
+def norm_code(v):
+    """PZN → 8 位；更长的条码（如 16 位 GS1）原样留数字；没有数字的留原文。"""
+    s = str(v).strip() if v is not None else ""
+    if re.fullmatch(r"\d+\.0", s):
+        s = s[:-2]
+    digits = re.sub(r"\D", "", s)
+    if not digits:
+        return s.upper()
+    return digits.zfill(8) if len(digits) <= 8 else digits
+
+
+def candidates(code, subst):
+    """这个商品码可以拿哪些 PZN 发，靠前的优先；自己总在里面。"""
+    alt = [norm_code(c) for c in subst.get(code, [])]
+    return alt if code in alt else alt + [code]
+
+
+def subst_conf():
+    """config.py 的 DIRECT_SHIP_PZN_SUBST：发货表上的 PZN → 实际可发的 PZN。"""
+    from common import localconf
+    return {norm_code(k): list(v) for k, v in (localconf.get("DIRECT_SHIP_PZN_SUBST") or {}).items()}
+
+
 def _find_col(header, names):
     norm = [str(h).strip() if h is not None else "" for h in header]
     for n in names:
@@ -233,10 +260,11 @@ def read_sheet_rows(path):
     return list(wb.worksheets[0].iter_rows(values_only=True))
 
 
-def read_shipments(path):
+def read_shipments(path, any_code=False):
     """→ (OrderedDict pzn → 件数, 包裹数, 行数)。表头在前 10 行里找「商品PNZ码 / PZN」那一行。
 
     包裹 = 不同的快递单号（没有这一列就按订单号，再没有就按行）。一包多品时一个包裹占多行。
+    any_code=True（presort 读客户的表）：非 8 位的商品码、没有快递单号的行也收，不因为它们整张停下。
     """
     try:
         rows = read_sheet_rows(path)
@@ -261,18 +289,20 @@ def read_shipments(path):
         p_raw, q_raw = get(c_pzn), get(c_qty)
         if (p_raw in (None, "")) and (q_raw in (None, "")):
             continue
-        p = pzn8(p_raw)
+        p = norm_code(p_raw) if any_code else pzn8(p_raw)
         try:
             q = float(q_raw)
         except (TypeError, ValueError):
             q = None
-        if not p or len(p) != 8 or q is None or q <= 0 or abs(q - round(q)) > EPS:
+        if not p or (len(p) != 8 and not any_code) or q is None or q <= 0 or abs(q - round(q)) > EPS:
             bad.append(f"第 {k} 行：PZN「{p_raw}」数量「{q_raw}」")
             continue
         n += 1
         qty[p] = qty.get(p, 0) + int(round(q))
         key = get(c_par) if c_par is not None else None
-        if c_par is not None and key in (None, ""):
+        if c_par is not None and key in (None, "") and any_code:
+            key = None
+        elif c_par is not None and key in (None, ""):
             bad.append(f"第 {k} 行：没有{header[c_par]}，数不了包裹")
             continue
         parcels.add(str(key).strip() if key is not None else f"row{k}")
@@ -593,16 +623,60 @@ def source_wh(od):
 
 
 def incoming_to(od, loc_id):
-    """未完成（非 done / cancel）的、目的地在客户仓库里的移动 → {pid: 未完成量}（防重复调拨）。"""
+    """未完成（非 done / cancel）的、目的地在客户仓库里的移动（含刚导入的草稿调拨，防重复调拨）。
+
+    → ({pid: 未完成量}, {pid: {调拨单号}}, {pid: 其中还没分到货的量})。没验证的移动货还没动，填了完成数也按整单量算。
+    """
     mv = od.search_read_all("stock.move", [["location_dest_id", "child_of", loc_id],
-                                           ["state", "not in", ["done", "cancel"]]],   # 含刚导入的草稿调拨
-                            ["product_id", "product_uom_qty", "quantity_done", "picking_id", "location_id"])
-    inc, picks = defaultdict(float), defaultdict(set)
+                                           ["state", "not in", ["done", "cancel"]]],
+                            ["product_id", "product_uom_qty", "reserved_availability", "picking_id", "picking_code"])
+    inc, picks, waiting = defaultdict(float), defaultdict(set), defaultdict(float)
     for m in mv:
-        inc[_id(m["product_id"])] += m["product_uom_qty"] - m["quantity_done"]
+        pid = _id(m["product_id"])
+        inc[pid] += m["product_uom_qty"]
+        # 供应商直接收进客户仓库的收货单总是「已预留」，但货同样还没到
+        left = m["product_uom_qty"] - (0 if m["picking_code"] == "incoming" else m["reserved_availability"])
+        if left > EPS:
+            waiting[pid] += left
         if m["picking_id"]:
-            picks[_id(m["product_id"])].add(m["picking_id"][1])
-    return dict(inc), picks
+            picks[pid].add(m["picking_id"][1])
+    return dict(inc), picks, dict(waiting)
+
+
+def wh_demand(od, wh_loc, pids, own_loc=None):
+    """要从 WH 拿货的未完成移动 → [dict(pid, qty, reserved, kind, own, picking, origin)]。
+
+    kind = out（发往客户 / 在途，不含草稿）/ transfer（调往别的内部仓库，**含草稿**：本工具出的调拨导入后就是草稿）；
+    own = 调往 own_loc（这个客户自己的仓库）。
+    """
+    mv = od.search_read_all("stock.move", [["product_id", "in", sorted(pids)], ["state", "not in", ["done", "cancel"]],
+                                           ["location_id", "child_of", wh_loc],
+                                           ["location_dest_id.usage", "in", ["customer", "transit", "internal"]]],
+                            ["product_id", "product_uom_qty", "reserved_availability", "state", "picking_id", "origin",
+                             "location_dest_id"], order="id")
+    dests = sorted({_id(m["location_dest_id"]) for m in mv})
+    internal = {l["id"] for l in od.execute("stock.location", "read", [dests, ["usage"]]) if l["usage"] == "internal"} \
+        if dests else set()
+    inside = set(od.execute("stock.location", "search", [[["id", "child_of", wh_loc]]])) if internal else set()
+    own = set(od.execute("stock.location", "search", [[["id", "child_of", own_loc]]])) if internal and own_loc else set()
+    out = []
+    for m in mv:
+        dest = _id(m["location_dest_id"])
+        if dest in inside or (dest not in internal and m["state"] == "draft"):
+            continue
+        out.append(dict(pid=_id(m["product_id"]), qty=m["product_uom_qty"], reserved=m["reserved_availability"],
+                        kind="transfer" if dest in internal else "out", own=dest in own,
+                        picking=(m["picking_id"] or [0, "-"])[1], origin=m["origin"] or ""))
+    return out
+
+
+def unreserved(demand, kind):
+    """纯计算。wh_demand 里某一类还没预留到的量 → {pid: qty}。"""
+    out = defaultdict(float)
+    for m in demand:
+        if m["kind"] == kind:
+            out[m["pid"]] += max(m["qty"] - m["reserved"], 0)
+    return dict(out)
 
 
 def open_receipts(od, pids):
@@ -618,6 +692,10 @@ def open_receipts(od, pids):
     return dict(out)
 
 
+def waiting_note(q):
+    return f"；其中 {fmt_q(q)} 件还没分到货（没入库或没检查可用量），先验证收货单再验证调拨，不算已到货" if q > EPS else ""
+
+
 def gap_plan(od, mso, batches, daily, extra=None):
     """→ (缺口行, 调拨行, 提示)。extra = 今天还没导入的件数 {pid: qty}。"""
     need = defaultdict(float)
@@ -627,9 +705,12 @@ def gap_plan(od, mso, batches, daily, extra=None):
     for pid, q in (extra or {}).items():
         need[pid] += q
     onhand, _ = stock_available(od, mso["stock_loc"])
-    incoming, inc_picks = incoming_to(od, mso["stock_loc"])
+    incoming, inc_picks, waiting = incoming_to(od, mso["stock_loc"])
     wh_loc, int_type = source_wh(od)
     _, wh_free = stock_available(od, wh_loc)
+    # 还没预留的调拨（多半是等到货那张）已算进在途，它要用的 WH 现货不能再给一次（[直邮代发] AB）
+    promised = unreserved(wh_demand(od, wh_loc, set(need)), "transfer") if need else {}
+    wh_free = {p: q - promised.get(p, 0) for p, q in wh_free.items()}
     rows = gap_rows(dict(need), onhand, incoming, wh_free)
     info = {b["product_id"]: b for b in batches}
     rec = open_receipts(od, {r["pid"] for r in rows})
@@ -648,7 +729,8 @@ def gap_plan(od, mso, batches, daily, extra=None):
                          f"{', '.join(r['receipts'])}——若实际寄出的是这批到货，先收货再验证调拨（批次 / 效期才对）")
     for pid, ps in inc_picks.items():
         if pid in need:
-            warns.append(f"{info.get(pid, {}).get('code', pid)}：已有未完成的调入 {', '.join(sorted(ps))}，已算进在途，别重复导入")
+            warns.append(f"{info.get(pid, {}).get('code', pid)}：已有未完成的调入 {', '.join(sorted(ps))}，已算进在途，别重复导入"
+                         + waiting_note(waiting.get(pid, 0)))
     return rows, moves, warns, (wh_loc, int_type)
 
 
@@ -697,7 +779,7 @@ def gap_output(od, mso, batches, daily, extra, out, label, origin):
     elif rows:
         msg.append("有缺口但 WH 也没有可调的货，没出调拨表")
     else:
-        msg.append(f"{mso['stock_loc_name']} 在手 + 在途已够所有未出库的每日 SO，不用调拨")
+        msg.append(f"{mso['stock_loc_name']} 在手 + 在途已够所有未出库的每日 SO，不用再开调拨")
     return files, msg + [f"⚠ {w}" for w in warns]
 
 
@@ -756,8 +838,8 @@ def write_customer_report(master, batches, daily, extra, as_of, out, cn):
 
 def arrived_rows(rows, short_by_pid, pids):
     """纯计算（ISSUES [直邮代发] N）：customer_rows 的行 → 只算已到货。
-    已到货 = max(剩余 − 缺口, 0)；缺口 = stock 口径（应有 − 客户仓库在手 − 在途调入 − WH 可调），
-    WH 已收货未调过去的算已到货，已订 / 未收货 PO 不算。pids 与 rows 一一对应。→ [PZN, 中文品名, 品名, 已到货]（> 0 的）。"""
+    已到货 = max(剩余 − 缺口, 0)；缺口 = 应有 − 客户仓库在手 − WH 可调（stock_plan 的 arrived=True：在途调入不算，
+    等到货的调拨草稿不是货，[直邮代发] AB；已收进 WH、还没调过去的算在 WH 可调里），已订 / 未收货 PO 不算。pids 与 rows 一一对应。→ [PZN, 中文品名, 品名, 已到货]（> 0 的）。"""
     out = []
     for r, pid in zip(rows, pids):
         a = r[5] - short_by_pid.get(pid, 0)
@@ -810,7 +892,7 @@ def cmd_report(master, sheets, out, arrived=False):
     daily, _, _ = load_children(od, master)
     cn = update_names(master, sheets or [])
     if arrived:
-        rows = stock_plan(od, mso, batches, daily)[0]
+        rows = stock_plan(od, mso, batches, daily, arrived=True)[0]
         short = {r["pid"]: r["short"] for r in rows}
         dest, msg = write_arrived_report(master, batches, daily, short, date.today().isoformat(), out, cn)
         return [dest], msg
@@ -822,17 +904,16 @@ def cmd_report(master, sheets, out, arrived=False):
 # --------------------------------------------------------------------------
 # stock：主单新单备货（ISSUES [直邮代发] E）
 # --------------------------------------------------------------------------
-def wh_usable(od, wh_loc, pids):
-    """WH 可用（保守）= WH 库存库位在手 − 从 WH 发往客户 / 在途的未完成出库（含未预留的）。"""
+def wh_usable(od, wh_loc, pids, own_loc=None):
+    """WH 可用（保守）= WH 库存库位在手 − 从 WH 发往客户 / 在途 / 别的内部仓库的未完成移动（含未预留的）。
+
+    own_loc：给了就不扣调往这个客户仓库的调拨——调用方没把在途算成已有时用（货还在 WH、就是给他的）。
+    """
     onhand, _ = stock_available(od, wh_loc)
-    mv = od.search_read_all("stock.move", [["product_id", "in", sorted(pids)],
-                                           ["state", "not in", ["done", "cancel", "draft"]],
-                                           ["location_id", "child_of", wh_loc],
-                                           ["location_dest_id.usage", "in", ["customer", "transit"]]],
-                            ["product_id", "product_uom_qty", "quantity_done"])
     out = defaultdict(float)
-    for m in mv:
-        out[_id(m["product_id"])] += m["product_uom_qty"] - m["quantity_done"]
+    for m in wh_demand(od, wh_loc, pids, own_loc):
+        if not m["own"]:
+            out[m["pid"]] += m["qty"]
     return {p: max(onhand.get(p, 0) - out.get(p, 0), 0) for p in pids}, onhand, dict(out)
 
 
@@ -1018,8 +1099,9 @@ def buy_rows_with_orders(buy, reg):
     return sorted(p for p in reg if p not in {r["pzn"] for r in buy} and reg[p].get(REG_USER[0]))
 
 
-def stock_plan(od, mso, batches, daily):
+def stock_plan(od, mso, batches, daily, arrived=False):
     """stock 与 report --arrived 共用：按产品算待补 / 本次调拨 / 缺口。
+    arrived=True：在途调入一律不算已有（等到货的调拨不是货），改看货实际在不在 WH（[直邮代发] AB）。
     → (rows, surplus, rem, over, inc_picks, wh_loc, int_type)；rows / surplus 见 stock_rows。"""
     rem, over = fifo_remaining(batches, consumed_by_product(daily))
     rem_by_pid = defaultdict(float)
@@ -1031,11 +1113,13 @@ def stock_plan(od, mso, batches, daily):
             undeliv[pid] += q
     master_pids = set(rem_by_pid)
     onhand, _ = stock_available(od, mso["stock_loc"])
-    incoming, inc_picks = incoming_to(od, mso["stock_loc"])
+    incoming, inc_picks, _ = incoming_to(od, mso["stock_loc"])
+    if arrived:
+        incoming = {}
     onhand = {p: q for p, q in onhand.items() if p in master_pids}
     incoming = {p: q for p, q in incoming.items() if p in master_pids}
     wh_loc, int_type = source_wh(od)
-    usable, _, _ = wh_usable(od, wh_loc, master_pids)
+    usable, _, _ = wh_usable(od, wh_loc, master_pids, mso["stock_loc"] if arrived else None)
     rows, surplus = stock_rows(dict(rem_by_pid), dict(undeliv), onhand, incoming, usable)
     return rows, surplus, rem, over, inc_picks, wh_loc, int_type
 
@@ -1149,6 +1233,287 @@ def cmd_stock(master, out):
     for pid, ps in inc_picks.items():
         if pid in {r["pid"] for r in rows}:
             msg.append(f"⚠ {info[pid]['code']}：已有未完成的调入 {', '.join(sorted(ps))}，已算进在途，别重复导入")
+    return files, msg
+
+
+# --------------------------------------------------------------------------
+# presort：收到客户当日订单就开调拨，仓库收货时直接分货（ISSUES [直邮代发] AB）
+# --------------------------------------------------------------------------
+RECEIPT_DAYS = 7           # 等到货只认近 7 天建的未完成收货单（更早的是陈账；用户 2026-12-22 定）
+SRC_STOCK, SRC_RECEIPT, SRC_NONE = "现货", "等到货", "没有货源"
+NONE_FILL = PatternFill("solid", fgColor="D9D9D9")
+
+
+def map_products(qty, pid_of, subst, master_pids):
+    """纯计算。{商品码: 件数} → ({pid: 件数}, {pid: [表上的商品码]}, {找不到产品的商品码: 件数})。
+
+    按替代关系换算：候选里靠前的优先，主单上有的优先于主单上没有的。
+    """
+    out, codes, unknown = OrderedDict(), defaultdict(list), OrderedDict()
+    for code, q in qty.items():
+        pids = [pid_of[c] for c in candidates(code, subst) if c in pid_of]
+        pid = next((p for p in pids if p in master_pids), pids[0] if pids else None)
+        if pid is None:
+            unknown[code] = q
+            continue
+        out[pid] = out.get(pid, 0) + q
+        codes[pid].append(code)
+    return out, dict(codes), unknown
+
+
+def wh_split(pids, avail, demand):
+    """纯计算。avail = WH 在手 − 预留；demand 见 wh_demand。
+
+    → (可调现货 {pid: qty}, 到货里已答应出去的 {pid: qty})。现货 = 在手 − 预留 − 别的单和已开调拨还没预留到的量；
+    已开的调拨现货不够用的部分，等的就是到货，不能再答应一次。
+    """
+    outs, trans = unreserved(demand, "out"), unreserved(demand, "transfer")
+    free, pledged = {}, {}
+    for p in pids:
+        spare = max(avail.get(p, 0) - outs.get(p, 0), 0)
+        free[p] = max(spare - trans.get(p, 0), 0)
+        pledged[p] = max(trans.get(p, 0) - spare, 0)
+    return free, pledged
+
+
+def split_receipts(receipts, cut):
+    """纯计算。receipts: [dict(pid, qty, picking, origin, day)]；day ≥ cut 才算。→ (近期 {pid: [行]}, 陈账 {pid: [行]})。"""
+    recent, old = defaultdict(list), defaultdict(list)
+    for r in receipts:
+        (recent if r["day"] >= cut else old)[r["pid"]].append(r)
+    return dict(recent), dict(old)
+
+
+def presort_rows(need, shipped, undeliv, onhand, incoming, free, arriving, pledged):
+    """纯计算。当日订单按货源拆 → [dict(pid, need, have, move, owed, stock, receipt, none)]。
+
+    客户仓库剩 = 在手 + 在途调入 − 未出库每日 SO − shipped；要移 = need − max(剩, 0)。
+    剩是负的 = 已寄出、账上还没补的量（owed）：先占 WH 现货，现货不够再占到货，都不分给当日订单。
+    """
+    rows = []
+    for pid, q in need.items():
+        left = onhand.get(pid, 0) + incoming.get(pid, 0) - undeliv.get(pid, 0) - shipped.get(pid, 0)
+        owed = max(-left, 0)
+        move = max(q - max(left, 0), 0)
+        wh = max(free.get(pid, 0), 0)
+        stock = min(move, max(wh - owed, 0))
+        arr = max(arriving.get(pid, 0) - pledged.get(pid, 0) - max(owed - wh, 0), 0)
+        rec = min(move - stock, arr)
+        rows.append(dict(pid=pid, need=q, have=q - move, move=move, owed=owed, stock=stock, receipt=rec,
+                         none=move - stock - rec))
+    return rows
+
+
+def blocker_text(ms, limit=4):
+    """占着 / 等着 WH 货的单 → 「WH/OUT/…（来源 S…，要 100，已预留 23）」，预留多的在前。"""
+    ms = sorted(ms, key=lambda m: (-m["reserved"], -m["qty"]))
+    txt = "、".join(f"{m['picking']}（{'来源 ' + m['origin'] + '，' if m['origin'] else ''}要 {fmt_q(m['qty'])}，"
+                   f"已预留 {fmt_q(m['reserved'])}）" for m in ms[:limit])
+    return txt + (f" 等 {len(ms)} 张" if len(ms) > limit else "")
+
+
+def receipt_text(rs):
+    return "; ".join(f"{r['picking']}（{r['origin'] or '-'}，{fmt_q(r['qty'])}）" for r in rs)
+
+
+def presort_hints(r, onhand, blockers, recent, old, master_left):
+    """纯计算。一个产品的提示。master_left = 主单余量（扣掉 shipped 后；None = 主单没有）。"""
+    tips = []
+    if r["receipt"] + r["none"] > EPS and onhand > EPS and blockers:
+        tips.append(f"主仓在手 {fmt_q(onhand)} 件，但被别的单占着或等着：{blocker_text(blockers)}——"
+                    "要先给直邮用，在那张单上取消预留（Unreserve），再"
+                    + ("手工开一张调拨（本命令不抢别的单要的货，重跑也不会放进调拨表）" if r["none"] > EPS
+                       else "给等到货那张调拨检查可用量"))
+    waiting = [m for m in blockers if m["qty"] - m["reserved"] > EPS]
+    if r["receipt"] > EPS and waiting:
+        tips.append(f"到货也有别的单在等：{blocker_text(waiting)}——入库后先验证这张调拨，再给那张单分配")
+    if r["none"] > EPS:
+        tips.append(f"{fmt_q(r['none'])} 件没有货源（没进调拨表）"
+                    + (f"；近 {RECEIPT_DAYS} 天的收货单也不够：{receipt_text(recent)}" if recent else ""))
+    if r["none"] > EPS and old:
+        tips.append(f"更早的收货单当陈账没算：{receipt_text(old)}")
+    if r["owed"] > EPS:
+        tips.append(f"以前寄出的还差 {fmt_q(r['owed'])} 件没补账，已先留出来，不分给今天")
+    if master_left is None:
+        tips.append("主单没有这个产品，出 SO 前要先补下单行")
+    elif master_left < r["need"] - EPS:
+        tips.append(f"主单余量 {fmt_q(max(master_left, 0))} 件，不够今天的 {fmt_q(r['need'])} 件，出 SO 前要先补下单行")
+    return tips
+
+
+def recent_receipts(od, wh_loc, pids):
+    """进 WH 的未完成收货行 → [dict(pid, qty, picking, origin, day)]，早的在前。day = 收货单建立日。"""
+    mv = od.search_read_all("stock.move", [["product_id", "in", sorted(pids)], ["picking_code", "=", "incoming"],
+                                           ["state", "not in", ["done", "cancel"]],
+                                           ["location_dest_id", "child_of", wh_loc]],
+                            ["product_id", "picking_id", "origin", "product_uom_qty", "create_date"], order="id")
+    return [dict(pid=_id(m["product_id"]), qty=m["product_uom_qty"], picking=(m["picking_id"] or [0, "-"])[1],
+                 origin=m["origin"], day=m["create_date"][:10]) for m in mv]
+
+
+def find_products(od, codes):
+    """主单上没有的商品码 → {code: dict(id, pzn, code, name, uom)}，按内部编码「…_<码>」认；不是恰好一个就不认。"""
+    out = {}
+    for code in sorted(codes):
+        ps = od.execute("product.product", "search_read", [[["default_code", "=like", f"%\\_{code}"]]],
+                        {"fields": ["id", "default_code", "display_name", "uom_id"]})
+        if len(ps) == 1:
+            p = ps[0]
+            out[code] = dict(id=p["id"], pzn=code, code=p["default_code"], name=p["display_name"], uom=_id(p["uom_id"]))
+    return out
+
+
+PRESORT_CHECK = ["PZN", "品名", "表上 PZN", "当日订单", "客户仓库够", "要移", "现货", "等到货", "没有货源", "留给补账",
+                 "主仓在手", "主单余量", "提示"]
+
+
+def presort_check_row(r):
+    return [r["pzn"], r["name"], "、".join(r["codes"]), fmt_q(r["need"]), fmt_q(r["have"]), fmt_q(r["move"]),
+            fmt_q(r["stock"]) or None, fmt_q(r["receipt"]) or None, fmt_q(r["none"]) or None, fmt_q(r["owed"]) or None,
+            fmt_q(r["wh_onhand"]), "没有" if r["master_left"] is None else fmt_q(r["master_left"]), "；".join(r["tips"]) or None]
+
+
+def write_movelist(path, rows, title):
+    """给仓库的移货清单（可打印）：现货在前、等到货在后，没有货源的列在最后（灰色，不用移）。"""
+    from openpyxl.styles import Alignment, Border, Side
+    line = Border(*[Side(style="thin", color="BFBFBF")] * 4)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "移货清单"
+    ws.append([title])
+    ws["A1"].font = Font(bold=True, size=13)
+    ws.append(["PZN", "品名", "件数", "现货 / 等到货", "收货单号", "实移数（填）"])
+    for key, src in (("stock", SRC_STOCK), ("receipt", SRC_RECEIPT), ("none", SRC_NONE)):
+        for r in rows:
+            if r[key] > EPS:
+                ws.append([r["pzn"], r["name"], fmt_q(r[key]), src + ("（不用移）" if key == "none" else ""),
+                           "\n".join(f"{x['picking']}（{x['origin'] or '-'}，{fmt_q(x['qty'])}）" for x in r["receipts"])
+                           if key == "receipt" else None, None])
+                for c in ws[ws.max_row]:
+                    c.alignment = Alignment(wrap_text=True, vertical="center")
+                    if key == "none":
+                        c.fill = NONE_FILL
+                    elif key == "receipt":
+                        c.fill = WARN_FILL
+                if key != "none":
+                    ws.cell(ws.max_row, 6).fill = USER_FILL
+    for row in ws.iter_rows(min_row=2):
+        for c in row:
+            c.border = line
+    for c in ws[2]:
+        c.font = Font(bold=True)
+    for col, w in zip("ABCDEF", (11, 48, 7, 16, 28, 13)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A3"
+    ws.print_title_rows = "2:2"
+    ws.page_setup.orientation, ws.page_setup.paperSize = "landscape", 9
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    wb.save(path)
+
+
+def cmd_presort(sheet, master, shipped_sheets, out):
+    """客户当日发货表 → 现货 / 等到货两张调拨导入表 + 给仓库的移货清单（ISSUES [直邮代发] AB）。只读 Odoo。"""
+    today = date.today()
+    orders, parcels, _ = read_shipments(sheet, any_code=True)
+    sent_sheets = [(os.path.basename(p), *read_shipments(p, any_code=True)[:2]) for p in shipped_sheets]
+    subst = subst_conf()
+    od = connect()
+    mso, batches = load_master(od, master)
+    daily, _, _ = load_children(od, master)
+    info, pid_of = {}, {}
+    for b in batches:
+        info.setdefault(b["product_id"], dict(id=b["product_id"], pzn=b["pzn"] or norm_code(b["code"].rsplit("_", 1)[-1]),
+                                              code=b["code"], name=b["name"], uom=b["uom"]))
+        pid_of.setdefault(info[b["product_id"]]["pzn"], b["product_id"])
+    master_pids = set(info)
+    codes = {c for q in [orders] + [s[1] for s in sent_sheets] for k in q for c in candidates(k, subst)}
+    for code, p in find_products(od, codes - set(pid_of)).items():
+        pid_of[code] = p["id"]
+        info.setdefault(p["id"], p)
+    need, on_sheet, unknown = map_products(orders, pid_of, subst, master_pids)
+    warns, shipped = [], defaultdict(float)
+    day_qty = {s["name"]: consumed_by_product([s]) for s in daily}
+    for fn, q, _ in sent_sheets:
+        got, _, unk = map_products(q, pid_of, subst, master_pids)
+        for pid, n in got.items():
+            shipped[pid] += n
+        if unk:
+            warns.append(f"--shipped {fn} 里 Odoo 找不到的商品码，没扣：" + "、".join(f"{c} × {n}" for c, n in unk.items()))
+        same = [n for n, d in day_qty.items() if d == dict(got)]
+        if same:
+            warns.append(f"--shipped {fn} 的件数和 Odoo 里的每日 SO {'、'.join(same)} 一模一样——若就是那天的，会重复扣，去掉这张重跑")
+    dup = [s["name"] for s in daily if s["ship_date"] >= today.isoformat()]
+    if dup:
+        warns.append(f"今天的每日 SO {'、'.join(dup)} 已经在 Odoo 里：发货表里已寄出的单会算两遍，要移的数会偏多")
+
+    undeliv = defaultdict(float)
+    for _, _, d in undelivered(daily):
+        for pid, q in d.items():
+            undeliv[pid] += q
+    onhand, _ = stock_available(od, mso["stock_loc"])
+    incoming, inc_picks, waiting = incoming_to(od, mso["stock_loc"])
+    wh_loc, int_type = source_wh(od)
+    wh_onhand, wh_avail = stock_available(od, wh_loc)
+    demand = wh_demand(od, wh_loc, set(need), mso["stock_loc"]) if need else []
+    free, pledged = wh_split(need, wh_avail, demand)
+    cut = (today - timedelta(days=RECEIPT_DAYS)).isoformat()
+    recent, old = split_receipts(recent_receipts(od, wh_loc, set(need)) if need else [], cut)
+    arriving = {p: sum(x["qty"] for x in rs) for p, rs in recent.items()}
+    rows = presort_rows(need, shipped, undeliv, onhand, incoming, free, arriving, pledged)
+
+    sold = consumed_by_product(daily)
+    ordered = defaultdict(float)
+    for b in batches:
+        ordered[b["product_id"]] += b["qty"]
+    for r in rows:
+        pid = r["pid"]
+        r.update(pzn=info[pid]["pzn"], code=info[pid]["code"], name=public_name(info[pid]["name"]), uom=info[pid]["uom"],
+                 codes=on_sheet[pid], receipts=recent.get(pid, []), wh_onhand=wh_onhand.get(pid, 0), short=r["none"],
+                 master_left=ordered[pid] - sold.get(pid, 0) - shipped.get(pid, 0) if pid in master_pids else None)
+        r["tips"] = presort_hints(r, r["wh_onhand"], [m for m in demand if m["pid"] == pid and not m["own"]],
+                                  r["receipts"], old.get(pid, []), r["master_left"])
+        if pid in inc_picks:
+            r["tips"].append(f"已有未完成的调入 {', '.join(sorted(inc_picks[pid]))}，已算进在途，别重复导入"
+                             + waiting_note(waiting.get(pid, 0)))
+    for code, q in unknown.items():
+        rows.append(dict(pid=None, pzn=code, code=code, name="（Odoo 里找不到这个商品码）", uom=None, codes=[code], need=q,
+                         have=0, move=q, owed=0, stock=0, receipt=0, none=q, short=q, receipts=[], wh_onhand=0,
+                         master_left=None, tips=["Odoo 里按商品码找不到唯一的产品，问客户或先建产品"]))
+    rows.sort(key=lambda r: r["pzn"])
+
+    total = {k: sum(r[k] for r in rows) for k in ("need", "have", "stock", "receipt", "none")}
+    cust = mso["stock_loc_name"].split("/")[0]
+    msg = [f"当日订单 {parcels} 单 {len(rows)} 个产品 {fmt_q(total['need'])} 件：{cust} 已够 {fmt_q(total['have'])} 件，"
+           f"现货可调 {fmt_q(total['stock'])} 件，等到货 {fmt_q(total['receipt'])} 件，没有货源 {fmt_q(total['none'])} 件"]
+    if sent_sheets:
+        msg.append(f"已先扣掉 --shipped {len(sent_sheets)} 张表 {fmt_q(sum(shipped.values()))} 件")
+    stamp, folder, files = today.strftime("%Y%m%d"), outdir_for(out), []
+    for key, src, how in (("stock", SRC_STOCK, "导入后检查可用量，现在就能验证"),
+                          ("receipt", SRC_RECEIPT, "现在导入，等收货单验证后再验证这张")):
+        moves = [dict(r, move=r[key]) for r in rows if r[key] > EPS]
+        if not moves:
+            continue
+        dest = unique_path(os.path.join(folder, f"直邮调拨_{src}_{master}_{stamp}.xlsx"))
+        write_transfer(dest, moves, wh_loc, mso["stock_loc"], int_type, f"{master} {today.isoformat()} {src} 调入 {cust}",
+                       rows, PRESORT_CHECK, presort_check_row)
+        files.append(dest)
+        msg.append(f"{src}调拨 {len(moves)} 行 {fmt_q(total[key])} 件（{how}）："
+                   + "、".join(f"{r['code']} {fmt_q(r['move'])}" for r in moves))
+    none = [r for r in rows if r["none"] > EPS]
+    if none:
+        msg.append(f"没有货源 {fmt_q(total['none'])} 件（没进调拨表）：" + "、".join(f"{r['code']} {fmt_q(r['none'])}" for r in none))
+    if files or none:
+        dest = unique_path(os.path.join(folder, f"直邮移货清单_{master}_{stamp}.xlsx"))
+        write_movelist(dest, rows, f"移货清单 WH → {cust}（{today.isoformat()}）")
+        files.append(dest)
+    else:
+        msg.append(f"✓ {mso['stock_loc_name']} 已够今天全部订单，不用移货")
+    msg += [f"⚠ {w}" for w in warns]
+    msg += [f"⚠ {r['code']}：{t}" for r in rows for t in r["tips"]]
+    subs = [f"{c} → {r['pzn']}" for r in rows for c in r["codes"] if c != r["pzn"]]
+    if subs:
+        msg.append("· 按替代 PZN 换算：" + "、".join(subs))
     return files, msg
 
 
@@ -1616,6 +1981,10 @@ def main(argv=None):
     a = sub.add_parser("so", help="每日发货表 → 当日发货 SO 导入表（单价按主单先进先出）")
     a.add_argument("shipments", help="仓库的每日发货表 .xlsx（一行一包裹 / 一包多品占多行）")
     a.add_argument("--date", help="发货日 YYYY-MM-DD（默认今天）")
+    ps = sub.add_parser("presort", help="收到客户当日发货表就跑：调拨导入表（现货 / 等到货各一张）+ 给仓库的移货清单")
+    ps.add_argument("sheet", help="客户当日发货表 .xlsx / .csv（客户要发的单，不是仓库的实际发货表）")
+    ps.add_argument("--shipped", nargs="+", default=[],
+                    help="已寄出、还没有每日 SO 的实际发货表（可多份）；先从客户仓库扣掉，不够的留主仓现货补账")
     b = sub.add_parser("month", help="上月包裹超过阈值 → 包裹费差额 SO 导入表（负数）；没超不出")
     b.add_argument("month", help="YYYY-MM")
     rp = sub.add_parser("report", help="给客户的库存表：剩余 = 主单下单 − 每日发货 SO 件数（不含内部库存状态）")
@@ -1629,7 +1998,7 @@ def main(argv=None):
     c = sub.add_parser("check", help="只读核对一张每日 / 月度 SO：已确认、出库、开票都对")
     c.add_argument("so", help="SO 号，如 S04215")
     d = sub.add_parser("ledger", help="结余台账：主单 − 每日 SO = 应剩，对仓库在手；每日 SO 与包裹费状态")
-    for p in (a, b, d, st, rp):
+    for p in (a, b, d, st, rp, ps):
         p.add_argument("--master", required=True, help="主单号，如 S04209")
         p.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
     args = ap.parse_args(argv)
@@ -1641,6 +2010,8 @@ def main(argv=None):
             except ValueError:
                 raise InputError(f"--date 写成 YYYY-MM-DD，收到「{args.date}」")
             files, lines = cmd_so(args.shipments, args.master, d_, args.out)
+        elif args.cmd == "presort":
+            files, lines = cmd_presort(args.sheet, args.master, args.shipped, args.out)
         elif args.cmd == "month":
             files, lines = cmd_month(args.month, args.master, args.out)
         elif args.cmd == "report":

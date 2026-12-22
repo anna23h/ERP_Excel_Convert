@@ -344,3 +344,196 @@ def test_ref_price_and_public_name():
     assert D.ref_price(old, "历史", t) == "Beispiel Pharma 2.00（2025-11-06，旧）"
     assert D.ref_price(None, "", t) == "无采购记录"
     assert D.public_name("[Foo_00000001] Foo 10 St\nmore") == "Foo 10 St"
+
+
+# --------------------------------------------------------------------------
+# presort（ISSUES [直邮代发] AB）
+# --------------------------------------------------------------------------
+def total(rows, key):
+    return sum(r[key] for r in rows)
+
+
+def test_presort_splits_the_2026_12_22_day():
+    """issue 实测那天的件数（产品用 1–14 代号）：124 件 = 客户仓库够 65 + 现货 35 + 等到货 15 + 没有货源 9。"""
+    need = {1: 6, 2: 47, 3: 17, 4: 2, 5: 1, 6: 5, 7: 16, 8: 3, 9: 6, 10: 8, 11: 9, 12: 1, 13: 2, 14: 1}
+    onhand = {2: 77, 3: 29, 5: 1, 6: 1, 7: 16, 8: 3, 11: 9}
+    shipped = {2: 50, 3: 20, 6: 5}                    # 已寄、没有每日 SO；产品 6 寄得比客户仓库在手多 4 件
+    free = {2: 150, 6: 4, 9: 10, 10: 8, 12: 5}       # 产品 6 主仓账面 4 件正好要留给补账
+    arriving = {3: 65, 6: 20, 13: 6}
+    rows = D.presort_rows(need, shipped, {}, onhand, {}, free, arriving, {})
+    assert [total(rows, k) for k in ("need", "have", "stock", "receipt", "none")] == [124, 65, 35, 15, 9]
+    by = {r["pid"]: r for r in rows}
+    assert {p: r["stock"] for p, r in by.items() if r["stock"]} == {2: 20, 10: 8, 9: 6, 12: 1}
+    assert {p: r["receipt"] for p, r in by.items() if r["receipt"]} == {3: 8, 6: 5, 13: 2}
+    assert {p: r["none"] for p, r in by.items() if r["none"]} == {1: 6, 4: 2, 14: 1}
+    assert by[6]["owed"] == 4
+    # 不扣 --shipped 会误判成不用调
+    wrong = {r["pid"]: r for r in D.presort_rows(need, {}, {}, onhand, {}, free, arriving, {})}
+    assert wrong[2]["move"] == wrong[3]["move"] == 0
+
+
+def test_presort_owed_takes_wh_stock_then_receipts():
+    # 寄了 10，客户仓库只有 2 → 欠 8：主仓 5 全留、再占到货 3，今天的 4 件只能分到到货剩下的 1
+    r, = D.presort_rows({1: 4}, {1: 10}, {}, {1: 2}, {}, {1: 5}, {1: 4}, {})
+    assert (r["owed"], r["move"], r["stock"], r["receipt"], r["none"]) == (8, 4, 0, 1, 3)
+    # 未出库的每日 SO 和 --shipped 一样算
+    assert D.presort_rows({1: 4}, {}, {1: 10}, {1: 2}, {}, {1: 5}, {1: 4}, {})[0] == r
+
+
+def test_presort_counts_incoming_and_does_not_transfer_twice():
+    first, = D.presort_rows({1: 5}, {}, {}, {}, {}, {}, {1: 8}, {})
+    assert first["receipt"] == 5
+    # 草稿调拨导入后重跑：在途 5，已够，不再调
+    again, = D.presort_rows({1: 5}, {}, {}, {}, {1: 5}, {}, {1: 8}, {1: 5})
+    assert (again["have"], again["move"]) == (5, 0)
+    # 又来 6 件：到货 8 里 5 件已答应给那张草稿，只剩 3
+    more, = D.presort_rows({1: 6}, {}, {1: 5}, {}, {1: 5}, {}, {1: 8}, {1: 5})
+    assert (more["receipt"], more["none"]) == (3, 3)
+
+
+def dem(pid, qty, reserved=0, kind="out", own=False, picking="WH/OUT/1", origin="S00001"):
+    return dict(pid=pid, qty=qty, reserved=reserved, kind=kind, own=own, picking=picking, origin=origin)
+
+
+def test_wh_split_leaves_other_orders_alone():
+    # 在手 23 全被预留 → 可用 0；在手 10、没预留但有别的单在等 7 → 只剩 3
+    free, pledged = D.wh_split([1, 2], {1: 0, 2: 10}, [dem(1, 100, 23), dem(2, 7)])
+    assert free == {1: 0, 2: 3} and pledged == {1: 0, 2: 0}
+    # 已开的调拨 8 件、现货只有 3 → 现货不能再给，另 5 件等的是到货
+    free, pledged = D.wh_split([1], {1: 3}, [dem(1, 8, kind="transfer", own=True)])
+    assert free == {1: 0} and pledged == {1: 5}
+
+
+def test_split_receipts_ignores_stale_ones():
+    rs = [dict(pid=1, qty=200, picking="WH/IN/1", origin="P1", day="2025-06-18"),
+          dict(pid=1, qty=6, picking="WH/IN/2", origin="P2", day="2026-12-15"),
+          dict(pid=2, qty=17, picking="WH/IN/3", origin="P3", day="2026-12-14")]
+    recent, old = D.split_receipts(rs, "2026-12-15")
+    assert {p: [r["qty"] for r in x] for p, x in recent.items()} == {1: [6]}
+    assert {p: [r["qty"] for r in x] for p, x in old.items()} == {1: [200], 2: [17]}
+
+
+def test_map_products_uses_substitute_and_prefers_master():
+    subst = {"00000001": ["00000002"], "00000003": ["00000004"]}
+    pid_of = {"00000001": 1, "00000002": 2, "00000003": 3, "00000004": 4}
+    qty = {"00000001": 47, "00000002": 3, "00000003": 5, "99": 1}
+    got, codes, unknown = D.map_products(qty, pid_of, subst, {1, 2, 3})
+    assert got == {2: 50, 3: 5}                        # 替代品 4 不在主单上 → 仍用 3
+    assert codes == {2: ["00000001", "00000002"], 3: ["00000003"]} and unknown == {"99": 1}
+
+
+def test_presort_hints_name_the_blocking_picking():
+    r = dict(need=6, owed=0, receipt=0, none=6)
+    tips = D.presort_hints(r, 23, [dem(1, 100, 23, picking="WH/OUT/9", origin="S00009")], [], [], 10)
+    assert any("WH/OUT/9" in t and "S00009" in t and "已预留 23" in t and "取消预留" in t for t in tips)
+    r = dict(need=6, owed=0, receipt=6, none=0)
+    tips = D.presort_hints(r, 0, [dem(1, 150, 0, picking="WH/OUT/9")], [], [], None)
+    assert any("先验证这张调拨" in t and "WH/OUT/9" in t for t in tips) and any("主单没有" in t for t in tips)
+    assert D.presort_hints(dict(need=6, owed=0, receipt=0, none=0), 50, [dem(1, 5)], [], [], 6) == []
+
+
+def test_read_shipments_any_code_keeps_customer_rows(tmp_path):
+    p = ship_file(tmp_path, [("s", "O1", None, "1111111", 1), ("s", "O2", "T2", "1234567890123456", 2)])
+    with pytest.raises(D.StopError):
+        D.read_shipments(p)
+    assert dict(D.read_shipments(p, any_code=True)[0]) == {"01111111": 1, "1234567890123456": 2}
+
+
+class FakeOdoo:
+    """库位 8 = WH/Stock、158 = 客户仓库、166 = 另一个客户的仓库、5 = 客户。"""
+    usage = {8: "internal", 158: "internal", 166: "internal", 5: "customer"}
+
+    def __init__(self, moves=(), quants=()):
+        self.moves, self.quants = moves, quants
+
+    def search_read_all(self, model, domain, fields, order=None):
+        if model == "stock.quant":
+            loc = domain[0][2]
+            return [dict(product_id=[p, ""], quantity=q, reserved_quantity=res) for at, p, q, res in self.quants if at == loc]
+        side = {d[0]: d[2] for d in domain if d[1] == "child_of"}
+        return [dict(m, location_dest_id=[m["dest"], ""]) for m in self.moves
+                if side.get("location_dest_id", m["dest"]) == m["dest"] and side.get("location_id", m["src"]) == m["src"]]
+
+    def execute(self, model, method, args, kw=None):
+        if method == "read":
+            return [dict(id=i, usage=self.usage[i]) for i in args[0]]
+        return [args[0][0][2]]                         # 库位 child_of 只有自己
+
+
+def mv(pid, qty, dest, reserved=0, state="confirmed", src=8, code="internal", name="WH/INT/1"):
+    return dict(product_id=[pid, ""], product_uom_qty=qty, quantity_done=qty, reserved_availability=reserved, state=state,
+                src=src, dest=dest, picking_id=[1, name], picking_code=code, origin="")
+
+
+def test_waiting_transfer_is_in_transit_but_not_arrived():
+    od = FakeOdoo([mv(1, 8, 158, state="draft"), mv(1, 3, 158, reserved=3, state="assigned"),
+                   mv(1, 4, 158, reserved=4, state="assigned", src=4, code="incoming", name="X/IN/1")])
+    inc, picks, waiting = D.incoming_to(od, 158)
+    assert inc == {1: 15} and waiting == {1: 12} and picks[1] == {"WH/INT/1", "X/IN/1"}   # 填了完成数、没验证也还是在途
+
+
+def test_wh_usable_counts_transfers_and_skips_draft_deliveries():
+    od = FakeOdoo([mv(1, 8, 158, state="draft"), mv(1, 2, 166, state="draft"), mv(1, 5, 5, code="outgoing"),
+                   mv(1, 50, 5, state="draft", code="outgoing")], [(8, 1, 20, 0)])
+    assert D.wh_usable(od, 8, {1})[0] == {1: 5}           # 20 − 8 − 2 − 5
+    assert D.wh_usable(od, 8, {1}, 158)[0] == {1: 13}     # 调往自己仓库的不扣
+
+
+def plan_env(monkeypatch, od):
+    monkeypatch.setattr(D, "source_wh", lambda od: (8, 99))
+    return dict(stock_loc=158, stock_loc_name="K/Stock"), [B(1, 1, 10, 5.0)]
+
+
+def test_arrived_ignores_waiting_transfer_but_stock_deducts_it(monkeypatch):
+    # 主单 10 件，客户仓库、主仓都空，等到货的调拨草稿 8 件
+    od = FakeOdoo([mv(1, 8, 158, state="draft")])
+    mso, batches = plan_env(monkeypatch, od)
+    row, = D.stock_plan(od, mso, batches, [])[0]
+    assert (row["gap"], row["short"]) == (2, 2)            # stock：在途算，只缺 2，不重复买 / 调
+    row, = D.stock_plan(od, mso, batches, [], arrived=True)[0]
+    assert row["short"] == 10                              # report --arrived：一件都没到
+    # 入库后（主仓 8 件，调拨还没验证）：算已到货；stock 也不把这 8 件再调一次
+    od.quants = [(8, 1, 8, 0)]
+    assert D.stock_plan(od, mso, batches, [], arrived=True)[0][0]["short"] == 2
+    row, = D.stock_plan(od, mso, batches, [])[0]
+    assert (row["move"], row["short"]) == (0, 2)
+
+
+def test_gap_plan_does_not_reuse_stock_promised_to_a_transfer(monkeypatch):
+    od = FakeOdoo([mv(1, 8, 158, state="draft")], [(8, 1, 8, 0)])
+    mso, batches = plan_env(monkeypatch, od)
+    monkeypatch.setattr(D, "open_receipts", lambda od, pids: {})
+    rows, moves, warns, _ = D.gap_plan(od, mso, batches, [], {1: 10})
+    assert (rows[0]["gap"], rows[0]["short"], moves) == (2, 2, [])
+    assert any("8 件还没分到货" in w for w in warns)
+
+
+def test_cmd_presort_writes_two_transfers_and_a_move_list(tmp_path, monkeypatch):
+    batches = [B(1, 1, 10, 5.0, "00000001"), B(2, 2, 10, 5.0, "00000002"), B(3, 3, 1, 5.0, "00000003")]
+    od = FakeOdoo(quants=[(8, 1, 4, 0)])
+    monkeypatch.setattr(D, "connect", lambda: od)
+    monkeypatch.setattr(D, "source_wh", lambda od: (8, 99))
+    monkeypatch.setattr(D, "subst_conf", lambda: {"00000009": ["00000001"]})
+    monkeypatch.setattr(D, "load_master", lambda od, m: (dict(stock_loc=158, stock_loc_name="K/Stock"), batches))
+    monkeypatch.setattr(D, "load_children", lambda od, m: ([], [], []))
+    monkeypatch.setattr(D, "find_products", lambda od, codes: {})
+    today = date.today().isoformat()
+    monkeypatch.setattr(D, "recent_receipts", lambda od, wh, pids: [
+        dict(pid=1, qty=3, picking="WH/IN/5", origin="P5", day=today),
+        dict(pid=2, qty=99, picking="WH/IN/1", origin="P1", day="2020-01-01")])
+    p = ship_file(tmp_path, [("s", "O1", "T1", "9", 6), ("s", "O2", "T2", "2", 2), ("s", "O3", "T3", "88", 1)])
+    files, msg = D.cmd_presort(p, "S1", [], str(tmp_path / "out"))
+    assert [os.path.basename(f).split("_")[1] for f in files[:2]] == ["现货", "等到货"] and len(files) == 3
+    def imported(f):
+        rows = list(D.load_workbook(f).worksheets[0].iter_rows(values_only=True))
+        assert list(rows[0]) == D.PICK_COLS and rows[1][:4] == (99, 8, 158, False)
+        return [(r[5], r[7]) for r in rows[1:]]
+    assert imported(files[0]) == [(1, 4)] and imported(files[1]) == [(1, 2)]        # 没有货源的 2 不进导入表
+    ws = D.load_workbook(files[2]).worksheets[0]
+    got = [tuple(c.value for c in r) for r in ws.iter_rows(min_row=3)]
+    assert [(r[0], r[2], r[3], r[4], r[5]) for r in got] == [
+        ("00000001", 4, "现货", None, None), ("00000001", 2, "等到货", "WH/IN/5（P5，3）", None),
+        ("00000002", 2, "没有货源（不用移）", None, None), ("00000088", 1, "没有货源（不用移）", None, None)]
+    text = "\n".join(msg)
+    assert "现货可调 4 件，等到货 2 件，没有货源 3 件" in text and "WH/IN/1（P1，99）" in text
+    assert "00000009 → 00000001" in text
