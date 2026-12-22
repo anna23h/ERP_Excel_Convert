@@ -1,10 +1,13 @@
 """本机 HTTP 服务：托管扫码页、收扫码、查询 / 播放 / 下载片段（PRD 5.2 / 5.4）。
 
 只用标准库 http.server。默认只绑 127.0.0.1；开局域网要等第二阶段加密码。
+窗口程序（[打包录像] D）：Service 可启动 / 停止（窗口关掉时正常收尾录像）；/app 是窗口里的整页
+（app.html + 扫码回流.html 的整段脚本，扫码规则、存档、导出只有一份），另有预览图、设置、摄像头档位接口。
 """
 import json
 import mimetypes
 import os
+import re
 import socket
 import threading
 import time
@@ -12,14 +15,52 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import clipper, janitor, recorder
+from . import clipper, janitor, recorder, settings
 from . import store as S
 
 ALERT_SHOW_S = 300      # 最近一次告警在扫码页 / 查询页顶栏挂 5 分钟
+PREVIEW_MAX_AGE_S = 5   # 预览图超过 5 秒没更新 = 没有画面（不显示旧画面）
+SCAN_SCRIPT = "<!--SCAN_SCRIPT-->"
+
+
+def render_app(cfg):
+    """窗口整页：app.html 的占位换成扫码回流.html 的 <script> 整段（只取不改，file:// 双击仍是原页面）。"""
+    with open(cfg["app_html"], encoding="utf-8") as f:
+        page = f.read()
+    with open(cfg["scan_html"], encoding="utf-8") as f:
+        scan = f.read()
+    m = re.search(r"<script>(.*)</script>", scan, re.S)
+    if not m or SCAN_SCRIPT not in page:
+        raise ValueError("扫码页脚本或 app.html 占位找不到")
+    return page.replace(SCAN_SCRIPT, "<script>" + m.group(1) + "</script>")
+
+
+def preview_age(cfg, now=None):
+    try:
+        return (time.time() if now is None else now) - os.path.getmtime(cfg["preview_path"])
+    except (OSError, KeyError):
+        return None
+
+
+def recent_rows(st, cfg, limit=30):
+    """最近扫码 + 每单打包时长（秒）：有结束码 = 结束 − 开始；否则 = 同台下一次扫码 − 开始（最多 timeout_s）；还在打 = None。"""
+    rows = st.recent(limit)
+    newer = {}                                   # desk → 更新一次扫码的时刻（rows 按时间倒序）
+    for r in rows:
+        t = S.parse_utc(r["scanned_at_utc"])
+        if r.get("end_at_utc"):
+            r["dur_s"] = round(S.parse_utc(r["end_at_utc"]) - t)
+        elif r["desk_id"] in newer:
+            r["dur_s"] = round(min(newer[r["desk_id"]] - t, cfg["timeout_s"]))
+        else:
+            r["dur_s"] = None
+        newer[r["desk_id"]] = t
+    return rows
 
 
 def health(cfg, rec=None, now=None, jan=None):
     now = time.time() if now is None else now
+    page = preview_age(cfg, now)
     age = recorder.latest_segment_age(cfg, now)
     ok = age is not None and age <= cfg["stale_s"]
     if rec is not None and (rec.proc is None or rec.proc.poll() is not None):
@@ -32,7 +73,8 @@ def health(cfg, rec=None, now=None, jan=None):
            "restarts": rec.restarts if rec else None,
            "last_error": rec.last_error if rec else None,
            "blocked": rec.blocked if rec else None,
-           "alert": alert}
+           "alert": alert,
+           "preview": bool(cfg.get("preview")) and page is not None and page <= PREVIEW_MAX_AGE_S}
     out.update(jan.info() if jan else {"disk": None, "disk_free_gib": None, "disk_free_pct": None})
     return out
 
@@ -131,6 +173,23 @@ def make_handler(app):
                 return self._file(cfg["query_html"], "text/html; charset=utf-8")
             if p == "/scan":
                 return self._file(cfg["scan_html"], "text/html; charset=utf-8")
+            if p == "/app":
+                return self._send(200, render_app(cfg), "text/html; charset=utf-8")
+            if p == "/api/preview.jpg":
+                age = preview_age(cfg)
+                if not cfg.get("preview") or age is None or age > PREVIEW_MAX_AGE_S:
+                    return self._send(404, {"error": "没有画面"})
+                try:
+                    return self._file(cfg["preview_path"], "image/jpeg")
+                except OSError:
+                    return self._send(404, {"error": "没有画面"})
+            if p == "/api/settings":
+                return self._send(200, settings_view(app))
+            if p == "/api/cameras":
+                return self._send(200, {"cameras": recorder.list_cameras(cfg["ffmpeg"])})
+            if p == "/api/camera_modes":
+                cam = (qs.get("camera") or [""])[0]
+                return self._send(200, {"modes": recorder.list_modes(cfg["ffmpeg"], cam) if cam else []})
             if p == "/api/health":
                 return self._send(200, health(cfg, app.get("recorder"), jan=app.get("janitor")))
             if p == "/api/stats":
@@ -153,7 +212,11 @@ def make_handler(app):
                 st.log_access(no, "lookup", self.client_address[0], time.time())
                 return self._send(200, {"tracking_no": no, "scans": rows})
             if p == "/api/recent":
-                return self._send(200, st.recent())
+                try:
+                    n = max(1, min(100, int((qs.get("limit") or ["30"])[0])))
+                except ValueError:
+                    n = 30
+                return self._send(200, recent_rows(st, cfg, n))
             if p.startswith("/clip/"):
                 return self._clip(p, qs)
             self._send(404, {"error": "not found"})
@@ -245,6 +308,16 @@ def make_handler(app):
                 if not clip:
                     return self._send(404, {"error": "片段不存在"})
                 return self._send(200, app["h264"].start(clip))
+            if p == "/api/settings":
+                try:
+                    return self._send(200, apply_settings(app, self._json_body()))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+            if p == "/api/show":                     # 第二次双击图标：把已开的窗口调到前面
+                hook = app.get("on_show")
+                if hook:
+                    hook()
+                return self._send(200, {"ok": bool(hook)})
             if p.startswith("/api/retry/"):
                 try:
                     scan = st.get_scan(int(p.rsplit("/", 1)[1]))
@@ -258,6 +331,100 @@ def make_handler(app):
             self._send(404, {"error": "not found"})
 
     return H
+
+
+def settings_view(app):
+    """「设置」页要显示的当前值。saved = 本机已在窗口里保存过（首次安装还没选摄像头时页面直接可编辑）。"""
+    cfg = app["cfg"]
+    auto = app.get("autostart")
+    ui = settings.load_ui()
+    return {"values": {k: cfg.get(k) for k in settings.UI_KEYS},
+            "saved": "camera" in ui,
+            "autostart": auto[0]() if auto else None,      # None = 不是安装版，不显示这个勾
+            "cameras": recorder.list_cameras(cfg["ffmpeg"]),
+            "settings_path": settings.settings_path()}
+
+
+_SIZE_RE = re.compile(r"^\d{3,4}x\d{3,4}$")
+_DESK_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+
+
+def clean_settings(d):
+    """校验「设置」页提交的值；不对抛 ValueError（中文，原样给页面显示）。"""
+    out = {}
+    if "camera" in d:
+        if not str(d["camera"] or "").strip():
+            raise ValueError("请选择摄像头")
+        out["camera"] = str(d["camera"]).strip()
+    if "video_size" in d:
+        if not _SIZE_RE.match(str(d["video_size"] or "")):
+            raise ValueError("分辨率格式不对")
+        out["video_size"] = d["video_size"]
+    if "framerate" in d:
+        try:
+            fps = int(d["framerate"])
+        except (TypeError, ValueError):
+            fps = 0
+        if not 1 <= fps <= 60:
+            raise ValueError("帧率不对")
+        out["framerate"] = fps
+    if "input_format" in d:
+        out["input_format"] = d["input_format"] or None
+    if "desk_id" in d:
+        desk = str(d["desk_id"] or "").strip().upper()
+        if not _DESK_RE.match(desk):
+            raise ValueError("打包台编号只能用字母、数字、- 和 _，最多 16 个字")
+        out["desk_id"] = desk
+    if "video_root" in d:
+        root = str(d["video_root"] or "").strip()
+        if not root or not os.path.isabs(root):
+            raise ValueError("录像保存位置要写完整路径，例如 D:\\video")
+        out["video_root"] = root
+    if "preview" in d:
+        out["preview"] = bool(d["preview"])
+    if "frame_box" in d:
+        b = d["frame_box"]
+        if b is not None:
+            try:
+                b = {k: round(min(1.0, max(0.0, float(b[k]))), 4) for k in ("x", "y", "w", "h")}
+            except (TypeError, KeyError, ValueError):
+                raise ValueError("取景框数据不对") from None
+            if b["w"] < 0.05 or b["h"] < 0.05:
+                raise ValueError("取景框太小")
+        out["frame_box"] = b
+    return out
+
+
+RESTART_KEYS = ("camera", "video_size", "framerate", "input_format", "desk_id", "preview")
+
+
+def apply_settings(app, d):
+    """保存「设置」页，能马上生效的马上生效：摄像头 / 档位 / 台号 / 预览 → 录像收尾后按新设置重开；
+    取景框只是屏幕上的框；保存目录要重开程序才换（库、分段、片段都在那里）。"""
+    cfg = app["cfg"]
+    vals = clean_settings(d)
+    auto = app.get("autostart")
+    if "autostart" in d and auto:
+        auto[1](bool(d["autostart"]))
+    settings.save_ui(vals)
+    new = settings.load(app.get("overrides"))
+    changed = [k for k in RESTART_KEYS if new.get(k) != cfg.get(k)]
+    root_changed = os.path.normcase(os.path.abspath(new["video_root"])) != os.path.normcase(os.path.abspath(cfg["video_root"]))
+    for k in settings.UI_KEYS + ("gop",):
+        if k != "video_root":
+            cfg[k] = new[k]
+    cfg["preview_path"] = os.path.join(os.path.dirname(cfg["preview_path"]), f"{cfg['desk_id']}.jpg")
+    settings.ensure_dirs(cfg)
+    rec = app.get("recorder")
+    if changed and rec is not None:
+        app["log"]("设置已改（" + "、".join(changed) + "），录像按新设置重开")
+        threading.Thread(target=rec.restart, args=(cfg,), name="recorder-restart", daemon=True).start()
+    if "desk_id" in changed and app.get("on_title"):
+        app["on_title"](cfg["desk_id"])
+    msg = "已保存" + ("，录像正在按新设置重新开始" if changed and rec is not None else "")
+    if root_changed:
+        msg += "。录像保存位置要关掉程序再打开才换过去"
+    return {"ok": True, "message": msg, "restarted": bool(changed and rec is not None), "root_pending": root_changed}
 
 
 class ExclusiveServer(ThreadingHTTPServer):
@@ -302,42 +469,67 @@ def janitor_loop(app):
         app["stop"].wait(app["cfg"]["janitor_interval_s"])
 
 
-def serve(cfg, with_recorder=True, log=print, source=None, open_browser=False):
-    """先占端口再开录像：端口被占 = 已有一个在运行，抛 OSError，不会两个进程抢摄像头。"""
-    from . import settings
-    settings.ensure_dirs(cfg)
-    try:
-        httpd = ExclusiveServer((cfg["host"], cfg["port"]), None)
-    except OSError as e:
-        raise PortBusy(f"端口 {cfg['port']} 已被占用（{e}）") from e
-    app = {"cfg": cfg, "store": S.Store(cfg["db_path"]), "log": log,
-           "stop": threading.Event(), "wake": threading.Event()}
-    app["h264"] = H264Jobs(cfg)
-    if with_recorder:
-        app["recorder"] = recorder.Recorder(cfg, log, source)
-    app["janitor"] = janitor.Janitor(cfg, app["store"], app.get("recorder"), log)
-    try:   # 先清一轮再开录像：磁盘满时不至于一开就写失败
-        app["janitor"].run_once()
-    except Exception as e:  # noqa: BLE001
-        log(f"⚠ janitor 出错：{e}")
-    if with_recorder:
-        app["recorder"].start()
-    threading.Thread(target=janitor_loop, args=(app,), name="janitor", daemon=True).start()
-    threading.Thread(target=clip_loop, args=(app,), name="clipper", daemon=True).start()
-    httpd.RequestHandlerClass = make_handler(app)
-    base = base_url(cfg)
-    log(f"扫码页 {base}/scan    查询页 {base}/    数据 {cfg['video_root']}")
-    if open_browser:
-        import webbrowser
-        threading.Timer(1.5, webbrowser.open, (base + "/scan",)).start()
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
+class Service:
+    """录像 + 清理 + 截取 + HTTP 服务。构造时先占端口：端口被占 = 已有一个在运行，抛 PortBusy，不会两个进程抢摄像头。"""
+
+    def __init__(self, cfg, with_recorder=True, log=print, source=None, **hooks):
+        settings.ensure_dirs(cfg)
+        try:
+            self.httpd = ExclusiveServer((cfg["host"], cfg["port"]), None)
+        except OSError as e:
+            raise PortBusy(f"端口 {cfg['port']} 已被占用（{e}）") from e
+        self.cfg, self.log = cfg, log
+        app = {"cfg": cfg, "store": S.Store(cfg["db_path"]), "log": log,
+               "stop": threading.Event(), "wake": threading.Event()}
+        app.update(hooks)                 # autostart=(get, set) / on_show / on_title / overrides：窗口程序给
+        app["h264"] = H264Jobs(cfg)
+        if with_recorder:
+            app["recorder"] = recorder.Recorder(cfg, log, source)
+        app["janitor"] = janitor.Janitor(cfg, app["store"], app.get("recorder"), log)
+        self.app = app
+        self.httpd.RequestHandlerClass = make_handler(app)
+        self._http = None
+
+    def start(self, http_thread=True):
+        app, log = self.app, self.log
+        try:   # 先清一轮再开录像：磁盘满时不至于一开就写失败
+            app["janitor"].run_once()
+        except Exception as e:  # noqa: BLE001
+            log(f"⚠ janitor 出错：{e}")
+        if app.get("recorder"):
+            app["recorder"].start()
+        threading.Thread(target=janitor_loop, args=(app,), name="janitor", daemon=True).start()
+        threading.Thread(target=clip_loop, args=(app,), name="clipper", daemon=True).start()
+        base = base_url(self.cfg)
+        log(f"窗口页 {base}/app    扫码页 {base}/scan    查询页 {base}/    数据 {self.cfg['video_root']}")
+        if http_thread:
+            self._http = threading.Thread(target=self.httpd.serve_forever, name="http", daemon=True)
+            self._http.start()
+        return self
+
+    def stop(self):
+        """收尾：先停录像（ffmpeg 正常写完最后一段），再关服务。"""
+        app = self.app
         app["stop"].set()
         app["wake"].set()
         if app.get("recorder"):
             app["recorder"].stop()
-        httpd.server_close()
-    return app
+        if self._http:
+            self.httpd.shutdown()
+        self.httpd.server_close()
+        self.log("已停止")
+
+
+def serve(cfg, with_recorder=True, log=print, source=None, open_browser=False):
+    """命令行 / 老用法：前台跑到 Ctrl+C。"""
+    svc = Service(cfg, with_recorder, log, source).start(http_thread=False)
+    if open_browser:
+        import webbrowser
+        threading.Timer(1.5, webbrowser.open, (base_url(cfg) + "/scan",)).start()
+    try:
+        svc.httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        svc.stop()
+    return svc.app

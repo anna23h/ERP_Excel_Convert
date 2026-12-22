@@ -155,7 +155,8 @@ class Store:
                       "ORDER BY s.scanned_at_utc DESC", (tn,))
 
     def recent(self, limit=30):
-        return self.q("SELECT s.id AS scan_id, s.tracking_no, s.scanned_at_local, s.desk_id, c.id AS clip_id, c.status "
+        return self.q("SELECT s.id AS scan_id, s.tracking_no, s.scanned_at_local, s.scanned_at_utc, s.end_at_utc, "
+                      "s.desk_id, c.id AS clip_id, c.status "
                       "FROM scans s LEFT JOIN clips c ON c.scan_id=s.id ORDER BY s.scanned_at_utc DESC LIMIT ?", (limit,))
 
     def expire_clips(self, paths):

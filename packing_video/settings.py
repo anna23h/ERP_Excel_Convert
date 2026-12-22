@@ -1,8 +1,11 @@
-"""打包录像的配置：默认值 + 本机 config.py 的 `PACKING_VIDEO = {...}` 覆盖。
+r"""打包录像的配置：默认值 ← 本机 config.py 的 `PACKING_VIDEO = {...}` ← 窗口「设置」页保存的 settings.json。
 
 路径、台号、摄像头名、编码器因机器而异，只写本机 config.py（已 gitignore）。
+窗口程序（[打包录像] D）在「设置」里改的摄像头 / 分辨率帧率 / 台号 / 保存目录 / 预览 / 取景框
+存在 user_dir()/settings.json（%LOCALAPPDATA%\PackingVideo），不在安装目录里：升级、卸载都不动它。
 """
 import importlib.util
+import json
 import os
 import sys
 
@@ -29,8 +32,54 @@ def _user_conf():
     return getattr(mod, "PACKING_VIDEO", {}) or {}
 
 
+def user_dir():
+    """本机用户数据目录：settings.json、窗口的网页存储、app.log 都放这里。PACKING_VIDEO_HOME 可改（单测用）。"""
+    d = os.environ.get("PACKING_VIDEO_HOME")
+    if not d:
+        base = os.environ.get("LOCALAPPDATA") if os.name == "nt" else None
+        d = os.path.join(base, "PackingVideo") if base else os.path.join(os.path.expanduser("~"), ".packing_video")
+    return d
+
+
+def settings_path():
+    return os.path.join(user_dir(), "settings.json")
+
+
+# 「设置」页能改的键（其余键只在 config.py 里改）
+UI_KEYS = ("camera", "video_size", "framerate", "input_format", "desk_id", "video_root", "preview", "frame_box")
+
+
+def load_ui():
+    """读 settings.json；没有 / 读不了返回 {}。"""
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in d.items() if k in UI_KEYS} if isinstance(d, dict) else {}
+
+
+def save_ui(values):
+    """合并写入 settings.json（先写临时文件再改名），返回写入后的全部 UI 值。gop 由 load() 按 帧率 × 2 算。"""
+    cur = load_ui()
+    cur.update({k: v for k, v in values.items() if k in UI_KEYS})
+    os.makedirs(user_dir(), exist_ok=True)
+    tmp = settings_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, settings_path())
+    return cur
+
+
 def _default_root():
-    return r"D:\video" if os.path.isdir("D:\\") else os.path.join(HOME, "video")
+    r"""有 D 盘用 D:\video。没有：源码 = 仓库旁 video\；exe = 老的 zip 版已在 exe 旁 video\ 录过就接着用，
+    否则 user_dir()\video —— 不放进安装目录（[打包录像] D：升级、卸载都不动录像）。"""
+    if os.path.isdir("D:\\"):
+        return r"D:\video"
+    old = os.path.join(HOME, "video")
+    if not FROZEN or os.path.isdir(old):
+        return old
+    return os.path.join(user_dir(), "video")
 
 
 def _default_ffmpeg():
@@ -80,12 +129,22 @@ DEFAULTS = {
     "host": "127.0.0.1",                      # MVP 只本机访问；开局域网要等第二阶段的密码 + 访问日志
     "port": 8765,
     "ffmpeg": None,                           # 不填 = 程序旁的 ffmpeg.exe，没有就用 PATH 里的
+    # —— 窗口程序（[打包录像] D）——
+    "preview": True,                          # 录像的 ffmpeg 多出一路低帧率 JPEG 给窗口里的小预览
+    "preview_fps": 2,
+    "preview_width": 1280,                    # 预览图最宽（放大看面单要够清楚）；原画更小不放大
+    "frame_box": None,                        # 取景框 {x, y, w, h}（占画面的比例 0–1）；只画在屏幕上，不进视频
 }
 
 
-def load(overrides=None):
+def load(overrides=None, ui=True):
     cfg = dict(DEFAULTS)
     cfg.update(_user_conf())
+    if ui:
+        u = load_ui()
+        if "framerate" in u and "gop" not in u:   # 窗口里只选帧率，关键帧间隔按 2 秒算
+            u["gop"] = int(u["framerate"]) * 2
+        cfg.update(u)
     cfg.update(overrides or {})
     cfg["video_root"] = cfg["video_root"] or _default_root()
     cfg["ffmpeg"] = cfg["ffmpeg"] or _default_ffmpeg()
@@ -94,14 +153,18 @@ def load(overrides=None):
     cfg.setdefault("clips_dir", os.path.join(root, "clips"))
     cfg.setdefault("logs_dir", os.path.join(root, "logs"))
     cfg.setdefault("db_path", os.path.join(root, "packing_video.db"))
+    cfg.setdefault("preview_path", os.path.join(root, "preview", f"{cfg['desk_id']}.jpg"))
     if FROZEN:   # 包内资源目录用纯英文名：有的解压工具会把中文目录名解乱
         cfg.setdefault("scan_html", os.path.join(REPO, "assets", "scan.html"))
         cfg.setdefault("query_html", os.path.join(REPO, "assets", "query.html"))
+        cfg.setdefault("app_html", os.path.join(REPO, "assets", "app.html"))
     cfg.setdefault("scan_html", os.path.join(REPO, "扫码", "扫码回流.html"))
     cfg.setdefault("query_html", os.path.join(REPO, "packing_video", "query.html"))
+    cfg.setdefault("app_html", os.path.join(REPO, "packing_video", "app.html"))
     return cfg
 
 
 def ensure_dirs(cfg):
     for k in ("segments_dir", "clips_dir", "logs_dir"):
         os.makedirs(cfg[k], exist_ok=True)
+    os.makedirs(os.path.dirname(cfg["preview_path"]), exist_ok=True)

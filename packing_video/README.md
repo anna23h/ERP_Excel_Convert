@@ -3,7 +3,10 @@
 天猫国际调包投诉的举证工具：打包台**连续录像**，扫面单时记下运单号和时间，
 自动截出每单的打包片段；按运单号 1 分钟内调出、在线播放或下载 mp4 交天猫申诉。
 
-需求与已定决策：Anna 的 vault `PRD_packing_video.md`；立项与实施记录：私有库 `ISSUES-扫码回流.md` [打包录像] A / B / C。
+需求与已定决策：Anna 的 vault `PRD_packing_video.md`；立项与实施记录：私有库 `ISSUES-扫码回流.md` [打包录像] A / B / C / D。
+
+**仓库电脑上是一个独立桌面程序**（[打包录像] D，2026-12-22）：安装包装好后双击桌面「打包录像」图标，
+出一个自己的窗口，扫码、查视频、每日统计、设置都在里面；没有黑色命令行窗口，也不用开浏览器。
 
 ## 组成（一个进程）
 
@@ -13,7 +16,29 @@
                   clipper   后台每 10 秒：结束扫码 / 下一次扫码后约 20 秒截出上一单 → <video_root>/clips/YYYYMMDD/<运单号>.mp4，截完校验
                   janitor   每分钟：按保留期清理、盯磁盘空间
                   查询页    http://localhost:8765/  输入/扫运单号 → 播放 / 下载原片 / 下载 H.264（给天猫）；每日统计
+[窗口]  app.py    pywebview（Edge WebView2）窗口打开 /app = app.html + 扫码回流.html 的整段脚本
 ```
+
+### 窗口程序（app.py + app.html，[打包录像] D）
+
+- `python -m packing_video.pv app`（安装版双击 `PackingVideo.exe` 就是这个）：同一个进程里起服务（`server.Service`），
+  再开一个 pywebview 窗口指向 `http://localhost:8765/app`。没有控制台；日志写 `<video_root>/logs/app.log`，启动失败弹中文提示框
+  （崩在读到配置之前的写 `%LOCALAPPDATA%\PackingVideo\app-crash.log`）。
+- 窗口四页：**扫码**（左上状态大字 + 单号、左下最近几单（时间 / 单号 / 渠道 / 时长 / 录像状态）、右边小预览 / 正在录这一单 / 已扫计数四格 / 本批清点进度）、
+  **查视频**、**每日统计**、**设置**。扫码规则、存档、导出、录像联动**只有一份**：服务端把 `扫码回流.html` 的 `<script>` 整段塞进 `app.html` 的占位，
+  `app.html` 只管布局，靠包一层 `handleScan` / `setState` / `updateCount` / `updateCpProg` 刷新右边的数字。直接双击 `扫码回流.html`（file://）仍是原来的整屏页面。
+  扫码页的「载入扫码清单 / 导出有货清单 / 清空今天 / 每 N 件清点」在「设置」最上面；输入框里打字不当扫码；在别的页扫到码自动回扫码页。
+- **关窗口**：点 ✕ 先弹「关闭会停止录像」，确认后 ffmpeg 收到 `q` 正常写完最后一段再退出（10 秒不退才强杀）；可以最小化。
+  **只开一个**：再次双击图标时端口已被占 → 通知已开的那个（`POST /api/show`）把窗口调到前面，自己退出。
+- **小预览**：录像那个 ffmpeg 多出一路（`split` → `fps=2` → 宽最多 1280）覆盖写 `<video_root>/preview/<台号>.jpg`（`atomic_writing`），
+  取景和水印跟录下来的一致；窗口每 0.5 秒取一次，超过 5 秒没更新显示「没有画面」，不留旧画面。点小图放大看面单，扫码时自动收起。
+  **取景框**只画在屏幕上（设置里拖），不进视频。C920 1080p@15 硬件 HEVC 实测 ffmpeg 占总 CPU 3.9%（关预览 3.6%），没有丢帧告警。
+- **设置**：摄像头（本机 dshow 设备下拉）、分辨率和帧率（只列这个摄像头支持的 MJPEG 档，720p 以上，15 / 30 帧，`gop` 自动 = 帧率 × 2）、
+  打包台编号、录像保存位置、显示小预览、显示取景框、开机自动启动（只有安装版有这个勾）。默认锁定，点「修改」才能改，保存 / 取消 / 离开本页后重新锁上；
+  首次安装还没选过摄像头时直接是可编辑状态并先打开「设置」。保存后摄像头 / 档位 / 台号 / 预览**马上生效**（录像收尾后按新设置重开，不算中断）；
+  录像保存位置要重开程序才换。值存在 `%LOCALAPPDATA%\PackingVideo\settings.json`（`settings.user_dir()`，环境变量 `PACKING_VIDEO_HOME` 可改），
+  **优先于 config.py**；网页存储（今日存档、待发队列）在同目录 `webview\`。和浏览器里的存储不相通：从浏览器换到窗口的那天，浏览器里已扫的不会带过来。
+- 开机自启 = 当前用户注册表 `HKCU\...\Run\PackingVideo`，安装包的勾和设置页的勾是同一个，卸载时删掉。
 
 - **扫码端就是 `扫码/扫码回流.html`**，不另写扫码程序。从 `http://localhost:8765/scan` 打开时才联动录像；
   直接双击 html 文件打开时行为和原来完全一样（有货清单流程不受影响）。
@@ -40,23 +65,25 @@
   转好缓存为片段旁的 `<运单号>.h264.mp4`，下载名 `<运单号>_H264.mp4`；原片 HEVC 不动，重截时缓存作废。
 - **每日统计**：查询页列近 14 天每天、每台的单数 / 闭环 / 截到下一单 / 超时 / 异常 / 失败 / 待截 / 重复（当天同号第二段及以后）。
 
-## 打 exe（推荐的部署方式）
+## 打安装包（推荐的部署方式）
 
-开发机上双击仓库根的 `build_packing_video_exe.bat`（或 `python packing_video/build_exe.py [--ffmpeg <ffmpeg.exe>]`），产出：
+Windows 开发机上双击仓库根的 `build_packing_video_exe.bat`（或 `python packing_video/build_exe.py [--ffmpeg <ffmpeg.exe>] [--iscc <ISCC.exe>] [--no-installer]`）。
+需要 `requirements-dev.txt`（PyInstaller、pywebview）、ffmpeg（`winget install Gyan.FFmpeg`）、Inno Setup 6（`winget install JRSoftware.InnoSetup`）。产出：
 
-- `dist/PackingVideo/`：`PackingVideo.exe` + `_internal/`（Python 运行时）+ `ffmpeg.exe`（随包，GPL 许可证 `ffmpeg-LICENSE.txt`）+
-  `config.py`（本台配置样例）+ `使用说明.txt` + `install_autostart.bat` / `remove_autostart.bat`（放进当前用户「启动」文件夹，不要管理员）。
-- `dist/PackingVideo_YYYYMMDD.zip`（约 100 MB）：拷到仓库电脑，**用资源管理器解压**到固定位置即可，那台电脑不用装 Python / ffmpeg、不用拉仓库。
+- `dist/PackingVideo_Setup_YYYY.MM.DD.exe`（约 80 MB）：拷到仓库电脑双击安装。装到 `%LOCALAPPDATA%\Programs\PackingVideo`，**不要管理员**；
+  桌面图标、开始菜单（含卸载）、可选开机自启。程序开着时安装 / 卸载会提示先关掉（`AppMutex=PackingVideoApp`）。
+  **升级**不覆盖 `config.py`；**升级和卸载都不删**录像和 `settings.json`（都不在安装目录里）。没有代码签名，首次可能出现 SmartScreen 提示（「更多信息」→「仍要运行」）。
+- `dist/PackingVideo/`：安装包的内容（`PackingVideo.exe` 无控制台 + `_internal/` + `ffmpeg.exe` + `ffmpeg-LICENSE.txt` + `config.py` 样例 + `使用说明.txt`）。
+- `dist/PackingVideo_YYYYMMDD.zip`：同一份文件夹，不想安装时解压即用（开机自启这时没有勾，原来的 `install_autostart.bat` 已去掉）。
+- 安装脚本 `packing_video/installer.iss`；Inno Setup 6 没有官方简体中文语言包，向导文字在脚本的 `[Messages]` 里覆盖。
 
 exe 的行为：
-- 双击 = `serve` + 自动打开扫码页；`PackingVideo.exe probe` 等子命令同下。
-- 读 exe 旁的 `config.py` 和 `ffmpeg.exe`，不读仓库的 config.py。`video_root` 不写时有 D 盘用 `D:\video`，否则 exe 旁 `video\`。
-- 已经开着一个时再双击：不再开第二个（端口独占），只打开扫码页。
-- 关掉黑窗口 = 停止录像；ffmpeg 绑在主进程的作业对象上，主进程怎么退出都不会残留占着摄像头。
-- 出错时窗口停住等回车，便于截图。
-- 录像中断时按 `logs/ffmpeg.log` 最后一次输出认常见原因，告警直接写中文：找不到摄像头（附本机认到的摄像头名）、摄像头不支持 `video_size` / `framerate`、摄像头被别的程序占用；退出码按有符号显示（-5 而不是 4294967291）。
+- 双击（不带参数）= 窗口程序；在命令行里 `PackingVideo.exe probe` / `serve` 等子命令照旧，输出打回那个命令行。
+- 读 exe 旁的 `config.py` 和 `ffmpeg.exe`，再叠 `settings.json`。`video_root` 不写时有 D 盘用 `D:\video`；没有 D 盘：老的 zip 版在 exe 旁已有 `video\` 就接着用，否则 `%LOCALAPPDATA%\PackingVideo\video`（不放进安装目录）。
+- ffmpeg 绑在主进程的作业对象上，主进程怎么退出都不会残留占着摄像头。
+- 录像中断时按 `logs/ffmpeg.log` 最后一次输出认常见原因，告警直接写中文：找不到摄像头（附本机认到的摄像头名）、摄像头不支持现在设的分辨率帧率、摄像头被别的程序占用；退出码按有符号显示（-5 而不是 4294967291）。
 
-改了代码或扫码回流.html 要重新打包、重新拷到仓库电脑（exe 里是打包时的那一份）。
+改了代码或扫码回流.html 要重新打包、在仓库电脑上重新安装（exe 里是打包时的那一份）。
 
 ## 用源码部署（开发 / 调试）
 
@@ -64,7 +91,7 @@ exe 的行为：
 2. `python -m packing_video.pv probe`：看可用的 HEVC 硬件编码器、摄像头名、摄像头支持的分辨率 / 帧率（PRD A1–A3）。
 3. 在本机 `config.py` 写 `PACKING_VIDEO = {...}`（格式见 `config.example.py`，键和默认值见 `settings.py`）。
    摄像头只支持 30 fps 时把 `framerate` 改成 30、`gop` 改成 60（保持 2 秒一个关键帧）。
-4. `python -m packing_video.pv serve` 试跑；浏览器打开 `http://localhost:8765/scan`（扫码）和 `http://localhost:8765/`（查询）。
+4. `python -m packing_video.pv app` 开窗口试跑（要 `pip install pywebview`）；或老用法 `python -m packing_video.pv serve`，浏览器打开 `http://localhost:8765/scan`（扫码）和 `http://localhost:8765/`（查询）。
 5. 稳定后用 NSSM 注册成服务（退出自动重启）：
    `nssm install PackingVideo <python.exe 路径> -m packing_video.pv serve`，工作目录设仓库根目录。
 
@@ -74,6 +101,8 @@ exe 的行为：
 
 - MVP 已做：录像 + 守护重启、扫码联动、自动截取、查询 / 播放 / 下载、查询与下载写 `access_log`。
 - [打包录像] C 已做（2026-12-19）：清理与磁盘告警、画面冻结重启、片段校验、结束扫码闭环、H.264 下载、每日统计、扫码页提示。
+- [打包录像] D 已做（2026-12-22）：独立窗口程序、小预览 + 取景框、窗口里的设置、关窗确认、只开一个、安装包。
+  待仓库电脑验证：WebView2 运行时（Windows 11 自带）、HEVC 原片在窗口里能否播放（不能就下载 H.264 看）、扫码枪焦点、SmartScreen。
 - 服务**只绑 127.0.0.1**（只本机能看）。开局域网前要先做第二阶段的密码。
 - 第二阶段（未做）：6 分钟无新分段发 Windows 通知、NTP 检查、
   密码、按「日期 + 时间段 + 台」手动截取、电子秤重量。
@@ -82,4 +111,4 @@ exe 的行为：
 
 ## 测试
 
-`python -m pytest packing_video -q`（33 项；截取 / 校验 / H.264 的集成用例需要 PATH 里有 ffmpeg，没有就跳过）。
+`python -m pytest packing_video -q`（43 项；截取 / 校验 / H.264 的集成用例需要 PATH 里有 ffmpeg，没有就跳过）。

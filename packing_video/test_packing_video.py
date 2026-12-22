@@ -24,6 +24,12 @@ needs_ff = pytest.mark.skipif(not HAS_FF, reason="没有 ffmpeg")
 T0 = datetime(2026, 12, 14, 9, 0, 0).timestamp()   # 本地 09:00:00
 
 
+@pytest.fixture(autouse=True)
+def _own_home(tmp_path, monkeypatch):
+    """settings.json（窗口「设置」页存的）每个用例各用各的，不读本机真的那份。"""
+    monkeypatch.setenv("PACKING_VIDEO_HOME", str(tmp_path / "pvhome"))
+
+
 def cfg_for(tmp_path, **kw):
     cfg = settings.load(dict({"video_root": str(tmp_path), "encoder": "libx264", "clip_delay_s": 20}, **kw))
     settings.ensure_dirs(cfg)
@@ -146,7 +152,7 @@ def test_list_segments_filters_desk_and_uses_name_time(tmp_path):
 
 # —— recorder 命令 ——
 def test_build_cmd_segments_and_watermark(tmp_path):
-    cfg = cfg_for(tmp_path, desk_id="DESK3")
+    cfg = cfg_for(tmp_path, desk_id="DESK3", preview=False)
     cmd = R.build_cmd(cfg, "hevc_amf")
     assert cmd[cmd.index("-i") + 1] == "video=Logitech MX Brio"
     assert cmd[cmd.index("-g") + 1] == "30" and cmd[cmd.index("-segment_time") + 1] == "300"
@@ -426,7 +432,7 @@ def test_recorder_alert_carries_diagnosis(tmp_path):
         rec.run()
     finally:
         R.build_cmd = real
-    assert alerts and "不支持 config.py 里的画面设置" in alerts[0] and "ffmpeg 退出码" in alerts[0]
+    assert alerts and "不支持现在设的画面" in alerts[0] and "ffmpeg 退出码" in alerts[0]
 
 
 def test_recorder_kills_frozen_process(tmp_path):
@@ -525,3 +531,185 @@ def test_health_reports_alert_and_disk(tmp_path):
     h = SV.health(cfg, rec, jan=jan)
     assert h["alert"] == "录像中断：画面冻结" and h["disk"] in ("ok", "warn", "low") and h["disk_free_gib"] > 0
     assert SV.health(cfg, rec, now=time.time() + 400, jan=jan)["alert"] is None
+
+
+# —— [打包录像] D：窗口程序 ——
+def test_build_cmd_preview_second_output(tmp_path):
+    """预览开：同一个 ffmpeg 分两路，录像那路照旧，预览那路降帧率缩放后覆盖写一张 JPEG。"""
+    cfg = cfg_for(tmp_path, desk_id="DESK3")
+    cmd = R.build_cmd(cfg, "hevc_amf")
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    assert graph.startswith("[0:v]drawtext=") and "split=2[rec][pv]" in graph and "[pv]fps=2,scale='min(1280,iw)':-2[pvo]" in graph
+    assert "-nostdin" not in cmd                                     # stop() 要从 stdin 发 q
+    i = cmd.index("[rec]")
+    assert cmd[i:].index("-segment_time") < cmd[i:].index("[pvo]")   # 先录像输出，再预览输出
+    assert cmd[-1] == cfg["preview_path"] and cmd[-1].endswith(os.path.join("preview", "DESK3.jpg"))
+    assert cmd[cmd.index("-update") + 1] == "1" and cmd[cmd.index("-atomic_writing") + 1] == "1"
+
+
+@needs_ff
+def test_preview_and_graceful_quit_with_real_ffmpeg(tmp_path):
+    """lavfi 代替摄像头：录像分段和预览图都在写；发 q 后 ffmpeg 正常退出（退出码 0），不用强杀。"""
+    cfg = cfg_for(tmp_path, framerate=15, gop=15, preview_fps=5)
+    cmd = R.build_cmd(cfg, "libx264", source=["-re", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15"])
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(50):
+            if os.path.exists(cfg["preview_path"]) and R.newest_segment_sig(cfg):
+                break
+            time.sleep(0.2)
+        assert os.path.getsize(cfg["preview_path"]) > 1000
+        assert SV.health(cfg)["preview"] is True
+    finally:
+        R.quit_ffmpeg(p, wait_s=10)
+    assert p.returncode == 0
+
+
+def test_parse_camera_modes_prefers_mjpeg():
+    text = """
+[dshow @ 1]   pixel_format=yuyv422  min s=640x480 fps=5 max s=640x480 fps=30
+[dshow @ 1]   pixel_format=yuyv422  min s=1920x1080 fps=5 max s=1920x1080 fps=5
+[dshow @ 1]   vcodec=mjpeg  min s=1920x1080 fps=5 max s=1920x1080 fps=30
+[dshow @ 1]   vcodec=mjpeg  min s=1920x1080 fps=5 max s=1920x1080 fps=30 (tv, bt470bg/bt709/unknown, topleft)
+[dshow @ 1]   vcodec=mjpeg  min s=3840x2160 fps=5 max s=3840x2160 fps=24
+"""
+    assert R.parse_modes(text) == [{"size": "3840x2160", "fps": 15, "format": "mjpeg"},
+                                   {"size": "1920x1080", "fps": 15, "format": "mjpeg"},
+                                   {"size": "1920x1080", "fps": 30, "format": "mjpeg"}]
+    raw = R.parse_modes("[dshow @ 1]   pixel_format=yuyv422  min s=640x480 fps=5 max s=640x480 fps=30\n")
+    assert raw == [{"size": "640x480", "fps": 15, "format": None}, {"size": "640x480", "fps": 30, "format": None}]
+
+
+def test_ui_settings_override_config_and_gop_follows_fps(tmp_path):
+    assert settings.load_ui() == {}
+    settings.save_ui({"camera": "HD Pro Webcam C920", "framerate": 30, "desk_id": "DESK2", "bogus": 1})
+    cfg = settings.load({"video_root": str(tmp_path)})
+    assert (cfg["camera"], cfg["framerate"], cfg["gop"], cfg["desk_id"]) == ("HD Pro Webcam C920", 30, 60, "DESK2")
+    assert cfg["preview_path"].endswith(os.path.join("preview", "DESK2.jpg"))
+    assert "bogus" not in settings.load_ui()
+    with open(settings.settings_path(), "w", encoding="utf-8") as f:
+        f.write("{坏了")
+    assert settings.load_ui() == {}                                   # 文件坏了按没有算，不崩
+
+
+class FakeRecorder:
+    def __init__(self):
+        self.restarted = []
+        self.proc, self.restarts, self.last_error, self.last_alert, self.blocked = None, 0, None, None, None
+
+    def restart(self, cfg=None):
+        self.restarted.append(dict(cfg))
+
+
+def test_api_settings_validate_save_and_restart(live, tmp_path):
+    app, base = live
+    app["recorder"] = FakeRecorder()
+    titles, auto = [], {"on": False}
+    app["on_title"] = titles.append
+    app["autostart"] = (lambda: auto["on"], lambda v: auto.update(on=v))
+    d = json.loads(_req(base + "/api/settings")[2])
+    assert d["saved"] is False and d["autostart"] is False and d["values"]["desk_id"] == "DESK1"
+    for bad in ({"desk_id": "台 1"}, {"video_size": "big"}, {"framerate": 0}, {"video_root": "video"}, {"camera": ""},
+                {"frame_box": {"x": 0, "y": 0, "w": 0.01, "h": 0.5}}):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _req(base + "/api/settings", bad)
+        assert e.value.code == 400
+    r = json.loads(_req(base + "/api/settings", {"camera": "HD Pro Webcam C920", "video_size": "1920x1080", "framerate": 30,
+                                                 "input_format": "mjpeg", "desk_id": "desk2", "video_root": str(tmp_path),
+                                                 "frame_box": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.6}, "autostart": True})[2])
+    assert r["restarted"] is True and r["root_pending"] is False and auto["on"] is True
+    time.sleep(0.3)                                                   # restart 在后台线程
+    cfg = app["cfg"]
+    assert (cfg["camera"], cfg["gop"], cfg["desk_id"]) == ("HD Pro Webcam C920", 60, "DESK2") and titles == ["DESK2"]
+    assert app["recorder"].restarted[-1]["video_size"] == "1920x1080"
+    d = json.loads(_req(base + "/api/settings")[2])
+    assert d["saved"] is True and d["values"]["frame_box"] == {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.6}
+    n = len(app["recorder"].restarted)
+    r = json.loads(_req(base + "/api/settings", {"frame_box": None, "video_root": str(tmp_path / "other")})[2])
+    assert r["restarted"] is False and r["root_pending"] is True       # 只改取景框不重开录像；换目录要重开程序
+    assert len(app["recorder"].restarted) == n and app["cfg"]["video_root"] == str(tmp_path)
+
+
+def test_app_page_embeds_scan_script_and_has_its_elements(live):
+    """窗口整页 = app.html + 扫码回流.html 的整段脚本；脚本用到的元素 id 页面里都要有。"""
+    import re
+    app, base = live
+    page = _req(base + "/app")[2].decode("utf-8")
+    assert SV.SCAN_SCRIPT not in page and "function handleScan" in page and "pvAskClose" in page
+    scan = open(app["cfg"]["scan_html"], encoding="utf-8").read()
+    script = re.search(r"<script>(.*)</script>", scan, re.S).group(1)
+    ids = set(re.findall(r'\$\("([A-Za-z0-9_-]+)"\)', script))
+    have = set(re.findall(r'id="([A-Za-z0-9_-]+)"', page))
+    assert ids and ids <= have, ids - have
+    for fn in ("handleScan", "setState", "updateCount", "updateCpProg"):   # app.html 包了这几个函数
+        assert f"function {fn}(" in script
+
+
+def test_preview_endpoint_only_serves_fresh_image(live):
+    app, base = live
+    cfg = app["cfg"]
+    with pytest.raises(urllib.error.HTTPError):
+        _req(base + "/api/preview.jpg")                              # 还没有预览图
+    with open(cfg["preview_path"], "wb") as f:
+        f.write(b"\xff\xd8jpeg")
+    code, h, body = _req(base + "/api/preview.jpg")
+    assert code == 200 and h["Content-Type"] == "image/jpeg" and body == b"\xff\xd8jpeg"
+    old = time.time() - 30
+    os.utime(cfg["preview_path"], (old, old))
+    with pytest.raises(urllib.error.HTTPError):
+        _req(base + "/api/preview.jpg")                              # 30 秒没更新 = 没有画面，不给旧图
+    assert SV.health(cfg)["preview"] is False
+
+
+def test_recent_rows_duration(tmp_path):
+    cfg = cfg_for(tmp_path)
+    st = S.Store(cfg["db_path"])
+    st.add_scan("LP001", T0, "DESK1")
+    st.add_scan("LP001", T0 + 95, "DESK1")             # 结束码 → 95 秒
+    st.add_scan("LP002", T0 + 100, "DESK1")
+    st.add_scan("LP003", T0 + 160, "DESK1")             # LP002 没扫结束码 → 截到下一单 60 秒
+    rows = {r["tracking_no"]: r["dur_s"] for r in SV.recent_rows(st, cfg)}
+    assert rows == {"LP001": 95, "LP002": 60, "LP003": None}
+
+
+def test_service_start_stop_and_show_hook(tmp_path):
+    cfg = cfg_for(tmp_path, port=0)
+    shown = []
+    svc = SV.Service(cfg, with_recorder=False, log=lambda m: None, on_show=lambda: shown.append(1))
+    cfg["port"] = svc.httpd.server_address[1]
+    svc.start()
+    try:
+        assert json.loads(_req(SV.base_url(cfg) + "/api/show", {})[2])["ok"] is True and shown == [1]
+    finally:
+        svc.stop()
+    with pytest.raises(OSError):
+        _req(SV.base_url(cfg) + "/api/health")
+
+
+def test_recorder_restart_is_not_an_interruption(tmp_path):
+    """换设置重开：不记中断、不告警，按新 cfg 再起。"""
+    cfg = cfg_for(tmp_path, restart_delay_s=0, preview=False)
+    rec = R.Recorder(cfg, log=lambda m: None)
+    rec.encoder = "libx264"
+    starts, alerts = [], []
+    rec.alert = alerts.append
+    real = R.build_cmd
+
+    def fake(c, *a, **k):
+        starts.append(c["desk_id"])
+        if len(starts) >= 2:
+            rec._stop.set()
+        return [sys.executable, "-c", "import sys; sys.stdin.read(1)"]   # 收到 q 就退出，像 ffmpeg
+    R.build_cmd = fake
+    try:
+        t = rec.start()
+        for _ in range(50):
+            if rec.proc is not None:
+                break
+            time.sleep(0.1)
+        rec.restart(dict(cfg, desk_id="DESK9"))
+        t.join(15)
+    finally:
+        R.build_cmd = real
+        R.quit_ffmpeg(rec.proc, 2)
+    assert starts == ["DESK1", "DESK9"] and alerts == [] and rec.restarts == 0

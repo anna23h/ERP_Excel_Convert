@@ -56,6 +56,8 @@ ODOO_EXCLUDE_VENDORS = []
 
 # 打包台录像（packing_video/，ISSUES-扫码回流 [打包录像] A）：每个打包台一台 Windows 录制笔记本。
 # 键与默认值见 packing_video/settings.py，只写要改的。摄像头名先跑 `python -m packing_video.pv probe` 看。
+# 窗口程序（[打包录像] D）「设置」页存的摄像头 / 分辨率帧率 / 台号 / 保存位置 / 预览 / 取景框
+# 在 %LOCALAPPDATA%\PackingVideo\settings.json，优先于这里。
 # PACKING_VIDEO = {
 #     "desk_id": "DESK1",
 #     "video_root": r"D:\video",

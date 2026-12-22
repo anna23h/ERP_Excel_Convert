@@ -3,6 +3,8 @@
 画面冻结（ffmpeg 还活着、分段却 freeze_s 秒不变大：取帧卡住 / 摄像头掉线）→ 杀掉重启（[打包录像] C ③）。
 ffmpeg 退出时按 logs/ffmpeg.log 最后一次的输出认常见故障（找不到摄像头 / 分辨率不支持 / 被占用），告警里给中文说明。
 磁盘腾不出空间时 janitor 调 block() 暂停录像，空间回来 unblock() 再录。
+窗口程序（[打包录像] D）：同一个 ffmpeg 多出一路低帧率 JPEG（preview_path）给小预览，摄像头只能被一个程序占用；
+停止 / 换设置时给 ffmpeg 发 q 让它正常收尾（最后一段 mkv 写完整），10 秒不退再强杀。
 
 dshow 采集 → drawtext 叠「台号 + 本地时间」水印 → 硬件 HEVC → segment mkv。
 参数用列表传给 subprocess（不经 shell），所以只需 ffmpeg 滤镜层的转义，不需要 .bat 的 %% 转义。
@@ -101,8 +103,18 @@ def probe_encoder(cfg, log=print):
     return "libx265"
 
 
+def preview_filter(cfg):
+    """预览那一路：先降帧率再缩放（只处理要的那几帧），宽不超过 preview_width，原画更小不放大。"""
+    w = int(cfg.get("preview_width") or 1280)
+    return f"fps={cfg.get('preview_fps') or 2},scale='min({w},iw)':-2"
+
+
 def build_cmd(cfg, encoder, source=None):
-    """source=None → dshow 摄像头；测试时可传 ['-f','lavfi','-i','testsrc2=...'] 之类。"""
+    """source=None → dshow 摄像头；测试时可传 ['-f','lavfi','-i','testsrc2=...'] 之类。
+
+    preview 开：-filter_complex 把加了水印的画面分两路，一路录像、一路每秒几张 JPEG 覆盖写 preview_path
+    （atomic_writing：先写临时文件再改名，读的人不会读到半张）。预览和录像取景、水印完全一致。
+    """
     if source is None:
         source = ["-f", "dshow", "-rtbufsize", cfg["rtbufsize"], "-video_size", cfg["video_size"],
                   "-framerate", str(cfg["framerate"])]
@@ -110,10 +122,50 @@ def build_cmd(cfg, encoder, source=None):
             source += ["-vcodec", cfg["input_format"]]
         source += ["-i", f"video={cfg['camera']}"]
     pattern = os.path.join(cfg["segments_dir"], f"{cfg['desk_id']}_%Y%m%d_%H%M%S.mkv")
-    return ([cfg["ffmpeg"], "-hide_banner", "-loglevel", "warning", "-nostdin", "-y"] + source +
-            ["-an", "-vf", drawtext(cfg)] + encoder_args(encoder, cfg) +
-            ["-f", "segment", "-segment_time", str(cfg["segment_time"]), "-segment_atclocktime", "1",
-             "-strftime", "1", "-reset_timestamps", "1", "-segment_format", "matroska", pattern])
+    seg = ["-f", "segment", "-segment_time", str(cfg["segment_time"]), "-segment_atclocktime", "1",
+           "-strftime", "1", "-reset_timestamps", "1", "-segment_format", "matroska", pattern]
+    head = [cfg["ffmpeg"], "-hide_banner", "-loglevel", "warning", "-y"] + source   # 不加 -nostdin：stop() 要从 stdin 发 q
+    if not cfg.get("preview") or not cfg.get("preview_path"):
+        return head + ["-an", "-vf", drawtext(cfg)] + encoder_args(encoder, cfg) + seg
+    graph = f"[0:v]{drawtext(cfg)},split=2[rec][pv];[pv]{preview_filter(cfg)}[pvo]"
+    return (head + ["-filter_complex", graph, "-map", "[rec]", "-an"] + encoder_args(encoder, cfg) + seg +
+            ["-map", "[pvo]", "-an", "-c:v", "mjpeg", "-q:v", "5", "-f", "image2", "-update", "1",
+             "-atomic_writing", "1", cfg["preview_path"]])
+
+
+def list_modes(ffmpeg, camera):
+    """摄像头支持的档位：[{size, fps, format}]，按 MJPEG 优先、分辨率从大到小。
+
+    只给常用帧率 15 / 30（在该档 min–max 之间才列）；有 MJPEG 就只列 MJPEG（原始格式高分辨率帧率上不去）；
+    有 720p 及以上就不列更小的（面单要看得清，太小的档没有用）。
+    ffmpeg 跑不起来返回 None，找不到这个摄像头返回 []。
+    """
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-f", "dshow", "-list_options", "true", "-i", f"video={camera}"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=15, creationflags=NO_WIN)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_modes(r.stderr)
+
+
+_MODE_RE = re.compile(r"(vcodec|pixel_format)=(\S+)\s+min s=(\d+)x(\d+) fps=([\d.]+)\s+max s=(\d+)x(\d+) fps=([\d.]+)")
+
+
+def parse_modes(text):
+    found = {}
+    for kind, fmt, _w0, _h0, f0, w, h, f1 in _MODE_RE.findall(text):
+        fmt = fmt if kind == "vcodec" else None      # input_format 只认 vcodec（mjpeg）；原始像素格式不写
+        for fps in (15, 30):
+            if float(f0) <= fps <= float(f1) + 0.01:
+                found[(fmt, int(w), int(h), fps)] = True
+    keys = list(found)
+    if any(k[0] for k in keys):
+        keys = [k for k in keys if k[0]]
+    if any(k[2] >= 720 for k in keys):
+        keys = [k for k in keys if k[2] >= 720]
+    keys.sort(key=lambda k: (-(k[1] * k[2]), k[3]))
+    return [{"size": f"{w}x{h}", "fps": fps, "format": fmt} for fmt, w, h, fps in keys]
 
 
 def last_run_log(errlog, max_bytes=20000):
@@ -154,11 +206,11 @@ def diagnose(text, cfg, cameras=None):
         else:
             have = "运行 PackingVideo.exe probe 看本机摄像头名"
         return (f"找不到摄像头「{m.group(1)}」（{have}）。检查摄像头 USB 线是否插好；"
-                "换了摄像头就把 config.py 里的 camera 改成上面的名字")
+                "换了摄像头就到「设置」里重新选（命令行版改 config.py 的 camera）")
     if "Could not set video options" in text:
         fmt = f"{cfg['video_size']} @ {cfg['framerate']} 帧" + (f" / {cfg['input_format']}" if cfg.get("input_format") else "")
-        return (f"摄像头「{cfg['camera']}」不支持 config.py 里的画面设置（{fmt}）。"
-                "运行 PackingVideo.exe probe 看它支持的分辨率和帧率，改 video_size / framerate")
+        return (f"摄像头「{cfg['camera']}」不支持现在设的画面（{fmt}）。"
+                "到「设置」里重新选分辨率和帧率（命令行版：probe 看支持的档位，改 config.py 的 video_size / framerate）")
     if "Could not run graph" in text or ("dshow" in text and "Could not find codec parameters" in text):
         return (f"摄像头「{cfg['camera']}」打开了但拿不到画面：多半被别的程序占用"
                 "（Windows 相机、Teams / 视频会议、另一个 PackingVideo 窗口），关掉它们；不行就拔插摄像头")
@@ -221,7 +273,9 @@ class Recorder:
         self.last_error = None
         self.last_alert = None       # (epoch, 文字)：给扫码页 / 查询页顶栏
         self.blocked = None          # 非 None = 暂停录像的原因（磁盘腾不出空间）
+        self.started_at = None       # 当前这次 ffmpeg 启动时刻（给窗口显示）
         self._stop = threading.Event()
+        self._restart = threading.Event()   # 换设置：收尾当前 ffmpeg 后马上按新 cfg 重开，不算中断
 
     def alert(self, msg):
         self.last_alert = (time.time(), msg)
@@ -232,9 +286,7 @@ class Recorder:
         if self.blocked is None:
             self.alert("暂停录像：" + reason)
         self.blocked = reason
-        p = self.proc
-        if p and p.poll() is None:
-            p.terminate()
+        quit_ffmpeg(self.proc)
 
     def unblock(self):
         if self.blocked is not None:
@@ -267,11 +319,17 @@ class Recorder:
             with open(errlog, "a", encoding="utf-8") as ef:
                 ef.write(f"\n=== {datetime.now().isoformat(timespec='seconds')} start: {' '.join(cmd)}\n")
                 ef.flush()
-                self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=ef,
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=ef,
                                              creationflags=NO_WIN)
                 _kill_with_parent(self.proc)
+                self.started_at = started
                 code, frozen = self._wait(self.proc, started)
             if self._stop.is_set() or self.blocked is not None:
+                continue
+            if self._restart.is_set():
+                self._restart.clear()
+                self.last_error = self.last_alert = None    # 老设置的告警（例如找不到摄像头）不再挂在顶栏
+                self.log("录像按新设置重新开始")
                 continue
             self.restarts += 1
             if frozen:
@@ -290,13 +348,33 @@ class Recorder:
 
     def stop(self):
         self._stop.set()
-        p = self.proc
-        if p and p.poll() is None:
-            try:   # 正常收尾让最后一段 mkv 写完整；不响应再强杀
-                p.terminate()
-                p.wait(10)
-            except Exception:  # noqa: BLE001
-                p.kill()
+        quit_ffmpeg(self.proc)
+
+    def restart(self, cfg=None):
+        """换设置（摄像头 / 分辨率 / 台号 / 预览）：收尾当前 ffmpeg，按新 cfg 立刻重开。"""
+        if cfg is not None:
+            self.cfg = cfg
+        self._restart.set()
+        quit_ffmpeg(self.proc)
+
+
+def quit_ffmpeg(p, wait_s=10):
+    """让 ffmpeg 正常收尾（stdin 发 q，最后一段 mkv 写完整）；不响应再强杀。"""
+    if not p or p.poll() is not None:
+        return
+    try:
+        p.stdin.write(b"q")
+        p.stdin.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        p.wait(wait_s)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def latest_segment_age(cfg, now=None):

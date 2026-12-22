@@ -1,9 +1,11 @@
 @echo off
 setlocal
 REM ============================================
-REM Build PackingVideo (packing desk recorder) into dist\PackingVideo\ + zip,
-REM with Python runtime and ffmpeg.exe bundled. Needs ffmpeg on PATH:
+REM Build PackingVideo (packing desk recorder): windowed app in dist\PackingVideo\,
+REM zip, and installer dist\PackingVideo_Setup_<date>.exe (Inno Setup 6).
+REM Python runtime, pywebview and ffmpeg.exe are bundled. Needs:
 REM   winget install Gyan.FFmpeg
+REM   winget install JRSoftware.InnoSetup
 REM Keep this .bat ASCII-only (Chinese breaks on GBK consoles).
 REM ============================================
 cd /d "%~dp0"

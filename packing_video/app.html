@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>打包录像</title>
+<!--
+  打包录像 窗口整页（ISSUES-扫码回流 [打包录像] D）。由 packing_video/server.py 的 /app 托管：
+  下面 SCAN_SCRIPT 占位在服务端换成 扫码/扫码回流.html 的整段 <script>——扫码规则、存档、导出、录像联动只有那一份。
+  本页只管布局：扫码页（状态 / 最近几单 / 预览 / 正在录 / 计数）、查视频、每日统计、设置。
+  扫码脚本用到的元素 id（count / unknown / cpprog / storg / pvst / clock / cpbar / big / seq / detail / sub /
+  file / export / reset / cpcfg / cpn / cptoggle / note / recent / cp…）本页都要有，单测会查。
+  直接双击 扫码回流.html（file://）仍是原来的整屏布局，不经过本页。
+-->
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--ink:#18222d;--mut:#5d6b7a;--line:#d9dfe5;--bg:#eef1f4;--ok:#1a7f37;--warn:#b86e00;--bad:#c0261a;--idle:#2b3947;--acc:#1c5d99}
+html,body{height:100%}
+body{font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;background:var(--bg);color:var(--ink);overflow:hidden;display:flex;flex-direction:column}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #6aa9e0;outline-offset:1px}
+[hidden]{display:none!important}
+.hide{display:none}
+code,.mono{font-family:Consolas,Menlo,monospace}
+
+nav{flex:none;height:56px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:stretch;padding:0 16px;gap:4px}
+nav button.tab{border:0;background:none;padding:0 20px;font-size:18px;color:var(--mut);border-bottom:4px solid transparent}
+nav button.tab.on{color:var(--ink);font-weight:700;border-color:var(--acc)}
+nav .g{flex:1}
+#storg{align-self:center;font-weight:700;color:#fff;padding:6px 12px;border-radius:6px;font-size:15px;margin-right:8px}
+#storg.warn{background:var(--warn)}#storg.bad{background:var(--bad)}
+#pvst{align-self:center;font-weight:700;color:#fff;background:#6b7684;padding:6px 14px;border-radius:6px;font-size:16px;max-width:52vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pvst.ok{background:var(--ok)}#pvst.bad{background:var(--bad)}
+
+.page{flex:1;display:none;min-height:0}.page.on{display:flex}
+.box{background:#fff;border-radius:10px;border:1px solid var(--line)}
+.btn{border:1px solid #b9c3cd;background:#fff;border-radius:7px;padding:10px 20px;font-size:17px}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:700}
+.btn.d{color:var(--bad)}
+.g1{color:var(--ok);font-weight:700}.g2{color:var(--mut)}.g3{color:var(--warn);font-weight:700}.g4{color:var(--bad);font-weight:700}
+
+/* —— 扫码页 —— */
+#p-scan{gap:16px;padding:16px}
+.left{flex:1;display:flex;flex-direction:column;gap:16px;min-width:0}
+#stat{flex:none;height:min(310px,40vh);border-radius:10px;background:var(--idle);color:#fff;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:6px;padding:10px 18px;transition:background .08s}
+body.state-ok #stat{background:var(--ok)}body.state-bad #stat{background:var(--bad)}body.state-warn #stat{background:var(--warn)}
+#big{font-size:clamp(48px,8vw,112px);font-weight:800;line-height:1.1}
+#seq{font-size:clamp(20px,2.6vw,34px);font-weight:700}#seq:empty{display:none}
+#detail{font-size:clamp(16px,1.9vw,25px);word-break:break-all}#detail:empty{display:none}
+#sub{font:600 clamp(20px,2.6vw,38px) Consolas,Menlo,monospace;word-break:break-all;opacity:.95}#sub:empty{display:none}
+.last{flex:1;overflow:hidden;min-height:0}
+table{width:100%;border-collapse:collapse;font-size:18px}
+th,td{text-align:right;padding:11px 18px;border-bottom:1px solid #e6eaee}
+th{color:var(--mut);font-weight:400;font-size:15px}
+th:first-child,td:first-child{text-align:left}
+.last th,.last td{text-align:left;font-size:17px;padding:9px 16px}.last th{font-size:15px}
+.last tr:last-child td{border:0}
+aside{width:clamp(360px,36vw,470px);display:flex;flex-direction:column;gap:14px;min-height:0}
+.cam{position:relative;display:block;width:100%;border:0;padding:0;border-radius:10px;overflow:hidden;background:#222;aspect-ratio:16/9;flex:none}
+.cam img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+.cam .tag{position:absolute;right:8px;bottom:8px;font-size:14px;color:#fff;background:rgba(0,0,0,.65);padding:4px 9px;border-radius:5px}
+.cam .msg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:#fff;font-size:26px;text-align:center;padding:10px}
+.cam.off img,.cam.off .tag,.cam.off .fbox{display:none}.cam.off .msg{display:flex}
+.fbox{position:absolute;border:3px dashed #ffd21f;pointer-events:none}
+.fbox i{display:none}
+.now{padding:12px 16px;flex:none}.now small,.h{font-size:15px;color:var(--mut)}
+.now div{display:flex;justify-content:space-between;align-items:baseline;margin-top:2px;gap:10px}
+.now b{font:700 19px Consolas,Menlo,monospace;word-break:break-all}.now em{font:700 32px Consolas,Menlo,monospace;color:var(--bad);font-style:normal}
+.prog{flex:1;padding:14px 18px 16px;display:flex;flex-direction:column;justify-content:space-between;gap:10px;min-height:0}
+.tot{display:flex;align-items:baseline;gap:10px;font-size:22px}.tot b{font-size:60px;line-height:1}
+.ch{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.ch div{background:#f1f4f7;border-radius:8px;padding:8px 12px;font-size:16px;color:var(--mut)}
+.ch b{display:block;font-size:32px;line-height:1.2;color:var(--ink)}
+.ch .hot{background:var(--warn);color:#fff}.ch .hot b{color:#fff}
+#batch{font-size:18px;font-weight:700}#batch p{display:flex;justify-content:space-between;margin-bottom:7px}
+#batchbar{display:flex;gap:5px}#batchbar i{flex:1;height:20px;border-radius:3px;background:#d9dfe5}#batchbar i.on{background:var(--acc)}
+#batch.hot p span:last-child{color:var(--bad)}
+
+/* 扫码脚本自己的顶栏 / 底栏元素：窗口里不显示（数字另画在右边），但要在，脚本才找得到 */
+#legacy{display:none}
+
+/* 分批清点浮层（照扫码回流.html）*/
+#cp{position:fixed;inset:0;z-index:50;background:var(--warn);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:1rem;gap:1rem}
+#cp[hidden]{display:none}
+#cp .cp-big{font-size:clamp(40px,8vw,120px);font-weight:900;line-height:1}
+#cp .cp-sub{font-size:clamp(18px,3vw,36px);font-weight:600;word-break:break-all}
+#cp .cp-btns{display:flex;gap:1.2rem;flex-wrap:wrap;justify-content:center;margin-top:.6rem}
+#cp button{font-size:clamp(18px,2.6vw,32px);padding:.6em 1.4em;border-radius:12px;font-weight:800;border:0}
+#cp .cp-ok{background:var(--ok);color:#fff}#cp .cp-bad{background:#fff;color:var(--bad)}
+
+/* —— 查视频 / 统计 / 设置 —— */
+.pad{padding:22px 26px;flex-direction:column;gap:16px;overflow:auto}
+.search{display:flex;gap:10px;flex:none}
+.search input{flex:1;font:600 25px Consolas,Menlo,monospace;padding:9px 14px;border:2px solid #b9c3cd;border-radius:7px;background:#fff;text-transform:uppercase}
+#fmsg{font-size:17px;color:var(--mut)}#fmsg .g4{font-weight:400}
+.hit{display:flex;gap:18px;flex:none}
+.hit .vid{flex:1.6;min-width:0}.hit video{width:100%;max-height:62vh;background:#000;border-radius:8px;display:block}
+.hit .novid{aspect-ratio:16/9;background:#2b3947;color:#fff;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:20px;padding:20px;text-align:center}
+.info{flex:1;padding:20px;font-size:17px;display:flex;flex-direction:column;gap:12px;min-width:280px}
+.info div{display:flex;justify-content:space-between;gap:10px}.info div span{color:var(--mut)}
+.info .btn{width:100%}.info .err{color:var(--bad);font-size:15px}
+.info .grow{flex:1}
+#stats .box{flex:none}
+.note{font-size:15px;color:var(--mut)}
+
+#p-set .list{display:flex;align-items:center;gap:12px;padding:14px 20px;font-size:16px;flex-wrap:wrap;flex:none}
+#p-set .list>div{display:flex;flex-direction:column;gap:3px;margin-right:14px}
+#p-set .list>div b{font-size:19px}
+#p-set .list .g{flex:1}
+label.filebtn{display:inline-block}
+#file{display:none}
+#cpcfg{display:flex;align-items:center;gap:6px}
+#cpcfg input[type=number]{width:62px;height:38px;text-align:center;padding:4px;border:1px solid #b9c3cd;border-radius:6px;font-size:18px}
+#cpcfg input[type=checkbox]{width:19px;height:19px}
+#cpcfg.off{opacity:.55}
+#note{font-size:13px;color:var(--mut);max-width:100%;word-break:break-all}
+.two{display:flex;gap:18px;flex:1;min-height:0}
+.form{width:480px;padding:14px 22px;display:flex;flex-direction:column;gap:8px;font-size:16px;flex:none}
+.lk{display:flex;align-items:center;gap:10px;min-height:42px}.lk b{font-size:19px}.lk span{flex:1}.lk .btn{padding:7px 18px}
+.sv{display:flex;gap:10px}.sv .btn{flex:1}
+.locked .sv{visibility:hidden}
+.locked .form select,.locked .form input[type=text]{background:#f1f4f7!important;border-color:#e0e5ea!important}
+.form select:disabled,.form input:disabled{opacity:1;cursor:not-allowed}
+#p-set label.f{display:flex;flex-direction:column;gap:6px;color:var(--mut)}
+#p-set select,#p-set .form input[type=text]{color:var(--ink);font-size:18px;padding:7px 10px;border:1px solid #b9c3cd;border-radius:6px;background:#fff;width:100%}
+#p-set label.c{display:flex;flex-direction:row;align-items:center;gap:8px;color:var(--ink)}
+#p-set label.c input{width:19px;height:19px}
+#smsg{font-size:15px;min-height:1.3em}
+.setcam{flex:1;min-width:0}
+.setcam .cam{max-height:60vh}
+.editing .setcam .fbox{pointer-events:auto;cursor:move;background:rgba(255,210,31,.08)}
+.editing .setcam .fbox i{display:block;position:absolute;right:-9px;bottom:-9px;width:18px;height:18px;background:#ffd21f;border-radius:3px;cursor:nwse-resize}
+#frtxt{font-size:17px;margin-top:12px;line-height:1.6}
+
+/* —— 放大 / 关闭确认 —— */
+.modal{position:fixed;inset:0;background:rgba(15,22,30,.78);display:none;align-items:center;justify-content:center;z-index:40}
+.modal.on{display:flex}
+#zoom>div{width:min(92vw,calc((100vh - 110px)*16/9));color:#fff;font-size:18px}
+#zoom .cam{cursor:zoom-out}
+#zoom p{padding:12px 2px;display:flex;justify-content:space-between;gap:20px}
+#ask{z-index:60}
+#ask>div{background:#fff;border-radius:10px;width:500px;padding:28px}
+#ask h2{font-size:25px;margin-bottom:10px}#ask p{font-size:18px;color:var(--mut);line-height:1.6;margin-bottom:24px}
+#ask .r{display:flex;justify-content:flex-end;gap:10px}
+#yes{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:700}
+</style>
+</head>
+<body class="state-idle">
+<nav>
+  <button class="tab on" data-p="scan">扫码</button>
+  <button class="tab" data-p="find">查视频</button>
+  <button class="tab" data-p="stats">每日统计</button>
+  <button class="tab" data-p="set">设置</button>
+  <span class="g"></span>
+  <span id="storg" hidden></span>
+  <span id="pvst" hidden></span>
+</nav>
+
+<!-- 扫码 -->
+<section class="page on" id="p-scan">
+  <div class="left">
+    <div id="stat">
+      <div id="big">先载入清单</div>
+      <div id="seq"></div>
+      <div id="detail">请到「设置」载入今天的扫码清单</div>
+      <div id="sub"></div>
+    </div>
+    <div class="box last"><table id="rtable"><tr><th>时间</th><th>最近几单</th><th>渠道</th><th>时长</th><th>录像</th></tr></table></div>
+  </div>
+  <aside>
+    <button class="cam off" id="cam" type="button" title="点击放大">
+      <img alt=""><div class="fbox"><i></i></div><span class="tag">点击放大</span><span class="msg">没有画面</span>
+    </button>
+    <div class="box now"><small id="nl">等待扫第一单</small><div><b id="nn">—</b><em id="nt"></em></div></div>
+    <div class="box prog">
+      <div class="tot"><span>已扫</span><b id="tot">0</b><span>/ <span id="totw">0</span> 单</span></div>
+      <div class="ch">
+        <div id="ch-LP"><b>0</b>天猫</div><div id="ch-PT"><b>0</b>PT</div><div id="ch-SF"><b>0</b>SF</div><div id="ch-unk"><b>0</b>未知来源</div>
+      </div>
+      <div id="batch"><p><span id="bname">本批清点</span><span id="bnum">0 / 10</span></p><div id="batchbar"></div></div>
+    </div>
+  </aside>
+</section>
+
+<!-- 查视频 -->
+<section class="page pad" id="p-find">
+  <form class="search" id="fform"><input id="fno" autocomplete="off" placeholder="输入或扫描运单号，回车" aria-label="运单号"><button class="btn p">查询</button></form>
+  <div id="fmsg">输入或扫描运单号查打包视频。</div>
+  <div id="fout"></div>
+</section>
+
+<!-- 每日统计 -->
+<section class="page pad" id="p-stats">
+  <div class="box"><table id="stable"></table></div>
+  <p class="note">显示近 14 天。有结束码 = 打完包扫了同一张面单；截到下一单 = 没扫结束码，截到下一次扫码；超时 = 10 分钟没有下一次扫码；
+    异常 = 视频校验没通过或截取失败，到「查视频」里可以重新截取；重复 = 当天同一单号第二段及以后。</p>
+</section>
+
+<!-- 设置 -->
+<section class="page pad locked" id="p-set">
+  <div class="box list">
+    <div><b>今天的清单</b><span class="g2" id="lsum">还没有载入</span></div>
+    <label class="filebtn btn p">载入扫码清单<input type="file" id="file" accept=".csv,text/csv" multiple></label>
+    <button class="btn" id="export" disabled>导出有货清单</button>
+    <span id="cpcfg">每 <input type="number" id="cpn" min="1" value="10"> 件清点一次 <input type="checkbox" id="cptoggle" checked aria-label="分批清点"></span>
+    <span class="g"></span>
+    <button class="btn d" id="reset" disabled>清空今天</button>
+    <span id="note"></span>
+  </div>
+  <div class="two">
+    <div class="box form">
+      <div class="lk"><b>摄像头和录像</b><span id="lkt" class="g2">已锁定</span><button class="btn" id="edit" type="button">修改</button></div>
+      <label class="f">摄像头<select id="s-cam"></select></label>
+      <label class="f">分辨率和帧率<select id="s-mode"></select></label>
+      <label class="f">打包台编号<input type="text" id="s-desk" maxlength="16"></label>
+      <label class="f">录像保存在<input type="text" id="s-root"></label>
+      <label class="c"><input type="checkbox" id="s-prev">显示小预览</label>
+      <label class="c"><input type="checkbox" id="s-box">显示取景框</label>
+      <label class="c" id="s-auto-l"><input type="checkbox" id="s-auto">开机自动启动</label>
+      <span style="flex:1"></span>
+      <div id="smsg" class="g2"></div>
+      <div class="sv"><button class="btn" id="cancel" type="button">取消</button><button class="btn p" id="save" type="button">保存设置</button></div>
+    </div>
+    <div class="setcam">
+      <div class="cam off" id="setcam"><img alt=""><div class="fbox"><i></i></div><span class="msg">没有画面</span></div>
+      <p id="frtxt"><span id="fr"></span><br><span class="g2">框只显示在屏幕上，不会录进视频。</span></p>
+    </div>
+  </div>
+</section>
+
+<!-- 扫码脚本用到、窗口里不显示的元素 -->
+<div id="legacy">
+  <span id="count"></span><span id="unknown"></span><span id="cpprog"></span><span id="clock"></span>
+  <div id="cpbar"></div><div id="recent"></div>
+</div>
+
+<div id="cp" hidden>
+  <div class="cp-big" id="cpbig">清点这一批</div>
+  <div class="cp-sub" id="cpsub">应为 <b>10</b> 件，数一下刚才这一摞，对上再继续</div>
+  <div class="cp-btns"><button class="cp-ok" id="cpok">✓ 对上了</button><button class="cp-bad" id="cpbad">⚠ 对不上</button></div>
+</div>
+
+<div class="modal" id="zoom">
+  <div><div class="cam off" id="zcam"><img alt=""><div class="fbox"><i></i></div><span class="msg">没有画面</span></div>
+  <p><span>检查：箱子在黄框里，面单单号看得清</span><span>点任意处或按 Esc 关闭，扫码会自动收起</span></p></div>
+</div>
+
+<div class="modal" id="ask" role="dialog" aria-modal="true">
+  <div><h2>关闭会停止录像</h2><p id="askp">确认后会先保存正在录的这一段，再退出程序。</p>
+  <div class="r"><button class="btn" id="no2" type="button">继续录像</button><button class="btn" id="yes" type="button">停止录像并退出</button></div></div>
+</div>
+
+<!--SCAN_SCRIPT-->
+
+<script>
+"use strict";
+// —— 窗口布局（扫码脚本之后运行）。全部包在函数里：扫码脚本的全局名（$ / tick / ...）不能重复声明 ——
+(() => {
+  const q = s => document.querySelector(s), qa = s => document.querySelectorAll(s);
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+  const mmss = s => s == null || s < 0 ? "" : Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+  const chanName = no => /^LP/.test(no) ? "天猫" : /^PTYY/.test(no) ? "PT" : /^SF/.test(no) ? "SF" : "—";
+  let pageNow = "scan", ui = { preview: true, frame_box: null, desk_id: "" };
+
+  // —— 页面切换 ——
+  function page(p) {
+    if (pageNow === "set" && p !== "set" && editing) cancelEdit();
+    pageNow = p;
+    qa(".page").forEach(e => e.classList.toggle("on", e.id === "p-" + p));
+    qa("nav .tab").forEach(e => e.classList.toggle("on", e.dataset.p === p));
+    if (p === "find") setTimeout(() => q("#fno").focus(), 0);
+    if (p === "stats") loadStats();
+    if (p === "set") loadSettings();
+    if (p === "scan") loadRecent();
+  }
+  qa("nav .tab").forEach(b => b.addEventListener("click", () => { page(b.dataset.p); b.blur(); }));
+
+  // —— 扫码：输入框里打字不当扫码；在别的页面扫到码 → 自动回扫码页、收起放大图 ——
+  window.addEventListener("keydown", e => {
+    const t = e.target;
+    if (t && (t.tagName === "TEXTAREA" || t.tagName === "SELECT" || (t.tagName === "INPUT" && !["checkbox", "file"].includes(t.type))))
+      e.stopImmediatePropagation();
+    if (e.key === "Escape") q("#zoom").classList.remove("on");
+  }, true);
+  const _handleScan = window.handleScan;
+  window.handleScan = raw => {
+    q("#zoom").classList.remove("on");
+    if (pageNow !== "scan") page("scan");
+    _handleScan(raw);
+    setTimeout(loadRecent, 400);
+  };
+  // 扫码脚本里写的是「点下方「载入扫码清单」」：窗口里按钮在「设置」
+  const _setState = window.setState;
+  window.setState = (kind, big, seq, detail, sub) => {
+    if (big === "载入清单") { big = "先载入清单"; detail = "请到「设置」载入今天的扫码清单"; sub = ""; }
+    if (big === "未载入清单") detail = "请先到「设置」载入扫码清单再扫码";
+    _setState(kind, big, seq, detail, sub);
+    render();
+  };
+  for (const f of ["updateCount", "updateCpProg"]) {
+    const orig = window[f];
+    window[f] = (...a) => { const r = orig(...a); render(); return r; };
+  }
+
+  // —— 右边计数 / 本批清点 / 今天的清单 ——
+  function render() {
+    // 各渠道 = 清单内 + 未知来源（和扫码回流.html 顶栏同一算法）；未知来源那格是其中不在清单的
+    const n = (m, k) => [...m.values()].filter(v => (v.chan || "LP") === k).length;
+    q("#tot").textContent = scanned.size + offlist.size; q("#totw").textContent = whitelist.size;
+    for (const k of ["LP", "PT", "SF"]) q("#ch-" + k + " b").textContent = n(scanned, k) + n(offlist, k);
+    q("#ch-unk b").textContent = offlist.size;
+    q("#ch-unk").classList.toggle("hot", document.body.classList.contains("state-warn"));
+    const b = q("#batch");
+    b.hidden = !cpEnabled;
+    const x = cpSince[cpShow] || 0, miss = cpLog.filter(c => c.result === "mismatch").length;
+    q("#bname").textContent = "本批清点" + (mixed() ? " · " + CH[cpShow].name : "") + (miss ? "（对不上 " + miss + " 批）" : "");
+    q("#bnum").textContent = x + " / " + cpN;
+    b.classList.toggle("hot", miss > 0);
+    const bar = q("#batchbar");
+    if (bar.children.length !== cpN) bar.innerHTML = "<i></i>".repeat(cpN);
+    [...bar.children].forEach((e, i) => e.classList.toggle("on", i < x));
+    q("#lsum").textContent = whitelist.size || scanned.size || offlist.size
+      ? `已载入 ${whitelist.size} 单，已扫 ${scanned.size} 单` + (offlist.size ? `，未知来源 ${offlist.size}` : "") : "还没有载入";
+  }
+
+  // —— 正在录这一单（规则同 pvKind：同台上一次扫的号、没扫结束码、30 分钟内）——
+  function renderNow() {
+    const L = pvLast, live = L && L.code !== "PAUSE" && !L.endAt && Date.now() - L.at <= PV_CLOSED_MAX_MS;
+    const down = pvRec === false || pvRec === null;
+    q("#nl").textContent = down ? "录像已中断" : live ? "正在录这一单" : L ? "等待扫下一单" : "等待扫第一单";
+    q("#nn").textContent = live ? L.code : "—";
+    q("#nt").textContent = live ? mmss((Date.now() - L.at) / 1000) : "";
+  }
+  setInterval(renderNow, 1000);
+
+  // —— 最近几单（服务端记录：片段保存状态、时长）——
+  const ST = { closed: ["已保存", "g1"], ok: ["已保存", "g1"], timeout: ["超时，已保存", "g3"], bad: ["异常", "g4"],
+               failed: ["失败", "g4"], expired: ["已清理", "g2"], pending: ["等待保存", "g2"] };
+  async function loadRecent() {
+    let rows;
+    try { rows = await (await fetch("/api/recent?limit=20", { cache: "no-store" })).json(); } catch (e) { return; }
+    rows = rows.filter(r => r.tracking_no !== "PAUSE" && (!ui.desk_id || r.desk_id === ui.desk_id)).slice(0, 6);
+    q("#rtable").innerHTML = "<tr><th>时间</th><th>最近几单</th><th>渠道</th><th>时长</th><th>录像</th></tr>" + rows.map(r => {
+      const s = ST[r.status || "pending"] || ST.pending;
+      const dur = r.dur_s != null ? r.dur_s : (Date.now() - new Date(r.scanned_at_utc)) / 1000;
+      return `<tr><td>${esc((r.scanned_at_local || "").slice(11, 16))}</td><td><code>${esc(r.tracking_no)}</code></td>
+        <td>${chanName(r.tracking_no)}</td><td>${mmss(dur)}</td><td class="${s[1]}">${s[0]}</td></tr>`;
+    }).join("");
+  }
+  setInterval(() => { if (pageNow === "scan") loadRecent(); }, 5000);
+
+  // —— 预览：录像那一路 ffmpeg 每秒几张，超过 5 秒没更新 = 没有画面（不留旧画面）——
+  let purl = null, pbusy = false;
+  const cams = () => [q("#cam"), q("#zcam"), q("#setcam")];
+  function camOff(text) { cams().forEach(c => { c.classList.add("off"); c.querySelector(".msg").textContent = text; }); }
+  async function pollPreview() {
+    const want = pageNow === "scan" || pageNow === "set" || q("#zoom").classList.contains("on");
+    if (!want || pbusy) return;
+    if (!ui.preview) { camOff("小预览已关闭（「设置」里可以打开）"); return; }
+    pbusy = true;
+    try {
+      const r = await fetch("/api/preview.jpg?t=" + Date.now(), { cache: "no-store" });
+      if (!r.ok) throw new Error();
+      const u = URL.createObjectURL(await r.blob());
+      cams().forEach(c => { c.querySelector("img").src = u; c.classList.remove("off"); });
+      if (purl) URL.revokeObjectURL(purl);
+      purl = u;
+    } catch (e) { camOff("没有画面"); }
+    pbusy = false;
+  }
+  setInterval(pollPreview, 500);
+  q("#cam").addEventListener("click", () => { q("#zoom").classList.add("on"); q("#cam").blur(); pollPreview(); });
+  q("#zoom").addEventListener("click", () => q("#zoom").classList.remove("on"));
+
+  // 取景框：按比例画在每个预览上（只在屏幕上，不进视频）
+  function drawBox(fb) {
+    qa(".fbox").forEach(e => {
+      e.style.display = fb ? "" : "none";
+      if (fb) Object.assign(e.style, { left: fb.x * 100 + "%", top: fb.y * 100 + "%", width: fb.w * 100 + "%", height: fb.h * 100 + "%" });
+    });
+  }
+
+  // —— 查视频 ——
+  const STF = { closed: "已保存，有结束码", ok: "已保存（截到下一单）", timeout: "已保存（10 分钟没有下一单）",
+                bad: "异常（视频校验没通过）", pending: "等待保存", failed: "截取失败", expired: "超过保留期，已清理" };
+  const PLAY = ["closed", "ok", "timeout", "bad"];
+  const dt = iso => iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : "";
+  async function lookup(no) {
+    no = no.trim().toUpperCase(); if (!no) return;
+    q("#fno").value = no; q("#fmsg").textContent = "查询中…"; q("#fout").innerHTML = "";
+    let d;
+    try { d = await (await fetch("/api/lookup?no=" + encodeURIComponent(no))).json(); }
+    catch (e) { q("#fmsg").innerHTML = '<span class="g4">录像服务没有响应</span>'; return; }
+    if (!d.scans || !d.scans.length) { q("#fmsg").innerHTML = `<span class="g4">没有 <b>${esc(no)}</b> 的扫码记录</span>（漏扫？单号输错？）`; return; }
+    q("#fmsg").textContent = d.scans.length > 1 ? `${no}：扫过 ${d.scans.length} 次，最新的在最上面` : "";
+    q("#fout").innerHTML = d.scans.map(s => {
+      const st = s.status || "pending", play = s.clip_id && PLAY.includes(st);
+      return `<div class="hit">
+        <div class="vid">${play ? `<video controls preload="metadata" src="/clip/${s.clip_id}"></video>`
+          : `<div class="novid">${esc(STF[st] || "还没有视频")}${s.error ? "<br><small>" + esc(s.error) + "</small>" : ""}</div>`}</div>
+        <div class="box info"><b class="mono" style="font-size:23px">${esc(s.tracking_no)}</b>
+          <div><span>开始扫码</span>${esc(dt(s.scanned_at_utc))}</div>
+          <div><span>结束扫码</span>${s.end_at_utc ? esc(dt(s.end_at_utc)) : "—"}</div>
+          <div><span>打包台</span>${esc(s.desk_id)}</div>
+          <div><span>状态</span><b class="${st === "closed" || st === "ok" ? "g1" : st === "timeout" ? "g3" : st === "pending" || st === "expired" ? "g2" : "g4"}">${esc(STF[st] || "未截取")}</b></div>
+          ${s.error && play ? `<p class="err">${esc(s.error)}</p>` : ""}
+          <span class="grow"></span>
+          ${play ? `<button class="btn p" type="button" data-h264="${s.clip_id}">下载给天猫的视频（H.264）</button>
+                    <button class="btn" type="button" data-dl="${s.clip_id}">下载原片</button>` : ""}
+          ${st !== "ok" && st !== "closed" ? `<button class="btn" type="button" data-retry="${s.scan_id}">重新截取</button>` : ""}
+        </div></div>`;
+    }).join("");
+  }
+  q("#fform").addEventListener("submit", e => { e.preventDefault(); lookup(q("#fno").value); });
+  q("#fout").addEventListener("click", async e => {
+    const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.dl) { location.href = `/clip/${b.dataset.dl}?dl=1`; return; }
+    if (b.dataset.retry) {
+      b.disabled = true; b.textContent = "截取中…";
+      const d = await (await fetch("/api/retry/" + b.dataset.retry, { method: "POST" })).json();
+      if (d.status === "not_due") alert("还没到截取时间：下一单扫码后约 20 秒、或扫码 10 分钟后才能截。");
+      return lookup(q("#fno").value);
+    }
+    if (b.dataset.h264) {                       // 下载时转 H.264（1080p），转好缓存，第二次直接下
+      const id = b.dataset.h264, label = b.textContent, t0 = Date.now();
+      b.disabled = true;
+      let d = await (await fetch("/api/h264/" + id, { method: "POST" })).json();
+      while (d.state === "converting") {
+        b.textContent = `转码中… ${Math.round((Date.now() - t0) / 1000)} 秒`;
+        await new Promise(r => setTimeout(r, 1500));
+        d = await (await fetch("/api/h264/" + id)).json();
+      }
+      b.disabled = false; b.textContent = label;
+      if (d.state === "ready") location.href = `/clip/${id}?h264=1&dl=1`;
+      else alert("转 H.264 失败：" + (d.error || d.state) + "\n可以先下载原片，截图发给 Anna。");
+    }
+  });
+
+  // —— 每日统计 ——
+  async function loadStats() {
+    let rows;
+    try { rows = await (await fetch("/api/stats?days=14")).json(); } catch (e) { return; }
+    const desks = new Set(rows.map(r => r.desk_id)), many = desks.size > 1, n = (r, k) => r[k] || 0;
+    const today = new Date(Date.now() - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
+    q("#stable").innerHTML = `<tr><th>日期</th>${many ? "<th>打包台</th>" : ""}<th>单数</th><th>有结束码</th><th>截到下一单</th><th>超时</th><th>异常</th><th>等待保存</th><th>重复</th></tr>` +
+      (rows.length ? rows.map(r => {
+        const bad = n(r, "bad") + n(r, "failed");
+        return `<tr><td>${esc(r.day.slice(5))}${r.day === today ? " 今天" : ""}</td>${many ? `<td>${esc(r.desk_id)}</td>` : ""}
+          <td>${r.total}</td><td>${n(r, "closed")}</td><td>${n(r, "ok")}</td><td>${n(r, "timeout")}</td>
+          <td class="${bad ? "g4" : ""}">${bad}</td><td>${n(r, "pending")}</td><td>${r.repeat}</td></tr>`;
+      }).join("") : `<tr><td colspan="9">近 14 天没有扫码</td></tr>`);
+  }
+
+  // —— 设置：摄像头和录像默认锁定，点「修改」才能改；保存 / 取消 / 离开本页后重新锁上 ——
+  let editing = false, saved = {}, fbEdit = null;
+  function lock(v) {
+    editing = !v;
+    q("#p-set").classList.toggle("locked", v); q("#p-set").classList.toggle("editing", !v);
+    qa("#p-set .form select, #p-set .form input").forEach(e => e.disabled = v);
+    q("#edit").style.visibility = v ? "" : "hidden";
+    q("#lkt").textContent = v ? "已锁定" : "修改中";
+    q("#fr").textContent = v ? "黄色框标出打包应该在的区域，点「修改」后可以拖动。" : "拖动黄色框，标出打包应该在的区域；拖右下角的小方块改大小。";
+  }
+  function modeKey(m) { return [m.size, m.fps, m.format || ""].join("|"); }
+  async function loadModes(cam, cur) {
+    const sel = q("#s-mode");
+    sel.innerHTML = "<option>读取中…</option>";
+    let modes = [];
+    try { modes = (await (await fetch("/api/camera_modes?camera=" + encodeURIComponent(cam))).json()).modes || []; } catch (e) {}
+    const opts = modes.map(m => [modeKey(m), `${m.size.replace("x", " × ")} · ${m.fps} 帧${m.format ? " · " + m.format.toUpperCase() : ""}`]);
+    if (cur && !opts.some(o => o[0] === modeKey(cur))) opts.unshift([modeKey(cur), `${cur.size.replace("x", " × ")} · ${cur.fps} 帧（现在用的${modes.length ? "，摄像头不支持" : ""}）`]);
+    if (!opts.length) opts.push(["", "（读不到这个摄像头的档位）"]);
+    sel.innerHTML = opts.map(o => `<option value="${esc(o[0])}">${esc(o[1])}</option>`).join("");
+    if (cur) sel.value = modeKey(cur);
+  }
+  async function loadSettings() {
+    q("#smsg").textContent = "";
+    let d;
+    try { d = await (await fetch("/api/settings")).json(); } catch (e) { q("#smsg").textContent = "录像服务没有响应"; return; }
+    const v = d.values; saved = v;
+    const cams = d.cameras || [];
+    const list = cams.includes(v.camera) || !v.camera ? cams : [v.camera].concat(cams);
+    q("#s-cam").innerHTML = list.map(c => `<option value="${esc(c)}">${esc(c)}${cams.includes(c) ? "" : "（没接上）"}</option>`).join("") ||
+      "<option value=''>（没找到摄像头：检查 USB 线）</option>";
+    q("#s-cam").value = v.camera || list[0] || "";
+    q("#s-desk").value = v.desk_id || ""; q("#s-root").value = v.video_root || "";
+    q("#s-prev").checked = !!v.preview; q("#s-box").checked = !!v.frame_box;
+    q("#s-auto-l").hidden = d.autostart == null; q("#s-auto").checked = !!d.autostart;
+    fbEdit = v.frame_box ? Object.assign({}, v.frame_box) : null;
+    drawBox(fbEdit);
+    lock(d.saved);                                      // 首次安装、还没选过摄像头：直接可编辑
+    if (!d.saved) q("#smsg").textContent = "第一次使用：选好摄像头和档位，点「保存设置」。";
+    await loadModes(q("#s-cam").value, v.camera === q("#s-cam").value ? { size: v.video_size, fps: v.framerate, format: v.input_format } : null);
+  }
+  function applyUi(v) {
+    ui.preview = !!v.preview; ui.frame_box = v.frame_box || null; ui.desk_id = v.desk_id || "";
+    drawBox(ui.frame_box);
+  }
+  function cancelEdit() { lock(true); fbEdit = ui.frame_box ? Object.assign({}, ui.frame_box) : null; drawBox(ui.frame_box); loadSettings(); }
+  q("#s-cam").addEventListener("change", () => loadModes(q("#s-cam").value, null));
+  q("#edit").addEventListener("click", () => { lock(false); q("#smsg").textContent = ""; });
+  q("#cancel").addEventListener("click", cancelEdit);
+  q("#s-box").addEventListener("change", () => {
+    fbEdit = q("#s-box").checked ? (fbEdit || { x: 0.2, y: 0.15, w: 0.6, h: 0.7 }) : null;
+    drawBox(fbEdit);
+  });
+  q("#save").addEventListener("click", async () => {
+    const [size, fps, fmt] = (q("#s-mode").value || "||").split("|");
+    const body = { camera: q("#s-cam").value, desk_id: q("#s-desk").value, video_root: q("#s-root").value,
+                   preview: q("#s-prev").checked, frame_box: q("#s-box").checked ? fbEdit : null };
+    if (size) Object.assign(body, { video_size: size, framerate: +fps, input_format: fmt || null });
+    if (!q("#s-auto-l").hidden) body.autostart = q("#s-auto").checked;
+    q("#save").disabled = true; q("#smsg").textContent = "保存中…";
+    let r, d;
+    try { r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); d = await r.json(); }
+    catch (e) { d = { error: "录像服务没有响应" }; }
+    q("#save").disabled = false;
+    if (!r || !r.ok) { q("#smsg").innerHTML = '<span class="g4">' + esc(d.error || "保存失败") + "</span>"; return; }
+    await loadSettings();
+    applyUi(saved);
+    q("#smsg").textContent = d.message;
+  });
+  // 拖动取景框（只在「修改」时）
+  (() => {
+    const box = q("#setcam .fbox"), cam = q("#setcam");
+    let drag = null;
+    box.addEventListener("pointerdown", e => {
+      if (!editing || !fbEdit) return;
+      e.preventDefault(); box.setPointerCapture(e.pointerId);
+      drag = { resize: e.target.tagName === "I", x: e.clientX, y: e.clientY, fb: Object.assign({}, fbEdit) };
+    });
+    box.addEventListener("pointermove", e => {
+      if (!drag) return;
+      const r = cam.getBoundingClientRect(), dx = (e.clientX - drag.x) / r.width, dy = (e.clientY - drag.y) / r.height, f = drag.fb;
+      const cl = (v, a, b) => Math.min(b, Math.max(a, v));
+      if (drag.resize) fbEdit = { x: f.x, y: f.y, w: cl(f.w + dx, 0.05, 1 - f.x), h: cl(f.h + dy, 0.05, 1 - f.y) };
+      else fbEdit = { x: cl(f.x + dx, 0, 1 - f.w), y: cl(f.y + dy, 0, 1 - f.h), w: f.w, h: f.h };
+      drawBox(fbEdit);
+    });
+    box.addEventListener("pointerup", () => { drag = null; });
+  })();
+
+  // —— 关窗口：先确认（窗口程序调 pvAskClose），确认后正常收尾最后一段录像再退出 ——
+  window.pvAskClose = () => { q("#ask").classList.add("on"); q("#no2").focus(); };
+  q("#no2").addEventListener("click", () => q("#ask").classList.remove("on"));
+  q("#yes").addEventListener("click", () => {
+    q("#yes").disabled = q("#no2").disabled = true;
+    q("#askp").textContent = "正在保存最后一段录像，请稍等…";
+    if (window.pywebview && window.pywebview.api) window.pywebview.api.quit();
+  });
+
+  // —— 启动 ——
+  fetch("/api/settings").then(r => r.json()).then(d => {
+    applyUi(d.values); loadRecent();
+    if (!d.saved) page("set");                          // 首次安装：先去设置选摄像头
+  }).catch(() => {});
+  render(); renderNow(); loadRecent();
+})();
+</script>
+</body>
+</html>

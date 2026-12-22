@@ -2,3 +2,4 @@
 -r requirements.txt
 
 pyinstaller          # build_exe.bat / build_reorder_exe.bat / build_packing_video_exe.bat 打 Windows exe 才需要
+pywebview            # 打包录像窗口程序（packing_video/app.py）；build_packing_video_exe.bat 打包也要
