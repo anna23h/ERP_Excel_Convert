@@ -537,3 +537,75 @@ def test_cmd_presort_writes_two_transfers_and_a_move_list(tmp_path, monkeypatch)
     text = "\n".join(msg)
     assert "现货可调 4 件，等到货 2 件，没有货源 3 件" in text and "WH/IN/1（P1，99）" in text
     assert "00000009 → 00000001" in text
+
+
+# ---- count：客户仓库库存快盘（erp-private#1）----
+def quant(pid, lot, qty, res=0):
+    return dict(product_id=[pid, ""], lot_id=[lot, ""] if lot else False, quantity=qty, reserved_quantity=res)
+
+
+C_PRODS = {1: dict(id=1, pzn="1111111", default_code="A_01111111", name="[A_01111111] Alpha"),
+           2: dict(id=2, pzn=False, default_code="B_x", name="Beta")}
+C_LOTS = {5: ("L5", date(2026, 11, 30)), 6: ("L6", date(2027, 3, 22)), 7: ("L7", date(2027, 3, 23))}
+
+
+def test_add_months_clamps_to_month_end():
+    assert D.add_months(date(2026, 11, 30), 3) == date(2027, 2, 28)
+    assert D.add_months(date(2026, 9, 30), 3) == date(2026, 12, 30)
+    assert D.add_months(date(2026, 12, 22), 3) == date(2027, 3, 22)
+
+
+def test_count_rows_one_line_per_product_and_flags_lots():
+    products, rows = D.count_rows(
+        [quant(2, None, 4), quant(1, 7, 3), quant(1, 6, 2, res=1), quant(1, 5, 1), quant(1, 7, 2), quant(1, 5, 0)],
+        C_PRODS, C_LOTS, date(2026, 12, 22))
+    assert [(p["pzn"], p["name"], p["qty"]) for p in products] == [("01111111", "Alpha", 8), ("B_x", "Beta", 4)]
+    assert [(r["lot"], r["qty"], r["note"]) for r in rows] == [
+        ("L5", 1, "已过期"), ("L6", 2, "3 个月内到期；有预留"), ("L7", 5, ""), ("", 4, "")]
+
+
+def test_count_rows_negative_is_not_hidden_by_other_location():
+    _, rows = D.count_rows([quant(1, 7, 5), quant(1, 7, -2)], C_PRODS, C_LOTS, date(2026, 12, 22))
+    assert [(r["qty"], r["note"]) for r in rows] == [(3, "负库存")]
+
+
+class CountOdoo:
+    def __init__(self, quants, loc=158):
+        self.quants, self.loc = quants, loc
+
+    def search_read_all(self, model, domain, fields, order=None):
+        assert model == "stock.quant" and ["location_id", "child_of", 158] in domain
+        return self.quants
+
+    def execute(self, model, method, args, kw=None):
+        return {"sale.order": [dict(id=9, name="S1", warehouse_id=[3, "K"])],
+                "stock.warehouse": [dict(id=3, lot_stock_id=[self.loc, "K/Stock"], code="K")],
+                "product.product": list(C_PRODS.values()),
+                "stock.production.lot": [dict(id=5, name="L5", expiration_date="2020-11-29 23:00:00")]}[model]
+
+
+def test_cmd_count_writes_both_sheets_and_never_overwrites(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "connect", lambda: CountOdoo([quant(1, 5, 3, res=2), quant(2, None, 4)]))
+    monkeypatch.setattr(D, "source_wh", lambda od: (8, 99))
+    files, msg = D.cmd_count("S1", str(tmp_path))
+    day = date.today().strftime("%Y%m%d")
+    assert [os.path.basename(f) for f in files] == [f"K盘点表_{day}.xlsx", f"K账面快照_{day}.xlsx"]
+    ws = D.load_workbook(files[0])["盘点"]
+    assert [tuple(r) for r in ws.iter_rows(values_only=True)] == [
+        tuple(D.COUNT_HEADS), ("01111111", "Alpha", 3, None, '=IF(D2="","",D2-C2)', None),
+        ("B_x", "Beta", 4, None, '=IF(D3="","",D3-C3)', None)]
+    snap = [tuple(r) for r in D.load_workbook(files[1])["账面"].iter_rows(values_only=True)]
+    assert snap[1] == ("01111111", "Alpha", "L5", "11/2020", 3, 2, "已过期；有预留") and snap[2][2:4] == (None, None)
+    text = "\n".join(msg)
+    assert "2 个产品 / 2 个批次行 / 7 件" in text and "⚠ 已过期：01111111" in text and "⚠ 有预留 2 件（1 个产品）" in text
+    again, _ = D.cmd_count("S1", str(tmp_path))
+    assert not set(again) & set(files)
+
+
+def test_cmd_count_empty_and_main_warehouse(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "source_wh", lambda od: (8, 99))
+    monkeypatch.setattr(D, "connect", lambda: CountOdoo([]))
+    assert D.cmd_count("S1", str(tmp_path))[0] == [] and not list(tmp_path.iterdir())
+    monkeypatch.setattr(D, "connect", lambda: CountOdoo([], loc=8))
+    with pytest.raises(D.StopError):
+        D.cmd_count("S1", str(tmp_path))

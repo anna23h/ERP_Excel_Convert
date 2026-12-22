@@ -10,29 +10,12 @@
   （存的是 UTC，转 Europe/Berlin 再取日期，否则月底的效期会早一天）。
 SO 还没有出库单（报价单）时退回 sale.order.line 的订购量，批次留空。
 """
-import datetime as dt
-
+from common.odoo_dates import berlin_date
 from odoo_api.odoo_client import m2o_id
 
 from . import estimate
 
 PACK_FIELDS = ["carton_pieces", "carton_dimensions", "carton_weight", "pallet_pieces", "weight"]
-
-
-def berlin_date(utc_str):
-    """Odoo 的 'YYYY-MM-DD HH:MM:SS'（UTC）→ 柏林本地日期。"""
-    if not utc_str:
-        return None
-    t = dt.datetime.strptime(utc_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc)
-    try:
-        from zoneinfo import ZoneInfo
-        return t.astimezone(ZoneInfo("Europe/Berlin")).date()
-    except Exception:   # Windows 没装 tzdata 时：夏令时 = 3 月最后一个周日 ~ 10 月最后一个周日
-        def last_sunday(month):
-            d = dt.date(t.year, month, 31)
-            return d - dt.timedelta(days=(d.weekday() + 1) % 7)
-        summer = last_sunday(3) <= t.date() < last_sunday(10)
-        return (t + dt.timedelta(hours=2 if summer else 1)).date()
 
 
 def read_orders(odoo, so_names, new_line, add_lot):

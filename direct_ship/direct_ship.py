@@ -25,6 +25,7 @@
   - 收到客户当日发货表就跑 `presort`（ISSUES [直邮代发] AB）：货要清点完才能入库、入库晚于打包发货，所以调拨单在入库前
     就开好，仓库收货时直接分货。要移 = 当日订单 − max(客户仓库在手 + 在途 − 未出库每日 SO − `--shipped`, 0)，按货源分
     现货 / 等到货（近 7 天的未完成收货单）/ 没有货源，前两类各出一张调拨导入表，另出一张给仓库的移货清单。
+  - 随时要盘客户仓库就跑 `count`（erp-private#1）：库存快盘，一个产品一行给仓库填实数，另出按批次的账面快照内部对差异。
 
 公开库：代码里不写客户名。客户 / 仓库 / 价格表 / 财政位置 / 税都从主单读，主单号由参数给。
 
@@ -37,6 +38,7 @@
     python3 -m direct_ship.direct_ship ready <SO号>
     python3 -m direct_ship.direct_ship check <SO号>
     python3 -m direct_ship.direct_ship ledger --master S04209
+    python3 -m direct_ship.direct_ship count --master S04209   # 客户仓库库存快盘
 
 单号（Order Reference，导入表 `name` 列写死，不走 S 序列；ISSUES [直邮代发] C）：
     每日：LX20261211-47（前缀 + 发货日 + 当天包裹数）   月度包裹费：LX202612-PACK
@@ -55,7 +57,7 @@ import os
 import re
 import sys
 from collections import OrderedDict, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -68,6 +70,7 @@ from openpyxl import Workbook, load_workbook  # noqa: E402
 from openpyxl.styles import Font, PatternFill  # noqa: E402
 
 from common.errors import StopError  # noqa: E402
+from common.odoo_dates import berlin_date  # noqa: E402
 from common.xlsx import unique_path  # noqa: E402
 
 PACKING_CODE = "Service_Packing"
@@ -462,6 +465,12 @@ def apply_cancels(batches, cancels):
     return probs
 
 
+def stock_loc_of(od, so):
+    """主单仓库的库存库位 → (id, 名称如「XXX/Stock」)。"""
+    wh = od.execute("stock.warehouse", "read", [[_id(so["warehouse_id"])], ["lot_stock_id", "code"]])[0]
+    return _id(wh["lot_stock_id"]), wh["lot_stock_id"][1]
+
+
 def load_master(od, master):
     so = od.execute("sale.order", "search_read", [[["name", "=", master]]],
                     {"fields": ["id", "name", "state", "company_id"] + HEAD_FIELDS})
@@ -503,9 +512,7 @@ def load_master(od, master):
     probs += apply_cancels(batches, cancels)
     if probs:
         raise StopError(f"主单 {master} 的取消行有问题（[直邮代发] L）：\n  " + "\n  ".join(probs))
-    wh = od.execute("stock.warehouse", "read", [[_id(so["warehouse_id"])], ["lot_stock_id", "code"]])[0]
-    so["stock_loc"] = _id(wh["lot_stock_id"])
-    so["stock_loc_name"] = wh["lot_stock_id"][1]
+    so["stock_loc"], so["stock_loc_name"] = stock_loc_of(od, so)
     return so, batches
 
 
@@ -1975,6 +1982,142 @@ def cmd_ledger(master, out):
 
 
 # --------------------------------------------------------------------------
+# count：客户仓库库存快盘（erp-private#1）
+# --------------------------------------------------------------------------
+COUNT_HEADS = ["PZN", "品名", "账面数", "实数（填）", "差异", "备注（填）"]
+SNAP_HEADS = ["PZN", "品名", "批次", "MHD", "账面数", "已预留", "提示"]
+NEAR_MONTHS = 3            # MHD 在几个月内到期算临期（2026-12-18 按提案默认）
+
+
+def add_months(d, n):
+    y, m = divmod(d.year * 12 + d.month - 1 + n, 12)
+    last = (date(y + (m == 11), (m + 1) % 12 + 1, 1) - timedelta(days=1)).day
+    return date(y, m + 1, min(d.day, last))
+
+
+def count_rows(quants, prods, lots, today):
+    """在手 quant → (盘点行：一个产品一行, 快照行：产品 × 批次)，都按 PZN 排。
+
+    prods = {id: product.product}，lots = {id: (批次名, MHD 日期 | None)}。同批次分在几个子库位的合成一行；
+    负库存按单条 quant 判，免得被别的库位的正数盖住。"""
+    snap = OrderedDict()
+    for q in quants:
+        if abs(q["quantity"]) <= EPS:
+            continue
+        key = (_id(q["product_id"]), _id(q["lot_id"]))
+        r = snap.setdefault(key, dict(pid=key[0], qty=0.0, reserved=0.0, negative=False))
+        r["qty"] += q["quantity"]
+        r["reserved"] += q["reserved_quantity"]
+        r["negative"] |= q["quantity"] < -EPS
+    limit = add_months(today, NEAR_MONTHS)
+    for (pid, lot), r in snap.items():
+        p = prods[pid]
+        r["pzn"] = pzn8(p.get("pzn") or "") or p.get("default_code") or f"(id {pid})"
+        r["name"] = public_name(p["name"])
+        r["lot"], r["mhd"] = lots[lot] if lot else ("", None)
+        r["expired"] = bool(r["mhd"]) and r["mhd"] < today
+        r["near"] = bool(r["mhd"]) and today <= r["mhd"] <= limit
+        r["note"] = "；".join(t for on, t in ((r["negative"], "负库存"), (r["expired"], "已过期"),
+                                             (r["near"], f"{NEAR_MONTHS} 个月内到期"), (r["reserved"] > EPS, "有预留")) if on)
+    rows = sorted(snap.values(), key=lambda r: (r["pzn"], r["pid"], r["mhd"] or date.max, r["lot"]))
+    products = OrderedDict()
+    for r in rows:
+        t = products.setdefault(r["pid"], dict(pzn=r["pzn"], name=r["name"], qty=0.0))
+        t["qty"] += r["qty"]
+    return list(products.values()), rows
+
+
+def _count_sheet(title, heads, widths, header):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = title
+    ws.append(heads)
+    for c, w in zip("ABCDEFG", widths):
+        ws.column_dimensions[c].width = w
+    ws.freeze_panes = "A2"
+    ws.print_title_rows = "1:1"
+    ws.oddHeader.center.text = header
+    ws.oddFooter.center.text = "&P / &N"
+    ws.page_setup.orientation, ws.page_setup.paperSize = "landscape", 9
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    return wb, ws
+
+
+def _count_style(ws):
+    from openpyxl.styles import Alignment, Border, Side
+    line = Border(*[Side(style="thin", color="BFBFBF")] * 4)
+    for row in ws.iter_rows():
+        for c in row:
+            c.border = line
+            c.alignment = Alignment(wrap_text=True, vertical="center")
+            if c.row == 1:
+                c.font = Font(bold=True)
+
+
+def write_count(path, products, header):
+    """给仓库的盘点表：不标提示（过期 / 预留是内部的事，在快照和终端里）。"""
+    wb, ws = _count_sheet("盘点", COUNT_HEADS, (12, 52, 10, 12, 10, 30), header)
+    for i, p in enumerate(products, 2):
+        ws.append([p["pzn"], p["name"], fmt_q(p["qty"]), None, f'=IF(D{i}="","",D{i}-C{i})', None])
+    _count_style(ws)
+    for r in range(2, ws.max_row + 1):
+        ws.cell(r, 4).fill = ws.cell(r, 6).fill = USER_FILL
+    wb.save(path)
+
+
+def write_snapshot(path, rows, header):
+    wb, ws = _count_sheet("账面", SNAP_HEADS, (12, 52, 18, 10, 10, 10, 26), header)
+    for r in rows:
+        ws.append([r["pzn"], r["name"], r["lot"] or None, f"{r['mhd']:%m/%Y}" if r["mhd"] else None,
+                   fmt_q(r["qty"]), fmt_q(r["reserved"]), r["note"] or None])
+        if r["note"]:
+            for c in ws[ws.max_row]:
+                c.fill = WARN_FILL
+    _count_style(ws)
+    wb.save(path)
+
+
+def cmd_count(master, out):
+    """只要主单的仓库，不读主单的行：主单取消行有问题时也能盘。"""
+    od = connect()
+    so = od.execute("sale.order", "search_read", [[["name", "=", master]]], {"fields": ["name", "warehouse_id"]})
+    if len(so) != 1:
+        raise InputError(f"Odoo 里找不到主单 {master}（找到 {len(so)} 张）")
+    if not so[0]["warehouse_id"]:
+        raise StopError(f"主单 {master} 没有仓库")
+    loc, loc_name = stock_loc_of(od, so[0])
+    if loc == source_wh(od)[0]:
+        raise StopError(f"主单 {master} 的仓库是主仓 {loc_name}，不是客户专属仓库——先在 Odoo 把主单改成客户仓库")
+    now = datetime.now()
+    quants = od.search_read_all("stock.quant", [["location_id", "child_of", loc], ["quantity", "!=", 0]],
+                                ["product_id", "lot_id", "quantity", "reserved_quantity"])
+    pids = sorted({_id(q["product_id"]) for q in quants})
+    lot_ids = sorted({_id(q["lot_id"]) for q in quants if q["lot_id"]})
+    prods = {p["id"]: p for p in od.execute("product.product", "read", [pids, ["pzn", "default_code", "name"]])} \
+        if pids else {}
+    lots = {l["id"]: (l["name"], berlin_date(l["expiration_date"]))
+            for l in od.execute("stock.production.lot", "read", [lot_ids, ["name", "expiration_date"]])} if lot_ids else {}
+    products, rows = count_rows(quants, prods, lots, now.date())
+    if not rows:
+        return [], [f"{loc_name} 没有在手库存，不出表"]
+    wh, d = loc_name.split("/")[0], outdir_for(out)
+    files = [unique_path(os.path.join(d, f"{wh}{kind}_{now:%Y%m%d}.xlsx")) for kind in ("盘点表", "账面快照")]
+    write_count(files[0], products, f"{wh} 盘点表  账面 {now:%Y-%m-%d %H:%M}")
+    write_snapshot(files[1], rows, f"{wh} 账面快照（内部）  {now:%Y-%m-%d %H:%M}")
+    msg = [f"{loc_name}（{now:%Y-%m-%d %H:%M} 账面）：{len(products)} 个产品 / {len(rows)} 个批次行 / "
+           f"{fmt_q(sum(r['qty'] for r in rows))} 件"]
+    for key, label in (("negative", "负库存"), ("expired", "已过期"), ("near", f"{NEAR_MONTHS} 个月内到期")):
+        msg += [f"⚠ {label}：{r['pzn']} {r['name']}  批次 {r['lot'] or '（无）'}"
+                + (f"  MHD {r['mhd']:%m/%Y}" if r["mhd"] else "") + f"  {fmt_q(r['qty'])} 件" for r in rows if r[key]]
+    held = sum(r["reserved"] for r in rows)
+    if held > EPS:
+        msg.append(f"⚠ 有预留 {fmt_q(held)} 件（{len({r['pid'] for r in rows if r['reserved'] > EPS})} 个产品）："
+                   "还有没验证的出库 / 调拨；实物已经寄走的，实数会比账面少")
+    return files, msg
+
+
+# --------------------------------------------------------------------------
 def main(argv=None):
     ap = argparse.ArgumentParser(description="直邮代发：每日发货 SO / 月度包裹费差额 SO 导入表 + 只读核对与台账（只读 Odoo）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1998,7 +2141,8 @@ def main(argv=None):
     c = sub.add_parser("check", help="只读核对一张每日 / 月度 SO：已确认、出库、开票都对")
     c.add_argument("so", help="SO 号，如 S04215")
     d = sub.add_parser("ledger", help="结余台账：主单 − 每日 SO = 应剩，对仓库在手；每日 SO 与包裹费状态")
-    for p in (a, b, d, st, rp, ps):
+    ct = sub.add_parser("count", help="客户仓库库存快盘：盘点表（一个产品一行，仓库填实数）+ 按批次的账面快照（内部）")
+    for p in (a, b, d, st, rp, ps, ct):
         p.add_argument("--master", required=True, help="主单号，如 S04209")
         p.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
     args = ap.parse_args(argv)
@@ -2022,6 +2166,8 @@ def main(argv=None):
             files, lines = cmd_ready(args.so, args.out)
         elif args.cmd == "check":
             files, lines, code = cmd_check(args.so)
+        elif args.cmd == "count":
+            files, lines = cmd_count(args.master, args.out)
         else:
             files, lines, code = cmd_ledger(args.master, args.out)
     except InputError as e:
