@@ -45,7 +45,8 @@ ODOO_EXCLUDE_VENDORS = []
 #     "S00001": {"prefix": "BB", "packing": {"base": 0.00}},
 # }
 
-# 直邮订单池（direct_ship/order_pool.py）：发货表上的 PZN → 实际可发的 PZN，靠前优先；只用来判断有没有货：
+# 直邮订单池（direct_ship/order_pool.py）：发货表上的 PZN → 实际可发的 PZN，靠前优先。
+# 订单池 / presort 用来判断有没有货；direct_ship so 会一律按替代品记账（替代品要在那张主单上）：
 # DIRECT_SHIP_PZN_SUBST = {"00000000": ["11111111"]}
 
 # 直营+健康 利润条款（procure/direct_health 用；客户商业条款，只写在本机 config.py，不进 git）：

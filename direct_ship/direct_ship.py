@@ -9,6 +9,8 @@
     按**基础价**；月初 `month`：上月包裹超过阈值（整月应按低价）→ 出一张差额 SO（Packing Fee × 当月包裹数 ×
     (低价 − 基础价)，负数），没超就不出、无阶梯价的客户也不出。阈值与单价是商业条款，写在 config.py（已 gitignore）的
     DIRECT_SHIP_CUSTOMERS，按主单分客户（ISSUES [直邮代发] AA，2026-12-21 起有第二个客户）。
+  - 替代发货（erp-private#2）：发货表沿用客户下单的 PZN、实际寄的是 config.py 的 DIRECT_SHIP_PZN_SUBST 里的替代品时，
+    `so` 一律先换成替代品再定价（替代品要在这张主单上），并另存一份「<发货表名>_替换后」供核对；替代品主单余量不够照样停。
   - 实物常常先寄走、系统后补收货（ISSUES [直邮代发] D）。每日顺序：补收货进 WH（录真实批次）→ 导入调拨
     WH/Stock → 客户仓库 → `ready` 确认够了 → 确认 SO → 验证出库 → 开票 → `check`。
   - 主单只追加、不改已有行（ISSUES [直邮代发] L）：下单 = 注释行「N月N日下单」+ 正数行；确定不供 = 注释行
@@ -241,9 +243,30 @@ def candidates(code, subst):
 
 
 def subst_conf():
-    """config.py 的 DIRECT_SHIP_PZN_SUBST：发货表上的 PZN → 实际可发的 PZN。"""
+    """config.py 的 DIRECT_SHIP_PZN_SUBST：发货表上的 PZN → 实际可发的 PZN（靠前优先）。"""
     from common import localconf
     return {norm_code(k): list(v) for k, v in (localconf.get("DIRECT_SHIP_PZN_SUBST") or {}).items()}
+
+
+def swap_map(codes, subst, master_pzns):
+    """纯计算。{发货表 PZN: 实际记账 PZN}，只含要换的（erp-private#2）。
+
+    配了替代就一律换（用户 2026-12-22 定），哪怕原 PZN 主单还有余量；但替代品要在这张主单上，
+    主单没有替代品的客户不换。"""
+    out = OrderedDict()
+    for code in codes:
+        new = next((c for c in candidates(code, subst) if c in master_pzns), code)
+        if new != code:
+            out[code] = new
+    return out
+
+
+def swap_qty(qty, swaps):
+    out = OrderedDict()
+    for code, q in qty.items():
+        c = swaps.get(code, code)
+        out[c] = out.get(c, 0) + q
+    return out
 
 
 def _find_col(header, names):
@@ -263,6 +286,50 @@ def read_sheet_rows(path):
     return list(wb.worksheets[0].iter_rows(values_only=True))
 
 
+def shipment_header(rows):
+    """表头行的下标（前 10 行里同时有 PZN 列和数量列的那行），找不到 → None。"""
+    return next((i for i, r in enumerate(rows[:10])
+                 if _find_col(r, PZN_HEADS) is not None and _find_col(r, QTY_HEADS) is not None), None)
+
+
+def write_swapped(path, swaps, dest):
+    """发货表另存一份，只把第一张表 PZN 列里要换的码换掉（「PZN-」之类的前缀保留），原表不动。→ {原 PZN: 换了几行}。
+
+    按值另存（公式变成算好的数）：openpyxl 存回公式会丢缓存值，这份表再喂给别的命令就读不到数。"""
+    n = defaultdict(int)
+
+    def new_value(v):
+        new = swaps.get(pzn8(v))
+        if new is None:
+            return v
+        n[pzn8(v)] += 1
+        s = str(v).strip()
+        return re.sub(r"\d+", new, s, count=1) if isinstance(v, str) and len(re.findall(r"\d+", s)) == 1 else new
+
+    if str(path).lower().endswith(".csv"):
+        rows = [list(r) for r in read_sheet_rows(path)]
+        h = shipment_header(rows)
+        c = _find_col(rows[h], PZN_HEADS)
+        for r in rows[h + 1:]:
+            if c < len(r):
+                r[c] = new_value(r[c])
+        with open(dest, "w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows(rows)
+        return dict(n)
+    wb = load_workbook(path, data_only=True)
+    ws = wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    h = shipment_header(rows)
+    c = _find_col(rows[h], PZN_HEADS)
+    for i in range(h + 1, len(rows)):
+        if rows[i][c] is not None:
+            v = new_value(rows[i][c])
+            if v != rows[i][c]:
+                ws.cell(i + 1, c + 1).value = v
+    wb.save(dest)
+    return dict(n)
+
+
 def read_shipments(path, any_code=False):
     """→ (OrderedDict pzn → 件数, 包裹数, 行数)。表头在前 10 行里找「商品PNZ码 / PZN」那一行。
 
@@ -273,11 +340,7 @@ def read_shipments(path, any_code=False):
         rows = read_sheet_rows(path)
     except Exception as e:
         raise InputError(f"打不开发货表 {path}：{e}")
-    hdr_i = None
-    for i, r in enumerate(rows[:10]):
-        if _find_col(r, PZN_HEADS) is not None and _find_col(r, QTY_HEADS) is not None:
-            hdr_i = i
-            break
+    hdr_i = shipment_header(rows)
     if hdr_i is None:
         raise InputError(f"发货表前 10 行里找不到 PZN 列（{' / '.join(PZN_HEADS)}）和数量列"
                          f"（{' / '.join(QTY_HEADS)}）")
@@ -344,6 +407,10 @@ def update_names(master, sheets):
     if sheets:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         json.dump(cur, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1, sort_keys=True)
+    for old, news in subst_conf().items():       # 替代品没有自己的中文名就用原 PZN 的（只在内存里补，不写进对照）
+        for n in map(norm_code, news):
+            if cur.get(old) and not cur.get(n):
+                cur[n] = cur[old]
     return cur
 
 
@@ -1623,8 +1690,12 @@ def cmd_so(path, master, ship_date, out):
                         "确要重出，先在 Odoo 取消旧单")
     consumed = consumed_by_product(daily)
     _, avail = stock_available(od, mso["stock_loc"])
+    raw_qty = ship_qty
+    swaps = swap_map(raw_qty, subst_conf(), {b["pzn"] for b in batches})
+    ship_qty = swap_qty(raw_qty, swaps)
     lines, rows, stops, warns = plan_daily(ship_qty, batches, consumed, avail)
     if stops:
+        stops += [f"（发货表写的 {o}（{raw_qty[o]} 件）已按 config.py 的替代关系换成 {n} 计算）" for o, n in swaps.items()]
         raise StopError("\n  " + "\n  ".join(stops))
     ref = daily_ref(master, ship_date, parcels)
     name = daily_name(cust["prefix"], ship_date, parcels)
@@ -1644,12 +1715,19 @@ def cmd_so(path, master, ship_date, out):
     write_import(dest, head_values(mso, ref, name), lines,
                  ["PZN", "品名（主单行）", "件数", "单价", "金额", f"{mso['stock_loc_name']} 可用",
                   "主单剩余（本单后）", "提示"], rows, warn_col=7)
+    sfiles, smsg = [], []
+    if swaps:
+        base, ext = os.path.splitext(os.path.basename(path))
+        sfiles = [unique_path(os.path.join(outdir_for(out), f"{base}_替换后{ext}"))]
+        nrow = write_swapped(path, swaps, sfiles[0])
+        smsg = [f"⚠ 替代发货：发货表的 {o} 按 {n} 记，{nrow.get(o, 0)} 行 {raw_qty[o]} 件——请确认实际寄的都是 {n}"
+                for o, n in swaps.items()]
     msg = [f"单号：{name}    Customer Reference：{ref}",
            f"{len(ship_qty)} 个产品 {pieces} 件、{parcels} 个包裹；导入表 {len(lines)} 行，未税合计 {total:.2f}"
            f"（货 {goods:.2f} + 包裹费 {parcels} × {conf['base']:.2f}）",
            ("包裹费按基础价；月初跑 month：上月超过阈值就出差额 SO。" if conf["tier"] is not None
             else "该客户包裹费无阶梯价，月初不用出差额 SO。")]
-    msg += [f"⚠ {w}" for w in warns]
+    msg += smsg + [f"⚠ {w}" for w in warns]
     today = defaultdict(float)
     for l in lines:
         if l["product"] != pk["id"]:
@@ -1658,7 +1736,7 @@ def cmd_so(path, master, ship_date, out):
                               f"{name} 调入 {mso['stock_loc_name'].split('/')[0]}")
     cn = update_names(master, [path])
     rdest, rmsg = write_customer_report(master, batches, daily, dict(today), ship_date.isoformat(), out, cn)
-    return [dest] + gfiles + [rdest], msg + ["—— 库存 ——"] + gmsg + ["—— 给客户 ——"] + rmsg
+    return [dest] + sfiles + gfiles + [rdest], msg + ["—— 库存 ——"] + gmsg + ["—— 给客户 ——"] + rmsg
 
 
 # --------------------------------------------------------------------------

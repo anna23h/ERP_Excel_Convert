@@ -609,3 +609,82 @@ def test_cmd_count_empty_and_main_warehouse(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "connect", lambda: CountOdoo([], loc=8))
     with pytest.raises(D.StopError):
         D.cmd_count("S1", str(tmp_path))
+
+
+# ---- so：替代发货的 PZN（erp-private#2）----
+SUB = {"02244798": ["02144536"]}
+
+
+def test_swap_map_always_uses_substitute_but_only_if_on_master():
+    assert D.swap_map(["02244798", "11111111"], SUB, {"02244798", "02144536", "11111111"}) == {"02244798": "02144536"}
+    assert D.swap_map(["02244798"], SUB, {"02244798"}) == {}            # 这个客户主单上没有替代品：不换
+    assert D.swap_map(["02144536"], SUB, {"02144536"}) == {}            # 已经是替换后的表
+    assert D.swap_map(["00000001"], {"00000001": ["2", "3"]}, {"00000003"}) == {"00000001": "00000003"}    # 靠前的不在主单上就看下一个
+    assert D.swap_qty({"02244798": 3, "02144536": 2, "9": 1}, {"02244798": "02144536"}) == {"02144536": 5, "9": 1}
+
+
+def test_write_swapped_keeps_everything_else(tmp_path):
+    p = ship_file(tmp_path, [("s", "O1", "T1", "PZN-02244798", 2), ("s", "O2", "T2", 2244798, 1),
+                             ("s", "O3", "T3", "11111111", 1)], pre=[("每日发货表 02244798",)])
+    dest = str(tmp_path / "x.xlsx")
+    assert D.write_swapped(p, {"02244798": "02144536"}, dest) == {"02244798": 2}
+    rows = D.read_sheet_rows(dest)
+    assert rows[0][0] == "每日发货表 02244798"
+    assert [r[3] for r in rows[2:]] == ["PZN-02144536", "02144536", "11111111"]
+    assert D.read_shipments(dest) == ({"02144536": 3, "11111111": 1}, 3, 3)
+    assert D.read_shipments(p)[0] == {"02244798": 3, "11111111": 1}     # 原表没动
+    c = tmp_path / "a.csv"
+    c.write_text("店铺,订单号,快递单号,商品PNZ码,销售数量\ns,O1,0012,02244798,2\n", encoding="utf-8-sig")
+    assert D.write_swapped(str(c), {"02244798": "02144536"}, str(tmp_path / "b.csv")) == {"02244798": 1}
+    assert D.read_sheet_rows(str(tmp_path / "b.csv"))[1] == ("s", "O1", "0012", "02144536", "2")
+
+
+def so_env(monkeypatch, tmp_path, batches):
+    monkeypatch.setattr(D, "connect", lambda: None)
+    monkeypatch.setattr(D, "ROOT", str(tmp_path))
+    monkeypatch.setattr(D, "customer_conf", lambda m: dict(prefix="ZZ", packing=dict(base=1.0, tier=None, high_volume=None)))
+    monkeypatch.setattr(D, "load_master", lambda od, m: (
+        dict({k: [1, "x"] for k in D.HEAD_FIELDS}, stock_loc=158, stock_loc_name="K/Stock"), batches))
+    monkeypatch.setattr(D, "load_children", lambda od, m: ([], [], []))
+    monkeypatch.setattr(D, "stock_available", lambda od, loc: ({}, {}))
+    monkeypatch.setattr(D, "check_name_free", lambda od, n: "")
+    monkeypatch.setattr(D, "packing_product", lambda od, fp: dict(id=99, display_name="Packing", uom_id=[1, ""], taxes=[]))
+    monkeypatch.setattr(D, "gap_output", lambda *a, **k: ([], []))
+    monkeypatch.setattr(D, "subst_conf", lambda: SUB)
+
+
+def test_cmd_so_books_substitute_and_writes_replaced_sheet(tmp_path, monkeypatch):
+    so_env(monkeypatch, tmp_path, [B(1, 1, 50, 9.0, "02244798"), B(2, 2, 3, 5.0, "02144536"), B(3, 2, 9, 6.0, "02144536")])
+    p = ship_file(tmp_path, [("s", "O1", "T1", "02244798", 4), ("s", "O2", "T2", "02144536", 1)],)
+    files, msg = D.cmd_so(p, "S1", date(2026, 12, 22), str(tmp_path / "o"))
+    rows = list(D.load_workbook(files[0]).worksheets[0].iter_rows(values_only=True))
+    i = {h: k for k, h in enumerate(rows[0])}
+    got = [(r[i["order_line/product_id/.id"]], r[i["order_line/product_uom_qty"]], r[i["order_line/price_unit"]]) for r in rows[1:]]
+    assert got == [(2, 3, 5.0), (2, 2, 6.0), (99, 2, 1.0)]              # 原 PZN 还有 50 也不用；替代品自己先进先出
+    assert os.path.basename(files[1]) == "ship_替换后.xlsx"
+    assert D.read_shipments(files[1])[0] == {"02144536": 5}
+    assert any("02244798 按 02144536 记，1 行 4 件" in m for m in msg)
+
+
+def test_cmd_so_stops_when_substitute_is_short(tmp_path, monkeypatch):
+    so_env(monkeypatch, tmp_path, [B(1, 1, 50, 9.0, "02244798"), B(2, 2, 3, 5.0, "02144536")])
+    p = ship_file(tmp_path, [("s", "O1", "T1", "02244798", 4)])
+    with pytest.raises(D.StopError) as e:
+        D.cmd_so(p, "S1", date(2026, 12, 22), str(tmp_path / "o"))
+    assert "只剩 3" in str(e.value) and "02244798（4 件）已按" in str(e.value)
+    assert not (tmp_path / "o").exists()                                # 停下就什么都不出
+
+
+def test_cmd_so_without_substitute_writes_no_extra_sheet(tmp_path, monkeypatch):
+    so_env(monkeypatch, tmp_path, [B(1, 1, 50, 9.0, "02244798")])       # 主单上没有替代品的客户
+    p = ship_file(tmp_path, [("s", "O1", "T1", "02244798", 4)])
+    files, msg = D.cmd_so(p, "S1", date(2026, 12, 22), str(tmp_path / "o"))
+    assert not any("替换后" in f for f in files) and not any("替代" in m for m in msg)
+
+
+def test_substitute_borrows_chinese_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "names_path", lambda m: str(tmp_path / "n.json"))
+    monkeypatch.setattr(D, "subst_conf", lambda: SUB)
+    (tmp_path / "n.json").write_text('{"02244798": "优思弗"}', encoding="utf-8")
+    assert D.update_names("S1", [])["02144536"] == "优思弗"
+    assert "02144536" not in (tmp_path / "n.json").read_text(encoding="utf-8")
