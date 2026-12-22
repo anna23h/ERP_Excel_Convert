@@ -32,7 +32,13 @@ nav .g{flex:1}
 #storg{align-self:center;font-weight:700;color:#fff;padding:6px 12px;border-radius:6px;font-size:15px;margin-right:8px}
 #storg.warn{background:var(--warn)}#storg.bad{background:var(--bad)}
 #pvst{align-self:center;font-weight:700;color:#fff;background:#6b7684;padding:6px 14px;border-radius:6px;font-size:16px;max-width:52vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#pvst.ok{background:var(--ok)}#pvst.bad{background:var(--bad)}
+#pvst.ok{background:var(--ok)}#pvst.bad{background:var(--bad)}#pvst.warn{background:var(--warn)}
+#recbtns{align-self:center;display:flex;gap:8px;margin-left:10px}
+#recbtns .btn{padding:6px 14px;font-size:16px;font-weight:700}
+#recbtns .go{background:var(--ok);border-color:var(--ok);color:#fff}
+#recbtns .pa{background:#fff;border-color:var(--warn);color:var(--warn)}
+#recbtns .st{background:#fff;border-color:var(--bad);color:var(--bad)}
+.rootrow{display:flex;gap:8px;align-items:flex-end}.rootrow label{flex:1}.rootrow .btn{padding:7px 14px;font-size:16px;flex:none}
 
 .page{flex:1;display:none;min-height:0}.page.on{display:flex}
 .box{background:#fff;border-radius:10px;border:1px solid var(--line)}
@@ -141,6 +147,7 @@ label.filebtn{display:inline-block}
 #zoom .cam{cursor:zoom-out}
 #zoom p{padding:12px 2px;display:flex;justify-content:space-between;gap:20px}
 #ask{z-index:60}
+#askstop>div{background:#fff;border-radius:10px;width:520px;padding:28px}#askstop h2{font-size:25px;margin-bottom:10px}#askstop p{font-size:18px;color:var(--mut);line-height:1.6;margin-bottom:24px}#askstop .r{display:flex;justify-content:flex-end;gap:10px}
 #ask>div{background:#fff;border-radius:10px;width:500px;padding:28px}
 #ask h2{font-size:25px;margin-bottom:10px}#ask p{font-size:18px;color:var(--mut);line-height:1.6;margin-bottom:24px}
 #ask .r{display:flex;justify-content:flex-end;gap:10px}
@@ -156,6 +163,7 @@ label.filebtn{display:inline-block}
   <span class="g"></span>
   <span id="storg" hidden></span>
   <span id="pvst" hidden></span>
+  <span id="recbtns"></span>
 </nav>
 
 <!-- 扫码 -->
@@ -215,9 +223,10 @@ label.filebtn{display:inline-block}
       <label class="f">摄像头<select id="s-cam"></select></label>
       <label class="f">分辨率和帧率<select id="s-mode"></select></label>
       <label class="f">打包台编号<input type="text" id="s-desk" maxlength="16"></label>
-      <label class="f">录像保存在<input type="text" id="s-root"></label>
+      <div class="rootrow"><label class="f">录像保存在<input type="text" id="s-root"></label><button class="btn" id="openroot" type="button">打开文件夹</button></div>
       <label class="c"><input type="checkbox" id="s-prev">显示小预览</label>
       <label class="c"><input type="checkbox" id="s-box">显示取景框</label>
+      <label class="c"><input type="checkbox" id="s-rec">打开程序就开始录像（不勾 = 等人点「开始录像」）</label>
       <label class="c" id="s-auto-l"><input type="checkbox" id="s-auto">开机自动启动</label>
       <span style="flex:1"></span>
       <div id="smsg" class="g2"></div>
@@ -245,6 +254,11 @@ label.filebtn{display:inline-block}
 <div class="modal" id="zoom">
   <div><div class="cam off" id="zcam"><img alt=""><div class="fbox"><i></i></div><span class="msg">没有画面</span></div>
   <p><span>检查：箱子在黄框里，面单单号看得清</span><span>点任意处或按 Esc 关闭，扫码会自动收起</span></p></div>
+</div>
+
+<div class="modal" id="askstop" role="dialog" aria-modal="true">
+  <div><h2>停止录像（收工）？</h2><p>正在录的这一段会保存好。停止后扫码照样记清单，但没有视频；明天开工点「开始录像」。<br>只是短时离开请点「暂停录像」。</p>
+  <div class="r"><button class="btn" id="stopno" type="button">取消</button><button class="btn" id="stopyes" type="button" style="background:var(--bad);border-color:var(--bad);color:#fff;font-weight:700">停止录像</button></div></div>
 </div>
 
 <div class="modal" id="ask" role="dialog" aria-modal="true">
@@ -285,10 +299,18 @@ label.filebtn{display:inline-block}
     if (e.key === "Escape") q("#zoom").classList.remove("on");
   }, true);
   const _handleScan = window.handleScan;
+  const notRecording = () => pvInfo.state === "paused" || pvInfo.state === "stopped" || pvRec === false || pvRec === null;
   window.handleScan = raw => {
     q("#zoom").classList.remove("on");
     if (pageNow !== "scan") page("scan");
     _handleScan(raw);
+    // [打包录像] E：没在录像时扫到运单 → 清单照记，但红屏 + 报警（重复 / 拒绝等本来就红的不改）
+    const code = norm(raw), cls = document.body.className;
+    if (code !== "PAUSE" && chanOf(code) && notRecording() && (cls === "state-ok" || cls === "state-warn")) {
+      const why = pvInfo.state === "paused" ? "录像已暂停" : pvInfo.state === "stopped" ? "还没开始录像" : "录像中断了";
+      _setState("bad", "没在录像", "", `${why}：清单已记下，但<b>这单没有视频</b>。先点右上角「${pvInfo.state === "paused" ? "继续录像" : "开始录像"}」`, code);
+      render(); beepBad();
+    }
     setTimeout(loadRecent, 400);
   };
   // 扫码脚本里写的是「点下方「载入扫码清单」」：窗口里按钮在「设置」
@@ -327,9 +349,11 @@ label.filebtn{display:inline-block}
 
   // —— 正在录这一单（规则同 pvKind：同台上一次扫的号、没扫结束码、30 分钟内）——
   function renderNow() {
-    const L = pvLast, live = L && L.code !== "PAUSE" && !L.endAt && Date.now() - L.at <= PV_CLOSED_MAX_MS;
+    const held = pvInfo.state === "paused" || pvInfo.state === "stopped";
+    const L = pvLast, live = !held && L && L.code !== "PAUSE" && !L.endAt && Date.now() - L.at <= PV_CLOSED_MAX_MS;
     const down = pvRec === false || pvRec === null;
-    q("#nl").textContent = down ? "录像已中断" : live ? "正在录这一单" : L ? "等待扫下一单" : "等待扫第一单";
+    q("#nl").textContent = pvInfo.state === "paused" ? "录像已暂停" : pvInfo.state === "stopped" ? "没在录像（点右上角「开始录像」）"
+      : down ? "录像已中断" : live ? "正在录这一单" : L ? "等待扫下一单" : "等待扫第一单";
     q("#nn").textContent = live ? L.code : "—";
     q("#nt").textContent = live ? mmss((Date.now() - L.at) / 1000) : "";
   }
@@ -489,7 +513,7 @@ label.filebtn{display:inline-block}
       "<option value=''>（没找到摄像头：检查 USB 线）</option>";
     q("#s-cam").value = v.camera || list[0] || "";
     q("#s-desk").value = v.desk_id || ""; q("#s-root").value = v.video_root || "";
-    q("#s-prev").checked = !!v.preview; q("#s-box").checked = !!v.frame_box;
+    q("#s-prev").checked = !!v.preview; q("#s-box").checked = !!v.frame_box; q("#s-rec").checked = !!v.record_on_start;
     q("#s-auto-l").hidden = d.autostart == null; q("#s-auto").checked = !!d.autostart;
     fbEdit = v.frame_box ? Object.assign({}, v.frame_box) : null;
     drawBox(fbEdit);
@@ -512,7 +536,8 @@ label.filebtn{display:inline-block}
   q("#save").addEventListener("click", async () => {
     const [size, fps, fmt] = (q("#s-mode").value || "||").split("|");
     const body = { camera: q("#s-cam").value, desk_id: q("#s-desk").value, video_root: q("#s-root").value,
-                   preview: q("#s-prev").checked, frame_box: q("#s-box").checked ? fbEdit : null };
+                   preview: q("#s-prev").checked, frame_box: q("#s-box").checked ? fbEdit : null,
+                   record_on_start: q("#s-rec").checked };
     if (size) Object.assign(body, { video_size: size, framerate: +fps, input_format: fmt || null });
     if (!q("#s-auto-l").hidden) body.autostart = q("#s-auto").checked;
     q("#save").disabled = true; q("#smsg").textContent = "保存中…";
@@ -544,6 +569,46 @@ label.filebtn{display:inline-block}
     });
     box.addEventListener("pointerup", () => { drag = null; });
   })();
+
+  // —— 打开录像文件夹（不受锁定影响）——
+  q("#openroot").addEventListener("click", async () => {
+    try {
+      const d = await (await fetch("/api/open_folder", { method: "POST" })).json();
+      q("#smsg").textContent = d.ok ? "已在资源管理器打开 " + d.path : (d.error || "打不开");
+    } catch (e) { q("#smsg").textContent = "录像服务没有响应"; }
+  });
+
+  // —— 顶栏 开始 / 暂停 / 继续 / 停止录像（[打包录像] E）——
+  function renderRecBtns() {
+    const s = pvInfo.state, b = q("#recbtns");
+    const want = s === "recording" ? "rec" : s === "paused" ? "pau" : s === "stopped" ? "stp" : "";
+    if (b.dataset.s === want) return;
+    const was = b.dataset.s;
+    b.dataset.s = want;
+    if (want === "rec" && (was === "pau" || was === "stp") && q("#big").textContent === "没在录像")   // 红屏是录像前扫的，开录后收起
+      _setState("idle", "开始录像了", "", "可以扫码了。刚才没录像时扫的那几单没有视频", "");
+    b.innerHTML = want === "rec" ? '<button class="btn pa" data-a="pause">⏸ 暂停录像</button><button class="btn st" data-a="stop">■ 停止录像</button>'
+      : want === "pau" ? '<button class="btn go" data-a="start">▶ 继续录像</button><button class="btn st" data-a="stop">■ 停止录像</button>'
+      : want === "stp" ? '<button class="btn go" data-a="start">▶ 开始录像</button>' : "";
+  }
+  async function recAction(a) {
+    qa("#recbtns button").forEach(x => x.disabled = true);
+    try { await fetch("/api/record", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: a }) }); } catch (e) {}
+    await pvHealth();
+    qa("#recbtns button").forEach(x => x.disabled = false);   // 状态没变（例如服务没响应）时按钮也要能再点
+    if (a === "start") setTimeout(pvHealth, 4000);          // 摄像头打开、第一段写出来要几秒
+  }
+  q("#recbtns").addEventListener("click", e => {
+    const b = e.target.closest("button"); if (!b) return;
+    b.blur();
+    if (b.dataset.a === "stop") { q("#askstop").classList.add("on"); q("#stopno").focus(); return; }
+    recAction(b.dataset.a);
+  });
+  q("#stopno").addEventListener("click", () => q("#askstop").classList.remove("on"));
+  q("#stopyes").addEventListener("click", () => { q("#askstop").classList.remove("on"); recAction("stop"); });
+  const _pvRender = window.pvRender;
+  window.pvRender = () => { _pvRender(); renderRecBtns(); renderNow(); };
+  setInterval(() => pvHealth(), 3000);                     // 顶栏状态 3 秒刷新（扫码脚本自己 10 秒一次）
 
   // —— 关窗口：先确认（窗口程序调 pvAskClose），确认后正常收尾最后一段录像再退出 ——
   window.pvAskClose = () => { q("#ask").classList.add("on"); q("#no2").focus(); };

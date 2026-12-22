@@ -3,6 +3,7 @@
 画面冻结（ffmpeg 还活着、分段却 freeze_s 秒不变大：取帧卡住 / 摄像头掉线）→ 杀掉重启（[打包录像] C ③）。
 ffmpeg 退出时按 logs/ffmpeg.log 最后一次的输出认常见故障（找不到摄像头 / 分辨率不支持 / 被占用），告警里给中文说明。
 磁盘腾不出空间时 janitor 调 block() 暂停录像，空间回来 unblock() 再录。
+手动控制（[打包录像] E）：hold("paused" / "stopped") 收尾 ffmpeg 后不再重开，resume() 再开；不算中断、不告警。
 窗口程序（[打包录像] D）：同一个 ffmpeg 多出一路低帧率 JPEG（preview_path）给小预览，摄像头只能被一个程序占用；
 停止 / 换设置时给 ffmpeg 发 q 让它正常收尾（最后一段 mkv 写完整），10 秒不退再强杀。
 
@@ -273,6 +274,7 @@ class Recorder:
         self.last_error = None
         self.last_alert = None       # (epoch, 文字)：给扫码页 / 查询页顶栏
         self.blocked = None          # 非 None = 暂停录像的原因（磁盘腾不出空间）
+        self.hold_state = None       # 手动：None = 录 / "paused" 暂停（短时休息）/ "stopped" 停止（收工、或打开程序还没点开始）
         self.started_at = None       # 当前这次 ffmpeg 启动时刻（给窗口显示）
         self._stop = threading.Event()
         self._restart = threading.Event()   # 换设置：收尾当前 ffmpeg 后马上按新 cfg 重开，不算中断
@@ -288,6 +290,25 @@ class Recorder:
         self.blocked = reason
         quit_ffmpeg(self.proc)
 
+    def hold(self, state):
+        """手动暂停 / 停止：正常收尾当前 ffmpeg，之后不重开，直到 resume()。"""
+        changed = self.hold_state != state
+        self.hold_state = state
+        if changed:
+            self.log({"paused": "手动暂停录像", "stopped": "手动停止录像"}.get(state, state))
+        quit_ffmpeg(self.proc)
+
+    def resume(self):
+        if self.hold_state is not None:
+            self.hold_state = None
+            self.last_error = None
+            self.log("手动开始录像")
+
+    @property
+    def state(self):
+        """给顶栏：recording / paused / stopped（磁盘满暂停仍是 recording + blocked，按故障报）。"""
+        return self.hold_state or "recording"
+
     def unblock(self):
         if self.blocked is not None:
             self.blocked = None
@@ -302,7 +323,7 @@ class Recorder:
                 return proc.wait(step), False
             except subprocess.TimeoutExpired:
                 pass
-            if self.blocked is None and watch.feed(time.time(), newest_segment_sig(self.cfg)):
+            if self.blocked is None and self.hold_state is None and watch.feed(time.time(), newest_segment_sig(self.cfg)):
                 proc.kill()
                 return proc.wait(), True
 
@@ -310,6 +331,9 @@ class Recorder:
         self.encoder = self.encoder or probe_encoder(self.cfg, self.log)
         errlog = os.path.join(self.cfg["logs_dir"], "ffmpeg.log")
         while not self._stop.is_set():
+            if self.hold_state is not None:
+                self._stop.wait(0.3)
+                continue
             if self.blocked is not None:
                 self.last_error = self.blocked
                 self._stop.wait(10)
@@ -324,7 +348,7 @@ class Recorder:
                 _kill_with_parent(self.proc)
                 self.started_at = started
                 code, frozen = self._wait(self.proc, started)
-            if self._stop.is_set() or self.blocked is not None:
+            if self._stop.is_set() or self.blocked is not None or self.hold_state is not None:
                 continue
             if self._restart.is_set():
                 self._restart.clear()

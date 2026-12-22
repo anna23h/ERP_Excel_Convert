@@ -188,7 +188,7 @@ def run(overrides=None):
     if os.name == "nt" and settings.FROZEN:          # 只有安装版的 exe 路径是固定的，源码里不显示这个勾
         hooks["autostart"] = (autostart_get, autostart_set)
     try:
-        svc = server.Service(cfg, log=log, **hooks)
+        svc = server.Service(cfg, log=log, hold=None if cfg.get("record_on_start") else "stopped", **hooks)
     except server.PortBusy:
         log("已经开着一个：把它调到前面")
         if not show_existing(cfg, log):

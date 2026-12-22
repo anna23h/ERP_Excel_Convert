@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -73,6 +74,7 @@ def health(cfg, rec=None, now=None, jan=None):
            "restarts": rec.restarts if rec else None,
            "last_error": rec.last_error if rec else None,
            "blocked": rec.blocked if rec else None,
+           "state": rec.state if rec else None,          # recording / paused / stopped（手动，[打包录像] E）
            "alert": alert,
            "preview": bool(cfg.get("preview")) and page is not None and page <= PREVIEW_MAX_AGE_S}
     out.update(jan.info() if jan else {"disk": None, "disk_free_gib": None, "disk_free_pct": None})
@@ -318,6 +320,25 @@ def make_handler(app):
                     return self._send(200, apply_settings(app, self._json_body()))
                 except ValueError as e:
                     return self._send(400, {"error": str(e)})
+            if p == "/api/record":                   # 顶栏 开始 / 暂停 / 继续 / 停止（[打包录像] E）
+                rec = app.get("recorder")
+                act = self._json_body().get("action")
+                if rec is None or act not in ("start", "pause", "stop"):
+                    return self._send(400, {"error": "没有录像程序" if rec is None else "action 只能是 start / pause / stop"})
+                if act == "start":
+                    rec.resume()
+                else:     # 收尾 ffmpeg 要几秒，放后台；页面看 /api/health.state
+                    threading.Thread(target=rec.hold, args=("paused" if act == "pause" else "stopped",),
+                                     name="recorder-hold", daemon=True).start()
+                    rec.hold_state = "paused" if act == "pause" else "stopped"
+                st.log_access("-", "record_" + act, self.client_address[0], time.time())
+                return self._send(200, {"ok": True, "state": rec.state})
+            if p == "/api/open_folder":              # 设置页「打开文件夹」：本机资源管理器打开录像目录（服务只绑 127.0.0.1）
+                try:
+                    open_folder(cfg["video_root"])
+                except OSError as e:
+                    return self._send(500, {"error": f"打不开：{e}"})
+                return self._send(200, {"ok": True, "path": cfg["video_root"]})
             if p == "/api/show":                     # 第二次双击图标：把已开的窗口调到前面
                 hook = app.get("on_show")
                 if hook:
@@ -336,6 +357,15 @@ def make_handler(app):
             self._send(404, {"error": "not found"})
 
     return H
+
+
+def open_folder(path):
+    os.makedirs(path, exist_ok=True)
+    if os.name == "nt":
+        os.startfile(path)  # noqa: S606 — 本机资源管理器
+    else:
+        import subprocess
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
 
 
 def settings_view(app):
@@ -387,6 +417,8 @@ def clean_settings(d):
         out["video_root"] = root
     if "preview" in d:
         out["preview"] = bool(d["preview"])
+    if "record_on_start" in d:
+        out["record_on_start"] = bool(d["record_on_start"])
     if "frame_box" in d:
         b = d["frame_box"]
         if b is not None:
@@ -477,7 +509,8 @@ def janitor_loop(app):
 class Service:
     """录像 + 清理 + 截取 + HTTP 服务。构造时先占端口：端口被占 = 已有一个在运行，抛 PortBusy，不会两个进程抢摄像头。"""
 
-    def __init__(self, cfg, with_recorder=True, log=print, source=None, **hooks):
+    def __init__(self, cfg, with_recorder=True, log=print, source=None, hold=None, **hooks):
+        """hold="stopped"：录像程序先不开摄像头，等 /api/record start（窗口程序默认这样，[打包录像] E）。"""
         settings.ensure_dirs(cfg)
         try:
             self.httpd = ExclusiveServer((cfg["host"], cfg["port"]), None)
@@ -490,6 +523,7 @@ class Service:
         app["h264"] = H264Jobs(cfg)
         if with_recorder:
             app["recorder"] = recorder.Recorder(cfg, log, source)
+            app["recorder"].hold_state = hold
         app["janitor"] = janitor.Janitor(cfg, app["store"], app.get("recorder"), log)
         self.app = app
         self.httpd.RequestHandlerClass = make_handler(app)

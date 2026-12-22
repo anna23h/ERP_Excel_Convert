@@ -35,6 +35,7 @@
   #pvst { font-weight: 700; padding: .1em .5em; border-radius: 6px; }
   #pvst.ok  { background: rgba(26,127,55,.85); }
   #pvst.bad { background: var(--bad); }
+  #pvst.warn { background: var(--warn); }
 
   /* 主状态区：满屏大字 */
   #stage {
@@ -577,6 +578,8 @@ function pvRender() {
   if (pvInfo.disk === "full") q += ` · ⚠ 磁盘满（剩 ${pvInfo.disk_free_gib} GiB），录像已暂停`;
   else if (pvInfo.disk === "warn" || pvInfo.disk === "low") q += ` · ⚠ 磁盘剩 ${pvInfo.disk_free_gib} GiB`;
   if (pvInfo.alert) q += " · ⚠ " + pvInfo.alert;
+  if (pvInfo.state === "paused") { el.className = "warn"; el.textContent = "⏸ 录像已暂停" + q; return; }   // 手动暂停 / 停止（[打包录像] E）不是故障
+  if (pvInfo.state === "stopped") { el.className = ""; el.textContent = "○ 未在录像" + q; return; }
   if (pvRec === true && (pvInfo.alert || pvInfo.disk === "warn" || pvInfo.disk === "low")) { el.className = "bad"; el.textContent = "● 录像正常" + q; }
   else if (pvRec === true) { el.className = "ok"; el.textContent = "● 录像正常" + q; }
   else if (pvRec === false) { el.className = "bad"; el.textContent = "● 录像中断" + q; }
@@ -586,7 +589,8 @@ function pvRender() {
 async function pvHealth() {
   let now;
   try { pvInfo = await (await fetch("/api/health", { cache: "no-store" })).json(); now = !!pvInfo.recording; } catch(e) { now = null; pvInfo = {}; }
-  if (pvRec !== undefined && pvRec === true && now !== true) {     // 正常 → 中断：红屏 + 报警一次，顶栏常驻红标
+  const held = pvInfo.state === "paused" || pvInfo.state === "stopped";   // 手动暂停 / 停止不报「录像中断」
+  if (pvRec !== undefined && pvRec === true && now !== true && !held) {     // 正常 → 中断：红屏 + 报警一次，顶栏常驻红标
     setState("bad", "录像中断", "", now === null ? "录像服务没有响应（程序没开 / 已退出）"
       : pvInfo.blocked ? "磁盘满了，录像已暂停（删掉最旧的录像后仍不够）"
       : "摄像头没有在录（USB 松了 / 被别的程序占用 / 画面卡住正在重启）",

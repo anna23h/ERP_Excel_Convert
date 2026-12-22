@@ -715,3 +715,82 @@ def test_recorder_restart_is_not_an_interruption(tmp_path):
         R.build_cmd = real
         R.quit_ffmpeg(rec.proc, 2)
     assert starts == ["DESK1", "DESK9"] and alerts == [] and rec.restarts == 0
+
+
+# —— [打包录像] E：手动开始 / 暂停 / 停止 ——
+def test_recorder_hold_and_resume_without_alerts(tmp_path):
+    """先停着不开摄像头；开始 → 起 ffmpeg；暂停 → 收尾、不重开、不告警；继续 → 再起。"""
+    cfg = cfg_for(tmp_path, restart_delay_s=0, preview=False)
+    rec = R.Recorder(cfg, log=lambda m: None)
+    rec.encoder = "libx264"
+    rec.hold_state = "stopped"
+    starts, alerts = [], []
+    rec.alert = alerts.append
+    real = R.build_cmd
+    R.build_cmd = lambda *a, **k: (starts.append(1), [sys.executable, "-c", "import sys; sys.stdin.read(1)"])[1]
+    try:
+        rec.start()
+        time.sleep(1)
+        assert starts == [] and rec.state == "stopped"
+        rec.resume()
+        for _ in range(50):
+            if rec.proc is not None and rec.proc.poll() is None:
+                break
+            time.sleep(0.1)
+        assert starts == [1] and rec.state == "recording"
+        rec.hold("paused")
+        time.sleep(1)
+        assert rec.proc.poll() is not None and starts == [1] and rec.state == "paused"
+        rec.resume()
+        for _ in range(50):
+            if len(starts) == 2:
+                break
+            time.sleep(0.1)
+        assert len(starts) == 2 and alerts == [] and rec.restarts == 0
+    finally:
+        R.build_cmd = real
+        rec.stop()
+
+
+def test_api_record_controls_and_health_state(live):
+    app, base = live
+    class HoldRec(FakeRecorder):
+        state = property(lambda s: s.hold_state or "recording")
+
+        def hold(self, st):
+            self.held.append(st)
+
+        def resume(self):
+            self.hold_state = None
+    rec = HoldRec()
+    rec.hold_state, rec.held = "stopped", []
+    app["recorder"] = rec
+    with pytest.raises(urllib.error.HTTPError):
+        _req(base + "/api/record", {"action": "explode"})
+    assert json.loads(_req(base + "/api/record", {"action": "start"})[2])["ok"] is True and rec.hold_state is None
+    _req(base + "/api/record", {"action": "pause"})
+    assert rec.hold_state == "paused"
+    _req(base + "/api/record", {"action": "stop"})
+    time.sleep(0.2)
+    assert rec.hold_state == "stopped" and rec.held == ["paused", "stopped"]
+    acts = [r["action"] for r in app["store"].q("SELECT action FROM access_log")]
+    assert acts == ["record_start", "record_pause", "record_stop"]
+
+
+def test_health_reports_manual_state(tmp_path):
+    cfg = cfg_for(tmp_path)
+    rec = R.Recorder(cfg, log=lambda m: None)
+    rec.hold_state = "paused"
+    h = SV.health(cfg, rec)
+    assert h["state"] == "paused" and h["recording"] is False
+
+
+def test_record_on_start_setting_and_scan_page_does_not_alarm_on_pause(live):
+    app, base = live
+    assert app["cfg"]["record_on_start"] is False                     # 默认：打开程序先不录
+    _req(base + "/api/settings", {"record_on_start": True})
+    assert json.loads(_req(base + "/api/settings")[2])["values"]["record_on_start"] is True
+    scan = open(app["cfg"]["scan_html"], encoding="utf-8").read()
+    assert "!held" in scan and "录像已暂停" in scan                     # 手动暂停 / 停止不报「录像中断」
+    page = _req(base + "/app")[2].decode("utf-8")
+    assert "没在录像" in page and 'id="openroot"' in page and 'id="recbtns"' in page

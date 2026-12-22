@@ -46,7 +46,8 @@ def settings_path():
 
 
 # 「设置」页能改的键（其余键只在 config.py 里改）
-UI_KEYS = ("camera", "video_size", "framerate", "input_format", "desk_id", "video_root", "preview", "frame_box")
+UI_KEYS = ("camera", "video_size", "framerate", "input_format", "desk_id", "video_root", "preview", "frame_box",
+           "record_on_start")
 
 
 def load_ui():
@@ -134,6 +135,7 @@ DEFAULTS = {
     "preview_fps": 8,                         # 2 张/秒在窗口里明显卡顿（12-22 仓库实测）；8 张/秒比 2 张多占约 1% CPU
     "preview_width": 1280,                    # 预览图最宽（放大看面单要够清楚）；原画更小不放大
     "frame_box": None,                        # 取景框 {x, y, w, h}（占画面的比例 0–1）；只画在屏幕上，不进视频
+    "record_on_start": False,                 # 窗口程序打开就开始录像（[打包录像] E：默认不，等人点「开始录像」）；命令行 serve 照旧一开就录
 }
 
 
