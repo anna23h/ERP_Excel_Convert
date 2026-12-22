@@ -539,7 +539,7 @@ def test_build_cmd_preview_second_output(tmp_path):
     cfg = cfg_for(tmp_path, desk_id="DESK3")
     cmd = R.build_cmd(cfg, "hevc_amf")
     graph = cmd[cmd.index("-filter_complex") + 1]
-    assert graph.startswith("[0:v]drawtext=") and "split=2[rec][pv]" in graph and "[pv]fps=2,scale='min(1280,iw)':-2[pvo]" in graph
+    assert graph.startswith("[0:v]drawtext=") and "split=2[rec][pv]" in graph and "[pv]fps=8,scale='min(1280,iw)':-2[pvo]" in graph
     assert "-nostdin" not in cmd                                     # stop() 要从 stdin 发 q
     i = cmd.index("[rec]")
     assert cmd[i:].index("-segment_time") < cmd[i:].index("[pvo]")   # 先录像输出，再预览输出
@@ -654,6 +654,8 @@ def test_preview_endpoint_only_serves_fresh_image(live):
         f.write(b"\xff\xd8jpeg")
     code, h, body = _req(base + "/api/preview.jpg")
     assert code == 200 and h["Content-Type"] == "image/jpeg" and body == b"\xff\xd8jpeg"
+    assert _req(base + "/api/preview.jpg?after=" + h["X-Mtime"])[0] == 204     # 手上已是这张 → 不重传
+    assert _req(base + "/api/preview.jpg?after=1")[0] == 200
     old = time.time() - 30
     os.utime(cfg["preview_path"], (old, old))
     with pytest.raises(urllib.error.HTTPError):

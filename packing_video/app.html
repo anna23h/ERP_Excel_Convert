@@ -351,8 +351,9 @@ label.filebtn{display:inline-block}
   }
   setInterval(() => { if (pageNow === "scan") loadRecent(); }, 5000);
 
-  // —— 预览：录像那一路 ffmpeg 每秒几张，超过 5 秒没更新 = 没有画面（不留旧画面）——
-  let purl = null, pbusy = false;
+  // —— 预览：录像那一路 ffmpeg 每秒 8 张；每 0.1 秒问一次有没有新图（after = 手上那张的 mtime，没新图回 204）。
+  //    超过 5 秒没更新 = 没有画面（不留旧画面）——
+  let purl = null, pbusy = false, pmt = "";
   const cams = () => [q("#cam"), q("#zcam"), q("#setcam")];
   function camOff(text) { cams().forEach(c => { c.classList.add("off"); c.querySelector(".msg").textContent = text; }); }
   async function pollPreview() {
@@ -361,16 +362,18 @@ label.filebtn{display:inline-block}
     if (!ui.preview) { camOff("小预览已关闭（「设置」里可以打开）"); return; }
     pbusy = true;
     try {
-      const r = await fetch("/api/preview.jpg?t=" + Date.now(), { cache: "no-store" });
+      const r = await fetch("/api/preview.jpg?after=" + pmt, { cache: "no-store" });
       if (!r.ok) throw new Error();
+      if (r.status === 204) { pbusy = false; return; }
+      pmt = r.headers.get("X-Mtime") || "";
       const u = URL.createObjectURL(await r.blob());
       cams().forEach(c => { c.querySelector("img").src = u; c.classList.remove("off"); });
       if (purl) URL.revokeObjectURL(purl);
       purl = u;
-    } catch (e) { camOff("没有画面"); }
+    } catch (e) { camOff("没有画面"); pmt = ""; }
     pbusy = false;
   }
-  setInterval(pollPreview, 500);
+  setInterval(pollPreview, 100);
   q("#cam").addEventListener("click", () => { q("#zoom").classList.add("on"); q("#cam").blur(); pollPreview(); });
   q("#zoom").addEventListener("click", () => q("#zoom").classList.remove("on"));
 

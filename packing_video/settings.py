@@ -131,7 +131,7 @@ DEFAULTS = {
     "ffmpeg": None,                           # 不填 = 程序旁的 ffmpeg.exe，没有就用 PATH 里的
     # —— 窗口程序（[打包录像] D）——
     "preview": True,                          # 录像的 ffmpeg 多出一路低帧率 JPEG 给窗口里的小预览
-    "preview_fps": 2,
+    "preview_fps": 8,                         # 2 张/秒在窗口里明显卡顿（12-22 仓库实测）；8 张/秒比 2 张多占约 1% CPU
     "preview_width": 1280,                    # 预览图最宽（放大看面单要够清楚）；原画更小不放大
     "frame_box": None,                        # 取景框 {x, y, w, h}（占画面的比例 0–1）；只画在屏幕上，不进视频
 }

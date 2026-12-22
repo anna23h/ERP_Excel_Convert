@@ -176,11 +176,16 @@ def make_handler(app):
             if p == "/app":
                 return self._send(200, render_app(cfg), "text/html; charset=utf-8")
             if p == "/api/preview.jpg":
+                # 窗口约每 0.1 秒问一次，带上已有那张的 mtime（after）：没换新图回 204，有新图马上给 → 不卡、也不白传
                 age = preview_age(cfg)
                 if not cfg.get("preview") or age is None or age > PREVIEW_MAX_AGE_S:
                     return self._send(404, {"error": "没有画面"})
                 try:
-                    return self._file(cfg["preview_path"], "image/jpeg")
+                    mt = str(os.stat(cfg["preview_path"]).st_mtime_ns)
+                    if (qs.get("after") or [""])[0] == mt:
+                        return self._send(204, b"", extra={"X-Mtime": mt})
+                    with open(cfg["preview_path"], "rb") as f:
+                        return self._send(200, f.read(), "image/jpeg", extra={"X-Mtime": mt})
                 except OSError:
                     return self._send(404, {"error": "没有画面"})
             if p == "/api/settings":
