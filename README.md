@@ -114,7 +114,7 @@ C 端口径（`--ref-contains VO,GW`）算出来 **45 个**——口径混用会
 ## 数据与合规
 
 - `raw_data/` 存真实订单数据，**含个人信息（收件人姓名/电话/地址），已在 .gitignore 中排除，绝不提交、绝不放进 Obsidian vault（iCloud 同步）**。
-- 测试/参考数据放 `test-data/`、产出放 `output/`，均已 gitignore，两台 Mac 间走 Syncthing 同步，不走 git。
+- 测试/参考数据放 `test-data/`、产出放 `output/`，均已 gitignore，不走 git；机器之间没有自动同步，要用时手工搬。
 - **任何位置的表格文件（`*.xlsx` / `*.ods` / `*.csv`）一律不提交**，这是 .gitignore 里的 PII 兜底规则，没有例外目录。
 
 ## 输入文件类型（来自 raw_data）
