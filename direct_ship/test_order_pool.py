@@ -32,7 +32,9 @@ def sheet(path, rows, heads=("订单日期", "订单号", "快递单号", "商�
 @pytest.fixture
 def pool(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "ROOT", str(tmp_path))
+    monkeypatch.setattr(P.D, "ROOT", str(tmp_path))                 # 没给 -o 的产出也别写进真的 output/
     monkeypatch.setattr(P, "subst_conf", lambda: {})
+    monkeypatch.setattr(P.S, "product_names", lambda codes: ({A: "Alpha 1mg"}, []))      # 不连 Odoo
     return tmp_path
 
 
@@ -186,8 +188,8 @@ def test_confirm_sheet_round_trips_through_cancel(pool):
     m = {A: 1}
     P.allocate(o, m, {}, {A: 1})
     f = str(pool / "c.xlsx")
-    P.write_confirm(f, o, P.restock_rows(o, m))
-    P.write_plan(str(pool / "p.xlsx"), o, P.restock_rows(o, m), P.date(2026, 1, 3))
+    P.W.write_open_orders(f, o)
+    P.W.write_plan(str(pool / "p.xlsx"), o, P.restock_rows(o, m), P.date(2026, 1, 3))
     wb = load_workbook(f)
     assert P.MOVE not in str([[c.value for c in r] for ws in wb for r in ws])   # 内部状态不给客户看
     ws = wb["全部未发订单"]
@@ -244,13 +246,82 @@ def test_ship_reads_scan_export_csv(pool):
     assert (dict(qty), parcels, n) == ({"01234567": 1}, 1, 1)
 
 
-def test_plan_also_writes_scanlist_of_shippable_orders(pool, monkeypatch):
+def test_plan_scanlist_and_pick_face_cover_all_open_orders(pool, monkeypatch):
     P.main(["import", sheet(pool / "a.xlsx", [("2026-01-01 08:00:00", "O1", "PTYY00000000010", A, "x", 1, ""),
                                                ("2026-01-01 09:00:00", "O2", "PTYY00000000020", B_, "x", 1, ""),
                                                ("2026-01-01 10:00:00", "O3", "PTYY00000000030", C, "x", 1, "")]),
             "--customer", "X"])
     monkeypatch.setattr(P, "odoo_state", lambda m, codes: ({A: 5, B_: 5}, {A: 5}, {B_: 5}, set(), []))
     files, _ = P.cmd_plan("X", "S1", str(pool / "out"))
-    rows = D.read_sheet_rows(files[2])
-    assert os.path.basename(files[2]).startswith("直邮扫码清单_X_")
-    assert [(r[1], r[6]) for r in rows[1:]] == [("PTYY00000000010", P.READY), ("PTYY00000000020", P.MOVE)]   # 缺货的 O3 不进
+    scan = next(f for f in files if "扫码清单" in f)
+    rows = D.read_sheet_rows(scan)
+    assert [os.path.basename(f).split("_")[0] for f in files[:4]] == ["直邮分单", "直邮补订确认", "直邮未发订单", "直邮问题清单"]
+    assert "状态" not in rows[0]
+    assert [r[1] for r in rows[1:]] == ["PTYY00000000010", "PTYY00000000020", "PTYY00000000030"]     # 缺货的 O3 也进
+    assert files[-1].endswith("X3单 拣货表+面单.xlsx")
+    wb = load_workbook(files[-1])
+    assert sorted(r[1] for r in wb["拣货表"].iter_rows(min_row=2, values_only=True)) == [A, B_, C]
+    assert {r[1] for r in wb["面单"].iter_rows(min_row=2, values_only=True)} == {r[1] for r in rows[1:]}
+
+
+# —— 重复订单 / 寄出反馈 / 问题清单（erp-private#11）——
+def held(evs):
+    return [(h["order"], h["code"], h["track"]) for h in P.held_rows(P.replay(evs)[0])]
+
+
+def test_repeat_same_code_or_changed_code_is_held_until_answered():
+    evs = [ev("import", R("O1", track="T1"), R("O2", track="T2"), src="1.1表"), ev("ship", R("O1", track="T1"), R("O2", track="T2"), day="2026-01-02"),
+           ev("import", R("O1", track="T8"), R("O2", B_, track="T9"), src="1.3表")]
+    assert held(evs) == [("O1", A, "T8"), ("O2", B_, "T9")] and opened(evs) == {}
+    no = evs + [ev("cancel", dict(order="O1"), dict(order="O2"))]
+    assert held(no) == [] and opened(no) == {} and P.replay(no)[2] == []         # 不寄：只关掉重复的，不报「取消但寄出」
+    yes = evs + [ev("resend", dict(order="O1", code=A, track="T8", qty=1, add=True), dict(order="O2", code=B_, track="T9", qty=1, add=False))]
+    assert held(yes) == [] and opened(yes) == {("O1", A): 1, ("O2", B_): 1}
+    assert {l["track"] for l in P.open_lines(P.replay(yes)[0])} == {"T8", "T9"}
+    done = yes + [ev("ship", R("O1", track="T8"), R("O2", B_, track="T9"), day="2026-01-04")]
+    assert opened(done) == {} and held(done) == [] and P.replay(done)[2] == []   # 再寄核销后不报重复寄
+    again = no + [ev("import", R("O1", track="T20"), src="1.5表")]
+    assert held(again) == [("O1", A, "T20")]                                     # 关掉以后又来一次，还要再问
+
+
+def test_normal_reimport_partial_and_split_shipments_are_not_repeats():
+    a = ev("import", R("O1", track="T1"), R("O2", qty=2, track="T2"), R("O3", track="T3"), R("O3", B_, track="T3"), src="a")
+    s = ev("ship", R("O1", track="T1"), R("O2", track="T2"), R("O3", track="T3"), day="2026-01-02")
+    evs = [a, s, ev("import", R("O1", track="T1"), R("O2", qty=2, track="T7"), src="b")]
+    assert held(evs) == [] and opened(evs) == {("O2", A): 1, ("O3", B_): 1}      # 累计表重导 / 剩余件换新运单 / 一单多品没寄完
+    assert held([ev("import", R("O1", track="T1"), src="a"), ev("import", R("O1", track="T5"), src="b"),
+                 ev("ship", R("O1", track="T5"), day="2026-01-02")]) == []       # 没寄之前换过运单号
+
+
+def test_old_sheet_without_row_number_is_still_recognised(pool):
+    p = sheet(pool / "a.xlsx", [("2026-01-01 08:00:00", "O1", "T1", A, "x", 1, "")])
+    rows = [{k: v for k, v in r.items() if k != "row"} for r in P.read_orders(p)]
+    evs = []
+    assert P.add_event(P.pool_dir("X"), evs, "import", rows, "a") and not P.add_event(P.pool_dir("X"), evs, "import", P.read_orders(p), "a")
+
+
+def test_cli_repeat_flow_and_feedback(pool, capsys, monkeypatch):
+    head = "2026-01-01 08:00:00"
+    a = sheet(pool / "1.1发货表.xlsx", [(head, "O1", "PTYY00000000010", A, "甲", 1, "某某"), (head, "O2", "PTYY00000000020", B_, "乙", 2, "某某")])
+    P.main(["import", a, "--customer", "X"])
+    f = _csv(pool / "s.csv", [["店铺", "订单号", "快递单号", "商品PNZ码", "销售数量"], ["X", "O1", "PTYY00000000010", A, "1"]])
+    out = str(pool / "out")
+    assert P.main(["ship", f, "--date", "2026-01-02", "--customer", "X", "-o", out]) == 0
+    fb = load_workbook(os.path.join(out, "直邮寄出反馈_X_20260102.xlsx")).active
+    assert list(fb.values) == [("订单号", "运单号", "产品名", "PZN", "数量"), ("O1", "PTYY00000000010", "甲", A, 1)]
+    b = sheet(pool / "1.3发货表.xlsx", [(head, "O1", "PTYY00000000090", C, "甲二", 1, "某某")])
+    capsys.readouterr()
+    P.main(["import", b, "--customer", "X"])
+    assert "以前寄过" in capsys.readouterr().out
+    monkeypatch.setattr(P, "odoo_state", lambda m, codes: ({A: 5, B_: 5, C: 5}, {A: 5, B_: 5, C: 5}, {}, set(), []))
+    files, msg = P.cmd_plan("X", "S1", out)
+    kinds = [os.path.basename(x).split("_")[0] for x in files]
+    assert kinds[:4] == ["直邮分单", "直邮重复订单确认", "直邮未发订单", "直邮问题清单"]          # 不用补订就不出补订确认
+    rep = list(load_workbook(files[1]).active.values)
+    assert rep[1] == ("O1", "甲二", 1, "1.1", "PTYY00000000010", A, "已寄出", "1.3", "PTYY00000000090", C, None)
+    iss = load_workbook(files[3])
+    assert iss.sheetnames == ["重复订单"] and [r[2] for r in iss.active.iter_rows(min_row=2, values_only=True)] == [2, 2]
+    assert "O1" not in str(list(load_workbook(files[-1])["面单"].values))
+    assert P.main(["resend", "--orders", "O2", "--customer", "X"]) == 2
+    assert P.main(["resend", "--orders", "O1", "--customer", "X"]) == 0
+    assert opened(P.load_events(P.pool_dir("X"))) == {("O2", B_): 2, ("O1", C): 1}

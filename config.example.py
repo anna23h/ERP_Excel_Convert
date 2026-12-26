@@ -40,8 +40,9 @@ ODOO_EXCLUDE_VENDORS = []
 # 商业条款，只写在本机 config.py，不进 git；ISSUES [直邮代发] AA）。
 # 每日 SO 按 base 收；有阶梯的客户当月包裹数 > tier → 整月应 × high_volume，月初 month 出差额 SO 补回；
 # 不写 tier / high_volume = 无阶梯价。主单不在表里 so / month 就停（不会套用别的客户的前缀）。
+# pool（选填）= 这个客户的订单池文件夹名，入库表分货时用来判断哪些已下单待发（direct_ship/receipt_split.py）。
 # DIRECT_SHIP_CUSTOMERS = {
-#     "S00000": {"prefix": "AA", "packing": {"base": 0.00, "tier": 0, "high_volume": 0.00}},
+#     "S00000": {"prefix": "AA", "pool": "CustomerA", "packing": {"base": 0.00, "tier": 0, "high_volume": 0.00}},
 #     "S00001": {"prefix": "BB", "packing": {"base": 0.00}},
 # }
 

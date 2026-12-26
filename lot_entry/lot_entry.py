@@ -4,7 +4,8 @@
 一个入口两用，按文件内容自动判断：
   1. 喂 Odoo `stock.picking` 导出（含行 ID / move ID / 应收量）→ 生成 `Lot_Entry_*.xlsx`
      （按入库单分组、每产品一行标题 + 2 行空录入行，操作员只填 批次 / MHD / 数量）。
-  2. 喂填好的录入表 → 生成 `Lot_Import_*.xlsx`（直接导回 Odoo）+ `Lot_Check_*.xlsx`（核对清单）。
+  2. 喂填好的录入表 → 生成 `Lot_Import_*.xlsx`（直接导回 Odoo）+ `Lot_Check_*.xlsx`（核对清单）；
+     录入表带客户分货的（`direct_ship/receipt_split.py` 出），另出一份 `客户到货_*.xlsx`（erp-private#10）。
 产出写 `output/YYYYMMDD/`。
 
 导入格式（2026-10-11 实测导入成功）的要点，改之前先读 ISSUES 的 Q/R 两条：
@@ -18,6 +19,7 @@
 版式（R2）：单内按品名排序；入库单按供应商分组、换供应商另起一页（R10）；第 1 个批次与产品同行，多批次同列往下续写；Σ / Status 只在屏幕上、不进打印区域。
 """
 import calendar
+import json
 import os
 import re
 import sys
@@ -32,6 +34,8 @@ from openpyxl.worksheet.pagebreak import Break
 
 META_SHEET = "_meta"
 META_KIND = "lot_entry_v1"
+SPLIT_SHEET = "_split"      # 只有带客户分货的录入表才有（direct_ship/receipt_split.py 出，erp-private#10）
+CUST_SHEET = "客户到货"
 ENTRY_ROWS = 2  # 每产品预留的空录入行（用户 2026-10-11 定）
 
 # Odoo 导出列：技术名（勾了导入兼容）与英文标签两种都认。
@@ -286,6 +290,7 @@ C_PRINT_LAST = C_QTY  # 打印区域到 Menge 为止；Σ / Status 只在屏幕�
 # 隐藏技术列（只在产品行上有值）。H 列留空作隔离。
 TECH = ["_type", "move_id", "line_ids", "picking_id", "product", "uom", "loc_from", "loc_to", "code"]
 C_TECH0 = 9  # I 起
+C_SPLIT = C_TECH0 + len(TECH)  # R：分货（带客户分货的表才有），排在隐藏列之后，原来的列一格不动
 ROW_H = 26   # 打印出来要能手写
 
 THIN = Side(style="thin", color="999999")
@@ -365,7 +370,9 @@ def _entry_cells(ws, r, dv_qty):
     dv_qty.add(ws.cell(r, C_QTY))
 
 
-def build_entry(pickings, path):
+def build_entry(pickings, path, split=None):
+    """split（可选，erp-private#10）：dict(moves={move_id: {客户: 件数}}, rows=[客户到货页的行，见 customer_rows])。
+    给了就多一列「分货」和一页「客户到货」；不给时和以前完全一样。"""
     wb = Workbook()
     ws = wb.active
     ws.title = "Erfassung"
@@ -444,6 +451,12 @@ def build_entry(pickings, path):
             for j, v in enumerate(tech):
                 ws.cell(prod_row, C_TECH0 + j, v)
             status_rows.append(prod_row)
+            if split:
+                c = ws.cell(prod_row, C_SPLIT, " / ".join("%s %s" % kv for kv in split["moves"].get(mid, {}).items()) or None)
+                c.font = Font(bold=True, size=13)
+                c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                for k in range(ENTRY_ROWS):
+                    ws.cell(prod_row + k, C_SPLIT).border = BOX
     assert r == end, (r, end)
     ws.cell(end, C_TECH0, "END")
     for pr in status_rows:
@@ -462,6 +475,12 @@ def build_entry(pickings, path):
     ws.protection.formatRows = False
     ws.protection.autoFilter = False
     ws.print_area = "A1:%s%d" % (ws_col(C_PRINT_LAST), end - 1)
+    if split:                          # 分货要打印出来；中间的隐藏列不会印
+        c = ws.cell(1, C_SPLIT, "分货")
+        c.font, c.border = Font(bold=True), BOX
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        ws.column_dimensions[ws_col(C_SPLIT)].width = 12
+        ws.print_area = "A1:%s%d" % (ws_col(C_SPLIT), end - 1)
     ws.page_setup.orientation = "portrait"
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
@@ -472,6 +491,12 @@ def build_entry(pickings, path):
     meta["A1"], meta["B1"] = "kind", META_KIND
     meta["A2"], meta["B2"] = "created", datetime.now().strftime("%Y-%m-%d %H:%M")
     meta.sheet_state = "hidden"
+    if split:
+        write_customers(wb.create_sheet(CUST_SHEET, 1), customer_rows(split["rows"], read_entry(ws), filled=False))
+        hid = wb.create_sheet(SPLIT_SHEET)
+        for row in split["rows"]:
+            hid.append([json.dumps(row, ensure_ascii=False)])
+        hid.sheet_state = "hidden"
     wb.save(path)
     return sum(len(p["moves"]) for p in pickings.values())
 
@@ -485,15 +510,15 @@ def read_entry(ws):
     行类型看隐藏列 `_type`：产品行 P 本身就是第 1 个录入行；续行与操作员插的行该列为空，
     归到上方最近的产品块。
     """
-    blocks, cur = [], None
+    blocks, cur, ref = [], None, ""
     for r in range(2, ws.max_row + 1):
         t = ws.cell(r, C_TECH0).value
         if t == "H" or t == "END":
-            cur = None
+            cur, ref = None, str(ws.cell(r, 1).value or "").split(" · ")[0]
             continue
         if t == "P":
             tech = {TECH[j]: ws.cell(r, C_TECH0 + j).value for j in range(1, len(TECH))}
-            cur = dict(tech, row=r,
+            cur = dict(tech, row=r, ref=ref, split=ws.cell(r, C_SPLIT).value,
                        name=ws.cell(r, C_NAME).value, soll=num(ws.cell(r, C_SOLL).value) or 0,
                        entries=[])
             blocks.append(cur)
@@ -654,6 +679,141 @@ def _write_check(check, path):
 
 
 # --------------------------------------------------------------------------
+# 客户到货（erp-private#10）
+# --------------------------------------------------------------------------
+CUST_HEADS = ["客户", "产品名", "PZN", "客户预定", "本批应收", "本批实到", "分给客户", "还差", "到货情况", "效期", "剩余月数", "入库单"]
+CUST_WIDTHS = (9, 52, 15, 13, 13, 13, 13, 9, 20, 24, 13, 34)
+SPLIT_RE = re.compile(r"^\s*(\S*[^\s\d])\s*(\d+)\s*$")
+UNFILLED = "待核对"
+
+
+def parse_split(text):
+    """「L 4 / B 2」→ [("L", 4), ("B", 2)]；读不懂 → None。"""
+    out = []
+    for part in str(text or "").split("/"):
+        if part.strip():
+            m = SPLIT_RE.match(part)
+            if not m:
+                return None
+            out.append((m[1].upper(), int(m[2])))
+    return out
+
+
+def filled_lots(b):
+    """产品块 → [(效期 date / 原文 / None, 件数)]；看不出实到几件（没填，或多个批次有的没写数量）→ None。"""
+    es = b["entries"]
+    if not es or (len(es) > 1 and any(num(q) is None for _, _, _, q in es)):
+        return None
+    out = []
+    for _, _, mhd, qty in es:
+        d, err = parse_mhd(mhd)
+        out.append((str(mhd) if err else d, b["soll"] if num(qty) is None else num(qty)))
+    return out
+
+
+def customer_rows(rows, blocks, filled=True, today=None):
+    """→ 「客户到货」页的行。rows: [dict(cust, pzn, name, want, wh 用主仓现货几件, moves 这批里该产品的全部 move_id)]。
+
+    「分给客户」按表上的「分货」列算（手工改过就按改过的）；一行有几个效期时，按填写顺序先给排在前面的客户。
+    filled=False：刚出表、还没清点，实到和效期留空。
+    """
+    today = today or date.today()
+    by = {b["move_id"]: b for b in blocks}
+    given = {}                                                   # (客户, move_id) → [(效期, 件数)]，None = 还不知道
+    for mid, b in by.items():
+        lots = filled_lots(b) if filled else None
+        pool = [list(x) for x in lots] if lots is not None else None
+        for cust, q in parse_split(b.get("split")) or []:
+            if pool is None:
+                given[(cust, mid)] = (None, q)
+                continue
+            got = []
+            for lot in pool:
+                t = min(q, lot[1])
+                if t > 0:
+                    got.append((lot[0], t))
+                    lot[1] -= t
+                    q -= t
+            given[(cust, mid)] = (got, 0)
+    out = []
+    for r in rows:
+        bs = [by[m] for m in r["moves"] if m in by]
+        soll = sum(b["soll"] for b in bs)
+        lots = [filled_lots(b) for b in bs] if filled else []
+        unknown = filled and any(x is None for x in lots)
+        real = sum(q for x in lots if x for _, q in x) if filled and bs else None
+        mine = [given[(r["cust"], b["move_id"])] for b in bs if (r["cust"], b["move_id"]) in given]
+        exp = OrderedDict()
+        for got, _ in mine:
+            for d, q in got or []:
+                exp[d] = exp.get(d, 0) + q
+        plan = sum(q for got, q in mine if got is None)          # 没填的先按计划数
+        gets = plan if not filled else sum(exp.values())
+        left = max(r["want"] - r["wh"] - gets, 0)
+        pending = filled and any(got is None for got, _ in mine)
+        wh = "（主仓现货 %s）" % clean_num(r["wh"]) if r["wh"] else ""
+        if pending:
+            state = UNFILLED
+        elif r["wh"] and not gets:
+            state = "用主仓现货" if not left else "部分到" + wh
+        elif bs and not mine:
+            state = "没分到"
+        elif not bs or (filled and not gets):
+            state = "未到"
+        elif not filled:
+            state = None
+        else:
+            state = ("部分到" if left else "到齐") + wh
+        dates = sorted(d for d in exp if isinstance(d, date))
+        odd = [d for d in exp if not isinstance(d, date)]
+        parts = [("%d-%02d" % (d.year, d.month), exp[d]) for d in dates] + [(d or "没写效期", exp[d]) for d in odd]
+        text = "、".join(t if len(parts) == 1 else "%s（%s 件）" % (t, clean_num(q)) for t, q in parts)
+        out.append([r["cust"], r["name"], r["pzn"], clean_num(r["want"]), clean_num(soll) if bs else None,
+                    clean_num(real) if bs and real is not None and not unknown else None, clean_num(gets), clean_num(left),
+                    state, text or None,
+                    (dates[0].year - today.year) * 12 + dates[0].month - today.month if dates else None,
+                    "、".join(OrderedDict.fromkeys(b["ref"] for b in bs)) or None])
+    return out
+
+
+def write_customers(ws, rows):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if root not in sys.path:                                     # 直接跑本文件时仓库根不在 sys.path 上
+        sys.path.insert(0, root)
+    from common import xlsx as X
+    ws.title = CUST_SHEET
+    ws.append(CUST_HEADS)
+    for r in rows:
+        ws.append(r)
+    X.style_sheet(ws, len(CUST_HEADS), left_cols={"产品名", "PZN", "效期", "入库单"}, small_cols={"产品名"},
+                  widths=dict(zip(CUST_HEADS, CUST_WIDTHS)))
+    for row in ws.iter_rows(min_row=2):
+        if str(row[8].value or "").startswith(("部分到", "未到", "没分到", UNFILLED)):
+            row[8].fill = X.PRINT_HL
+    ws.auto_filter.ref = ws.dimensions
+    ws.freeze_panes = "C2"
+    X.apply_print(ws, landscape=True, fit_width=True, narrow=True)
+
+
+def build_customers(wb, blocks, path):
+    """填好的录入表（带分货的）→ 给客户对接人的「客户到货」单独一份。→ 要提醒的话 [str]。"""
+    rows = [json.loads(r[0]) for r in wb[SPLIT_SHEET].iter_rows(values_only=True) if r[0]]
+    warns = ["  NOTE  row %d: 分货 %r not understood - write e.g. L 4 / B 2" % (b["row"], b["split"])
+             for b in blocks if parse_split(b["split"]) is None]
+    known = {(r["cust"], m) for r in rows for m in r["moves"]}
+    warns += ["  NOTE  row %d: %s is not on the 客户到货 page for this product" % (b["row"], c)
+              for b in blocks for c, _ in parse_split(b["split"]) or [] if (c, b["move_id"]) not in known]
+    out = Workbook()
+    done = customer_rows(rows, blocks)
+    write_customers(out.active, done)
+    out.save(path)
+    n = sum(1 for r in done if r[8] == UNFILLED)
+    if n:
+        warns.append("  NOTE  客户到货: %d products have no lot / quantity filled in (待核对) - did they arrive?" % n)
+    return warns
+
+
+# --------------------------------------------------------------------------
 # 入口
 # --------------------------------------------------------------------------
 def out_dir():
@@ -693,7 +853,12 @@ def run(path, dest=None):
         chk = os.path.join(dest, "Lot_Check_%s.xlsx" % stamp)
         n, check = build_import(blocks, imp, chk)
         files = ([imp] if n else []) + [chk]
-        return "import", files, import_summary(n, len(blocks), check)
+        text = import_summary(n, len(blocks), check)
+        if SPLIT_SHEET in wb.sheetnames:
+            cust = os.path.join(dest, "%s_%s.xlsx" % (CUST_SHEET, stamp))
+            text = "\n".join([text] + build_customers(wb, blocks, cust) + ["Customer arrivals: " + os.path.basename(cust)])
+            files.append(cust)
+        return "import", files, text
     pickings = read_export(wb.active)
     entry = os.path.join(dest, "Lot_Entry_%s.xlsx" % stamp)
     n = build_entry(pickings, entry)

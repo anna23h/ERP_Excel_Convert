@@ -4,16 +4,22 @@
 每张单从「客户发来」到「寄出 / 取消」都留在池里；没寄出的自动进下一次分单，不用人记。
 
     import  客户的发货表（周末的也要导）→ 进池。键 = 订单号 + 商品码，重复导入不重复算。
-    ship    仓库的实际发货表（带订单号；xlsx，或扫码页导出的「直邮实际发货_….csv」）→ 核销。
-    cancel  客户回填的补订确认表（「还要发吗」写了「取消」的行），或 --orders 直接给订单号。
-    plan    未发订单按下单时间排队，分四份 + 还要补订多少；另出一张给客户填的确认表，和一份扫码清单（可直接发 + 待调拨）。只读 Odoo。
-    scanlist 不连 Odoo、不进池：把客户的发货表直接转成扫码清单（没有主单 / 订单池的客户用，比如 SF 运单那家）。
+    ship    仓库的实际发货表（带订单号；xlsx，或扫码页导出的「直邮实际发货_….csv」）→ 核销，并出给客户的当天寄出反馈。
+    cancel  客户回填的未发订单表（「还要发吗」写了「取消」的行），或 --orders 直接给订单号。
+    resend  重复订单里客户确认要再寄的，按订单号放回待发清单。
+    plan    未发订单按下单时间排队分四种状态 + 还要补订多少；给客户的补订确认 / 未发订单 / 重复订单确认、内部问题清单（有才出），
+            和含全部待发订单的 扫码清单 + 拣货表+面单（能不能发由打包员拣货时定）。只读 Odoo。
+    scanlist 不进池：把客户的发货表直接转成 扫码清单 + 拣货表+面单（没有主单 / 订单池的客户用，比如 SF 运单那家）。
+            只查 Odoo 的产品名，连不上就用客户表里的名字。
+    运单标签 PDF 按面单重排：direct_ship/label_sort.py。
     status  不连 Odoo，看每张发货表还剩几单没发。
 
 口径：
   - 主单余量 = 主单下单 − 取消 − 已发；库存 = 客户仓库 + WH 可用。当天已寄、每日 SO 还没导进 Odoo 的也先扣掉
     （按发货日认每日 SO，所以 ship 的 --date 要和每日 SO 的发货日一致）。
   - 四种状态：可直接发（客户仓库够）/ 待调拨（加上 WH 够）/ 已订等货（主单够、没货）/ 需补订（主单不够或没有）。
+  - 重复订单：订单号已经寄过，客户又用新运单号（或换了 PZN）发来 → 先不进待发清单。客户说要再寄就 resend，
+    不寄就 cancel --orders（只关掉重复的那次，不影响已寄出的）。（erp-private#11）
   - 一单多品：齐了才发，没齐之前不占库存。
   - 替代 PZN（config.py 的 DIRECT_SHIP_PZN_SUBST）只用来判断有没有货；实际发哪个以仓库为准。
 
@@ -37,21 +43,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from openpyxl import Workbook, load_workbook  # noqa: E402
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # noqa: E402
+from openpyxl import load_workbook  # noqa: E402
 
 from common.xlsx import unique_path  # noqa: E402
 from direct_ship import direct_ship as D  # noqa: E402
+from direct_ship import pick_sheet as S  # noqa: E402
+from direct_ship import pool_reports as W  # noqa: E402
+from direct_ship.pool_reports import CANCEL_HEAD, MOVE, ORDER, READY, STATES, WAIT  # noqa: E402
 
 EPS = D.EPS
 norm_code, candidates, subst_conf = D.norm_code, D.candidates, D.subst_conf      # presort 也用，放在 direct_ship
 DATE_HEADS = ("订单日期", "下单时间", "发送面单时间")
-CANCEL_HEAD = "还要发吗"
-READY, MOVE, WAIT, ORDER = "可直接发", "待调拨", "已订等货", "需补订"
-STATES = (READY, MOVE, WAIT, ORDER)
-#: 给客户看的状态：调拨是内部动作，不体现
-CLIENT_STATE = {READY: "备货够，待发", MOVE: "备货够，待发", WAIT: "已订，等货", ORDER: "需补订"}
-FILLS = {READY: "E2EFDA", MOVE: "FFF2CC", WAIT: "FCE4D6", ORDER: "F8CBAD"}
 
 
 # --------------------------------------------------------------------------
@@ -107,7 +109,7 @@ def read_orders(path):
             bad.append(f"第 {k} 行：订单号「{order}」商品码「{_text(get(c_pzn))}」数量「{_text(get(c_qty))}」")
             continue
         out.append(dict(order=order, code=code, qty=int(round(q)), track=_text(get(c_trk)),
-                        time=norm_time(get(c_time)), name=html.unescape(_text(get(c_name)))))
+                        time=norm_time(get(c_time)), name=html.unescape(_text(get(c_name))), row=k))
     if bad:
         raise D.StopError(f"{os.path.basename(path)} 有看不懂的行，没有写入：\n  " + "\n  ".join(bad))
     if not out:
@@ -165,7 +167,8 @@ def load_events(folder):
 
 def add_event(folder, events, kind, rows, source, day=None):
     """写一个事件；内容和以前某次完全一样就不写，返回 False。"""
-    digest = hashlib.sha256(json.dumps([kind, day, rows], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12]
+    key = [{k: v for k, v in r.items() if k != "row"} for r in rows]     # 行号是后加的，不算内容，免得旧表重导被当成新表
+    digest = hashlib.sha256(json.dumps([kind, day, key], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12]
     if any(e["id"] == digest for e in events):
         return False
     at = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -189,7 +192,7 @@ def shipped_rows(events):
         rows = OrderedDict()
         for r in e["rows"]:
             k = (e["date"], r["order"], r["code"])
-            rows.setdefault(k, dict(r, qty=0, date=e["date"]))["qty"] += r["qty"]
+            rows.setdefault(k, dict(r, qty=0, date=e["date"], source=e.get("source", "")))["qty"] += r["qty"]
         for k, r in rows.items():
             out.setdefault(k, r)
     return list(out.values())
@@ -220,10 +223,11 @@ def replay(events, subst=None):
     """→ (lines {(order, code): dict}, 池外寄出 [row], 提示 [str])。
 
     先收全部发货表、再核销、最后取消，所以漏导的表以后补导也能对上，和导入先后无关。
+    重复订单（见 _mark_repeats）记在 line 的 held 里；line["hold"] = 整行就是重复来的，不进待发。
     """
     subst = subst or {}
     lines, warns, outside = OrderedDict(), [], []
-    for e in (e for e in events if e["kind"] == "import"):
+    for n, e in ((n, e) for n, e in enumerate(events) if e["kind"] == "import"):
         inside = defaultdict(int)
         rows = OrderedDict()
         for r in e["rows"]:                      # 同一张表里同单同品占多行 → 合并
@@ -232,9 +236,11 @@ def replay(events, subst=None):
         for key, r in rows.items():
             old = lines.get(key)
             if old is None:
-                lines[key] = dict(r, qty=inside[key], sheet=e["source"], sent=0, cancelled=False, ships=[], again=[])
+                lines[key] = dict(r, qty=inside[key], sheet=e["source"], sent=0, cancelled=False, ships=[], again=[],
+                                  seq=n, first_track=r["track"], shipped=[], later=[], held=[], hold=False)
                 continue
             old["again"].append(e["source"])
+            old["later"].append(dict(r, qty=inside[key], sheet=e["source"], seq=n))
             if old["qty"] != inside[key]:
                 warns.append(f"订单 {key[0]} {key[1]}：{old['sheet']} 是 {old['qty']} 件，{e['source']} 是 {inside[key]} 件，按先来的算")
             if r["track"] and r["track"] != old["track"]:
@@ -242,6 +248,15 @@ def replay(events, subst=None):
     by_order = defaultdict(list)
     for key, l in lines.items():
         by_order[key[0]].append(l)
+    released = set()
+    for r in (r for e in events if e["kind"] == "resend" for r in e["rows"]):
+        l = lines.get((r["order"], r["code"]))
+        if l is None or (r["order"], r["code"], r["track"]) in released:
+            continue
+        released.add((r["order"], r["code"], r["track"]))
+        if r["add"]:                             # 同单同品再寄一次：要寄的件数加上去，用新运单号
+            l["qty"] += r["qty"]
+            l["track"] = r["track"] or l["track"]
     for r in shipped_rows(events):
         l = lines.get((r["order"], r["code"])) or next(
             (x for x in by_order.get(r["order"], [])
@@ -253,11 +268,20 @@ def replay(events, subst=None):
             continue
         l["sent"] += r["qty"]
         l["ships"].append(r["date"])
-    for e in (e for e in events if e["kind"] == "cancel"):
+        l["shipped"].append(r)
+    for ls in by_order.values():
+        _mark_repeats(ls, released)
+    for n, e in ((n, e) for n, e in enumerate(events) if e["kind"] == "cancel"):
         for r in e["rows"]:
-            if r["order"] not in by_order:
+            ls = by_order.get(r["order"])
+            if not ls:
                 warns.append(f"取消的订单 {r['order']} 不在池里")
-            for l in by_order.get(r["order"], []):
+                continue
+            hit = [l for l in ls if any(h["seq"] < n for h in l["held"])]
+            for l in hit:                        # 重复的那次不寄了：只关掉它，已寄出的照旧
+                l["held"] = [h for h in l["held"] if h["seq"] > n]
+                l["cancelled"] = l["hold"] and not l["held"]
+            for l in ([] if hit else ls):
                 l["cancelled"] = True
     for (order, code), l in lines.items():
         if l["sent"] > l["qty"]:
@@ -267,9 +291,48 @@ def replay(events, subst=None):
     return lines, outside, warns
 
 
+def _mark_repeats(ls, released):
+    """同一订单的行里找重复来的，就地写 held / hold。
+
+    同单同品：已经寄够，又用没寄过的新运单号发来。换了 PZN：这行一件没寄，而同订单号在别的表里的另一品已经寄了。
+    没有运单号可比时，同单同品不当重复（多半是累计表重导），换了 PZN 的仍当重复。
+    """
+    sent_rows = [r for l in ls for r in l["shipped"]]
+    if not sent_rows:
+        return
+    tracks = {r["track"] for r in sent_rows if r["track"]}
+    for l in ls:
+        if l["sent"]:
+            if l["sent"] >= l["qty"]:
+                seen = set()
+                for h in l["later"]:
+                    k = (l["order"], l["code"], h["track"])
+                    if h["track"] and h["track"] not in tracks and h["track"] not in seen and k not in released:
+                        seen.add(h["track"])
+                        l["held"].append(dict(h, add=True, ships=l["shipped"], first=l))
+            continue
+        first = next((x for x in ls if x["sent"] and x["sheet"] != l["sheet"]), None)
+        k = (l["order"], l["code"], l["track"])
+        if first and l["track"] not in tracks and k not in released:
+            l["hold"] = True
+            l["held"].append(dict({x: l.get(x) for x in ("order", "code", "track", "time", "name", "sheet", "seq", "row")},
+                                  qty=l["qty"], add=False, ships=first["shipped"], first=first))
+
+
+def held_rows(lines):
+    """还没有答复的重复订单 → [dict]，按订单号排。"""
+    out = []
+    for l in lines.values():
+        for h in l["held"]:
+            f = h["first"]
+            out.append(dict(h, first_sheet=f["sheet"], first_code=f["code"], first_track=f["first_track"]))
+    return sorted(out, key=lambda h: (h["order"], h["seq"]))
+
+
 def open_lines(lines):
     """还没寄完也没取消的 → [dict]，qty 是剩余件数，按下单时间排；没有时间的排最后。"""
-    out = [dict(l, qty=l["qty"] - l["sent"]) for l in lines.values() if not l["cancelled"] and l["qty"] > l["sent"]]
+    out = [dict(l, qty=l["qty"] - l["sent"]) for l in lines.values()
+           if not l["cancelled"] and not l["hold"] and l["qty"] > l["sent"]]
     return sorted(out, key=lambda l: (l["time"] or "9999", l["order"], l["code"]))
 
 
@@ -389,78 +452,6 @@ def odoo_state(master_no, codes):
 
 
 # --------------------------------------------------------------------------
-# 出表
-# --------------------------------------------------------------------------
-_LINE = Border(*[Side(style="thin", color="BFBFBF")] * 4)
-_HEAD = PatternFill("solid", fgColor="D9E1F2")
-_FILL_IN = PatternFill("solid", fgColor="FFF2CC")
-
-
-def _sheet(wb, title, heads, rows, widths, first=False):
-    ws = wb.active if first else wb.create_sheet()
-    ws.title = title
-    ws.append(heads)
-    for r in rows:
-        ws.append(r)
-    for row in ws.iter_rows():
-        for c in row:
-            c.border = _LINE
-            if c.row == 1:
-                c.font, c.fill = Font(bold=True), _HEAD
-                c.alignment = Alignment(wrap_text=True, vertical="center")
-            elif isinstance(c.value, str):
-                c.number_format = "@"            # 订单号 / PZN 不许变数字
-    for i, w in enumerate(widths):
-        ws.column_dimensions[ws.cell(1, i + 1).column_letter].width = w
-    ws.freeze_panes = "A2"
-    if rows:
-        ws.auto_filter.ref = ws.dimensions
-    return ws
-
-
-def _days(l, today):
-    return (today - date.fromisoformat(l["time"][:10])).days if l["time"] else None
-
-
-def write_plan(path, opened, restock, today):
-    wb = Workbook()
-    by = {s: [l for l in opened if l["state"] == s] for s in STATES}
-    _sheet(wb, "汇总", ["状态", "订单", "件数", "最久已等（天）"],
-           [[s, len({l["order"] for l in ls}), sum(l["qty"] for l in ls),
-             max((_days(l, today) or 0 for l in ls), default=None)] for s, ls in by.items()]
-           + [["合计", len({l["order"] for l in opened}), sum(l["qty"] for l in opened), None]], (14, 9, 9, 14), first=True)
-    heads = ["序号", "运单号", "订单号", "商品码（表上）", "按哪个 PZN 发", "品名", "件数", "下单时间", "已等（天）", "来自哪张表"]
-    for s in STATES:
-        rows = [[i, l["track"], l["order"], l["code"], l["use"] or "", l["name"], l["qty"], l["time"], _days(l, today), l["sheet"]]
-                for i, l in enumerate(by[s], 1)]
-        _sheet(wb, s, heads, rows, (6, 20, 22, 18, 14, 64, 7, 20, 10, 34))
-    _sheet(wb, "还要补订", ["商品码", "品名", "未发订单", "未发件数", "主单余量", "还要补订（件）"],
-           [[r["code"], r["name"], r["orders"], r["qty"], D.fmt_q(r["left"]), D.fmt_q(r["more"])] for r in restock],
-           (19, 46, 10, 10, 10, 14))
-    wb.save(path)
-
-
-def write_confirm(path, opened, restock):
-    """给客户填的：不体现调拨、库存数和替代 PZN。"""
-    wb = Workbook()
-    ws = _sheet(wb, "补订确认", ["商品码", "品名", "未发订单", "未发件数", "已登记备货余量", "还要补订（件）", "确认补订件数", "备注（客户填）"],
-                [[r["code"], r["name"], r["orders"], r["qty"], D.fmt_q(r["left"]), D.fmt_q(r["more"]), None, None]
-                 for r in restock], (19, 46, 10, 10, 12, 12, 12, 28), first=True)
-    for row in ws.iter_rows(min_row=2, min_col=7, max_col=8):
-        for c in row:
-            c.fill = _FILL_IN
-    order = {CLIENT_STATE[s]: i for i, s in enumerate((ORDER, WAIT, READY))}
-    ls = sorted(opened, key=lambda l: (order[CLIENT_STATE[l["state"]]], l["code"], l["time"] or "9999"))
-    ws = _sheet(wb, "全部未发订单", ["状态", "商品码", "品名", "下单时间", "订单号", "运单号", "件数", f"{CANCEL_HEAD}（不发请写：取消）"],
-                [[CLIENT_STATE[l["state"]], l["code"], l["name"], l["time"], l["order"], l["track"], l["qty"], None] for l in ls],
-                (15, 19, 64, 20, 22, 20, 7, 28))
-    for row, l in zip(ws.iter_rows(min_row=2), ls):
-        row[0].fill = PatternFill("solid", fgColor=FILLS[l["state"] if l["state"] != MOVE else READY])
-        row[-1].fill = _FILL_IN
-    wb.save(path)
-
-
-# --------------------------------------------------------------------------
 # 子命令
 # --------------------------------------------------------------------------
 def cmd_import(customer, paths):
@@ -480,6 +471,11 @@ def cmd_import(customer, paths):
                    + (f"，其中 {len(dup)} 单池里已有" if dup else ""))
         done = sorted({r["order"] for r in rows if (r["order"], r["code"]) in before
                        and before[(r["order"], r["code"])]["sent"] >= before[(r["order"], r["code"])]["qty"]})
+        held = {h["order"] for h in held_rows(replay(events, subst_conf())[0])} & {r["order"] for r in rows}
+        done = [o for o in done if o not in held]
+        if held:
+            msg.append(f"⚠ 这 {len(held)} 单以前寄过，客户又用新运单号或新 PZN 发来，先不进待发清单：{'、'.join(sorted(held))}"
+                       "（plan 会出给客户的重复订单确认）")
         if done:
             msg.append(f"⚠ 这 {len(done)} 单已经寄过，不会再进清单：{'、'.join(done)}")
         odd = Counter(r["code"] for r in rows if not re.fullmatch(r"\d{8}", r["code"]))
@@ -493,7 +489,7 @@ def cmd_import(customer, paths):
     return msg + status_lines(events)
 
 
-def cmd_ship(customer, paths, day):
+def cmd_ship(customer, paths, day, out=None):
     folder = pool_dir(customer)
     parsed = [(p, read_orders(p)) for p in paths]
     events, msg = load_events(folder), []
@@ -505,14 +501,37 @@ def cmd_ship(customer, paths, day):
         if not add_event(folder, events, "ship", rows, src, day):
             msg.append(f"· {src}：以前导过同样的内容，跳过")
             continue
-        out = {r["order"] for r in replay([e for e in events if e["kind"] != "ship"] + [events[-1]], subst_conf())[1]}
+        left = {r["order"] for r in replay([e for e in events if e["kind"] != "ship"] + [events[-1]], subst_conf())[1]}
         n = len({r["order"] for r in rows})
-        msg.append(f"✓ {src}：{day} 寄出 {n} 单 {sum(r['qty'] for r in rows)} 件，核销 {n - len(out)} 单")
-        if out:
-            msg.append(f"⚠ {len(out)} 单没能核销——多半是有发货表没导进来，补导后会自动对上：" + "、".join(sorted(out)[:8])
-                       + ("…" if len(out) > 8 else ""))
+        msg.append(f"✓ {src}：{day} 寄出 {n} 单 {sum(r['qty'] for r in rows)} 件，核销 {n - len(left)} 单")
+        if left:
+            msg.append(f"⚠ {len(left)} 单没能核销——多半是有发货表没导进来，补导后会自动对上：" + "、".join(sorted(left)[:8])
+                       + ("…" if len(left) > 8 else ""))
     msg += [f"⚠ {w}" for w in replay(events, subst_conf())[2] if w not in old_warns]
-    return msg + status_lines(events)
+    path = unique_path(os.path.join(D.outdir_for(out), f"直邮寄出反馈_{customer}_{day.replace('-', '')}.xlsx"))
+    W.write_feedback(path, feedback_rows(events, day))
+    return [path], msg + status_lines(events)
+
+
+def feedback_rows(events, day):
+    """这一天寄出的全部包裹（几张表合起来）→ 给客户的行，PZN 和品名按客户的发货表。"""
+    lines, outside, _ = replay(events, subst_conf())
+    rows = [dict(order=r["order"], track=r["track"] or l["track"], code=l["code"], name=l["name"] or r["name"], qty=r["qty"])
+            for l in lines.values() for r in l["shipped"] if r["date"] == day]
+    return rows + [{k: r[k] for k in ("order", "track", "code", "name", "qty")} for r in outside if r["date"] == day]
+
+
+def cmd_resend(customer, orders):
+    folder = pool_dir(customer)
+    events = load_events(folder)
+    held = held_rows(replay(events, subst_conf())[0])
+    miss = [o for o in orders if o not in {h["order"] for h in held}]
+    if miss:
+        raise D.StopError(f"这些订单不在重复订单里，没有写入：{'、'.join(miss)}")
+    last = {h["order"]: h for h in held if h["order"] in orders}             # 同一单重复来了几次：按最后一次寄
+    add_event(folder, events, "resend", [{k: h[k] for k in ("order", "code", "track", "qty", "add")} for h in last.values()],
+              "命令行")
+    return [f"✓ {len(last)} 单放回待发清单：" + "、".join(f"{o}（{h['track']}）" for o, h in last.items())] + status_lines(events)
 
 
 def cmd_cancel(customer, paths, orders):
@@ -547,10 +566,14 @@ def status_lines(events):
         left[l["sheet"]].add(l["order"])
     msg = [f"订单池：{len({k[0] for k in lines})} 单，还没发 {len({l['order'] for l in opened})} 单 {sum(l['qty'] for l in opened)} 件"
            + (f"；另有 {len({r['order'] for r in outside})} 单寄出了但池里没有" if outside else "")]
+    held = held_rows(lines)
+    if held:
+        msg.append(f"⚠ 重复订单 {len({h['order'] for h in held})} 单等客户答复，没算在待发里：" + "、".join(sorted({h["order"] for h in held}))
+                   + "；要再寄用 resend --orders，不寄用 cancel --orders")
     return msg + [f"  {s}：{len(o)} 单，剩 {len(left[s])}" for s, o in tot.items()]
 
 
-SCAN_HEADS = ["序号", "运单号", "订单号", "商品PNZ码", "件数", "店", "状态"]
+SCAN_HEADS = ["序号", "运单号", "订单号", "商品PNZ码", "件数", "店"]
 
 
 def write_scanlist(path, customer, lines):
@@ -567,12 +590,19 @@ def write_scanlist(path, customer, lines):
         w.writerow(SCAN_HEADS)
         for i, (track, ls) in enumerate(by_track.items(), 1):
             for l in ls:
-                w.writerow([i, track, l["order"], l.get("use") or l["code"], l["qty"], customer, l.get("state", "")])
+                w.writerow([i, track, l["order"], l.get("use") or l["code"], l["qty"], customer])
     return len(by_track), sorted(set(no_track))
 
 
 def scanlist_name(folder, customer, day):
     return unique_path(os.path.join(folder, f"直邮扫码清单_{customer}_{day.strftime('%Y%m%d')}.csv"))
+
+
+def write_pick(folder, customer, lines, today):
+    """拣货表+面单，订单范围和扫码清单一样 → ([路径] 或 [], 提示)。"""
+    names, warns = S.product_names({l.get("use") or l["code"] for l in lines if l["track"]})
+    path = S.write_pick_face(folder, customer, lines, names, today)
+    return [path] if path else [], warns
 
 
 def cmd_scanlist(customer, paths, out):
@@ -584,12 +614,14 @@ def cmd_scanlist(customer, paths, out):
             if k not in seen:                                     # 同一张表导两次 / 两张表有重复行：只算一次
                 seen.add(k)
                 lines.append(r)
-    path = scanlist_name(D.outdir_for(out), customer, date.today())
+    folder, today = D.outdir_for(out), date.today()
+    path = scanlist_name(folder, customer, today)
     n, miss = write_scanlist(path, customer, lines)
+    face, warns = write_pick(folder, customer, lines, today)
     msg = [f"✓ 扫码清单 {n} 单 {sum(l['qty'] for l in lines if l['track'])} 件（{len(parsed)} 张表）"]
     if miss:
-        msg.append(f"⚠ {len(miss)} 单没有运单号，没进清单：" + "、".join(miss[:8]) + ("…" if len(miss) > 8 else ""))
-    return [path], msg
+        msg.append(f"⚠ {len(miss)} 单没有运单号，没进清单和面单：" + "、".join(miss[:8]) + ("…" if len(miss) > 8 else ""))
+    return [path] + face, msg + [f"⚠ {w}" for w in warns]
 
 
 def cmd_plan(customer, master_no, out):
@@ -599,8 +631,24 @@ def cmd_plan(customer, master_no, out):
     subst, today = subst_conf(), date.today()
     lines, _, warns = replay(events, subst)
     opened = open_lines(lines)
+    held, others = held_rows(lines), list(warns)
+    stamp, folder = today.strftime("%Y%m%d"), D.outdir_for(out)
+    name = (lambda kind: unique_path(os.path.join(folder, f"直邮{kind}_{customer}_{stamp}.xlsx")))
+    files, tail = [], []
+
+    def repeats():                               # 等 Odoo 那边都过了再写：护栏停下时一张表都不出
+        if held:
+            files.append(name("重复订单确认"))
+            W.write_repeats(files[-1], held)
+    if held:
+        tail.append(f"重复订单 {len({h['order'] for h in held})} 单，没进待发清单，请客户确认要不要再寄："
+                    + "、".join(sorted({h["order"] for h in held})))
     if not opened:
-        return [], ["✓ 没有未发订单"] + [f"⚠ {w}" for w in warns]
+        repeats()
+        issues = name("问题清单")
+        if W.write_issues(issues, held, [], [], others):
+            files.append(issues)
+        return files, ["✓ 没有未发订单"] + [f"⚠ {w}" for w in warns + tail]
     ship = shipped_rows(events)
     codes = {c for r in opened + ship for c in candidates(r["code"], subst)}
     master, cust, wh, so_days, w2 = odoo_state(master_no, codes)
@@ -616,22 +664,30 @@ def cmd_plan(customer, master_no, out):
     warns += [f"{c} 已寄出的比主单登记的多 {D.fmt_q(q)} 件" for c, q in sorted(over.items())]
     allocate(opened, master, cust, wh, subst)
     restock = restock_rows(opened, master, subst)
-    stamp, folder = today.strftime("%Y%m%d"), D.outdir_for(out)
-    files = [unique_path(os.path.join(folder, f"直邮分单_{customer}_{stamp}.xlsx")),
-             unique_path(os.path.join(folder, f"直邮补订确认_{customer}_{stamp}.xlsx"))]
-    write_plan(files[0], opened, restock, today)
-    write_confirm(files[1], opened, restock)
+    files.append(name("分单"))
+    W.write_plan(files[-1], opened, restock, today)
+    repeats()
+    if restock:
+        files.append(name("补订确认"))
+        W.write_confirm(files[-1], restock)
+    files.append(name("未发订单"))
+    W.write_open_orders(files[-1], opened)
+    issues = name("问题清单")
+    if W.write_issues(issues, held, restock, opened, others + w2):
+        files.append(issues)
     files.append(scanlist_name(folder, customer, today))
-    n_scan, miss = write_scanlist(files[2], customer, [l for l in opened if l["state"] in (READY, MOVE)])
+    _, miss = write_scanlist(files[-1], customer, opened)
+    face, w3 = write_pick(folder, customer, opened, today)
+    files += face
     if miss:
-        warns.append(f"{len(miss)} 单可发但没有运单号，没进扫码清单：" + "、".join(miss[:8]) + ("…" if len(miss) > 8 else ""))
+        warns.append(f"{len(miss)} 单没有运单号，没进扫码清单和面单：" + "、".join(miss[:8]) + ("…" if len(miss) > 8 else ""))
     n = Counter(s for _, s in {(l["order"], l["state"]) for l in opened})
     msg = [f"{customer} 未发 {len({l['order'] for l in opened})} 单 {sum(l['qty'] for l in opened)} 件："
            + "，".join(f"{s} {n[s]}" for s in STATES)]
     if restock:
         msg.append(f"还要补订 {len(restock)} 个产品 {D.fmt_q(sum(r['more'] for r in restock))} 件："
                    + "、".join(f"{r['code']} × {D.fmt_q(r['more'])}" for r in restock))
-    return files, msg + [f"⚠ {w}" for w in warns + w2]
+    return files, msg + [f"⚠ {w}" for w in warns + w2 + w3 + tail]
 
 
 def main(argv=None):
@@ -642,17 +698,20 @@ def main(argv=None):
     b = sub.add_parser("ship", help="仓库的实际发货表，按订单号核销")
     b.add_argument("sheets", nargs="+")
     b.add_argument("--date", required=True, help="发货日 YYYY-MM-DD，要和每日 SO 的发货日一致")
-    c = sub.add_parser("cancel", help="客户取消的订单")
-    c.add_argument("sheets", nargs="*", help="客户回填的补订确认表")
+    c = sub.add_parser("cancel", help="客户取消的订单；重复订单不再寄的也用它")
+    c.add_argument("sheets", nargs="*", help="客户回填的未发订单表")
     c.add_argument("--orders", nargs="+", default=[], help="直接给订单号")
-    p = sub.add_parser("plan", help="分单：可直接发 / 待调拨 / 已订等货 / 需补订，另出给客户的补订确认表和扫码清单")
+    b.add_argument("-o", "--out", help="寄出反馈的产出目录（默认 output/YYYYMMDD/）")
+    g = sub.add_parser("resend", help="重复订单里客户确认要再寄的，放回待发清单")
+    g.add_argument("--orders", nargs="+", required=True)
+    p = sub.add_parser("plan", help="分单：可直接发 / 待调拨 / 已订等货 / 需补订，另出给客户的几张表、扫码清单、拣货表+面单，有问题时出问题清单")
     p.add_argument("--master", required=True, help="主单号，如 S04209")
     p.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
     s = sub.add_parser("status", help="每张发货表还剩几单没发（不连 Odoo）")
-    k = sub.add_parser("scanlist", help="不连 Odoo、不进池：客户发货表 → 扫码页的直邮扫码清单")
+    k = sub.add_parser("scanlist", help="不进池：客户发货表 → 扫码清单 + 拣货表+面单")
     k.add_argument("sheets", nargs="+")
     k.add_argument("-o", "--out", help="产出目录（默认 output/YYYYMMDD/）")
-    for x in (a, b, c, p, s, k):
+    for x in (a, b, c, g, p, s, k):
         x.add_argument("--customer", required=True, help="客户简称，决定用哪个池（各次要写一样）")
     args = ap.parse_args(argv)
     files = []
@@ -664,9 +723,11 @@ def main(argv=None):
                 day = date.fromisoformat(args.date).isoformat()
             except ValueError:
                 raise D.InputError(f"--date 写成 YYYY-MM-DD，收到「{args.date}」")
-            msg = cmd_ship(args.customer, args.sheets, day)
+            files, msg = cmd_ship(args.customer, args.sheets, day, args.out)
         elif args.cmd == "cancel":
             msg = cmd_cancel(args.customer, args.sheets, args.orders)
+        elif args.cmd == "resend":
+            msg = cmd_resend(args.customer, args.orders)
         elif args.cmd == "plan":
             files, msg = cmd_plan(args.customer, args.master, args.out)
         elif args.cmd == "scanlist":

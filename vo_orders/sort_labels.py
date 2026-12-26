@@ -24,44 +24,21 @@ import sys
 
 from openpyxl import load_workbook
 
-FACE_SHEET = "面单"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from common import label_pdf  # noqa: E402
+from common.label_pdf import FACE_SHEET, OUT_SUFFIX, MismatchError, out_path  # noqa: E402,F401  直邮也用，搬到 common
+
 TRACKING_COL = "VO Tracking No"
 LP_RE = re.compile(r"LP\d{14}")
-OUT_SUFFIX = "面单（按拣货表排序）"
-
-
-class MismatchError(ValueError):
-    """面单 PDF 与拣货表对不上（CLI 退出码 2）。"""
-
-
-def _pdfium():
-    try:
-        import pypdfium2
-    except ImportError:
-        raise ValueError("缺 pypdfium2：pip install -r requirements.txt") from None
-    return pypdfium2
+_pdfium = label_pdf.pdfium
 
 
 def read_order(xlsx):
-    """「面单」sheet 的运单号顺序（去重，取首次出现）。按列名取，不依赖列位置。"""
-    wb = load_workbook(xlsx, read_only=True, data_only=True)
-    if FACE_SHEET not in wb.sheetnames:
-        raise ValueError(f"{os.path.basename(xlsx)} 里没有「{FACE_SHEET}」sheet，不是拣货表+面单？")
-    rows = wb[FACE_SHEET].iter_rows(values_only=True)
-    header = [str(c).strip() if c is not None else "" for c in next(rows, [])]
-    if TRACKING_COL not in header:
-        raise ValueError(f"「{FACE_SHEET}」sheet 缺「{TRACKING_COL}」列")
-    col = header.index(TRACKING_COL)
-    order, seen = [], set()
-    for r in rows:
-        lp = str(r[col]).strip() if col < len(r) and r[col] is not None else ""
-        if lp and lp not in seen:
-            seen.add(lp)
-            order.append(lp)
-    wb.close()
-    if not order:
-        raise ValueError(f"「{FACE_SHEET}」sheet 没有运单号")
-    return order
+    """「面单」sheet 的运单号顺序（去重，取首次出现）。"""
+    return label_pdf.read_order(xlsx, TRACKING_COL)
 
 
 SEP_SHEET = "分隔页"          # 与 build_excel.SEP_SHEET 同名（这里不 import build_excel，免得拖进 pandas）
@@ -214,19 +191,9 @@ def plan(order, scans):
     """order: Excel 运单顺序；scans: [(pdf 路径, [每页 LP 列表])]（列表而非 dict：同一文件选两次也要报出来）。
     返回 [(pdf 路径, 页下标)]，按 order 排。对不上抛 MismatchError，列全所有问题。"""
     name = os.path.basename
-    problems, loc = [], {}
-    for path, pages in scans:
-        for i, lps in enumerate(pages):
-            where = f"{name(path)} 第 {i + 1} 页"
-            if len(lps) != 1:
-                problems.append(f"{where}：{'没有 LP 运单号' if not lps else '有多个 LP：' + ', '.join(lps)}")
-                continue
-            lp = lps[0]
-            if lp in loc:
-                p0, i0 = loc[lp]
-                problems.append(f"{lp} 重复：{name(p0)} 第 {i0 + 1} 页 与 {where}")
-            else:
-                loc[lp] = (path, i)
+    loc, odd, dup = label_pdf.index_pages(scans)
+    problems = [f"{w}：{'没有 LP 运单号' if not lps else '有多个 LP：' + ', '.join(lps)}" for w, lps in odd]
+    problems += [f"{lp} 重复：{a} 与 {b}" for lp, a, b in dup]
     want = set(order)
     missing = [lp for lp in order if lp not in loc]
     extra = [lp for lp in loc if lp not in want]
@@ -238,12 +205,6 @@ def plan(order, scans):
     if problems:
         raise MismatchError("面单 PDF 与拣货表对不上，未生成 PDF：\n  " + "\n  ".join(problems))
     return [loc[lp] for lp in order]
-
-
-def out_path(xlsx, outdir=None):
-    stem = os.path.splitext(os.path.basename(xlsx))[0]
-    stem = stem.replace("拣货表+面单", OUT_SUFFIX) if "拣货表+面单" in stem else f"{stem} {OUT_SUFFIX}"
-    return os.path.join(outdir or os.path.dirname(os.path.abspath(xlsx)), stem + ".pdf")
 
 
 def run(xlsx, pdfs, outdir=None):

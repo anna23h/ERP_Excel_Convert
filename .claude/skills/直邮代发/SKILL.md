@@ -92,17 +92,32 @@ python3 -m direct_ship.direct_ship so "<发货表.xlsx>" --master S04209 --date 
 python3 -m direct_ship.order_pool import "<客户发货表.xlsx>" --customer <客户>
 python3 -m direct_ship.order_pool ship "<实际发货表.xlsx>" --date <发货日> --customer <客户>
 python3 -m direct_ship.order_pool plan --master S04209 --customer <客户>
-python3 -m direct_ship.order_pool cancel "<客户回填的确认表.xlsx>" --customer <客户>
-python3 -m direct_ship.order_pool scanlist "<客户发货表.xlsx>" --customer <客户>   # 没有主单的客户：只出扫码清单
+python3 -m direct_ship.order_pool cancel "<客户回填的未发订单表.xlsx>" --customer <客户>
+python3 -m direct_ship.order_pool resend --orders <订单号…> --customer <客户>   # 重复订单，客户确认要再寄
+python3 -m direct_ship.order_pool scanlist "<客户发货表.xlsx>" --customer <客户>   # 没有主单的客户：只出扫码清单 + 拣货表+面单
+python3 -m direct_ship.label_sort "<…拣货表+面单.xlsx>" <运单标签 PDF / zip / 文件夹 …>   # 标签按面单顺序重排
 ```
 
 - 打包台扫码（ISSUES-扫码回流 [扫码] D）：`plan` / `scanlist` 出的 `直邮扫码清单_….csv` 交仓库载入扫码页；扫码页导出的 `直邮实际发货_<客户>_<日期>.csv` 就是实际发货表，`so` 和 `ship` 直接用（CSV 也认）。`直邮未知来源_PT_…csv` 是清单外扫到的，交用户核对，不要直接导。
 
+- 仓库拿三样（erp-private#9），订单范围都是**全部待发订单**，不替仓库剔缺货：扫码清单、`…拣货表+面单.xlsx`（打印）、客户发来标签 PDF 时再跑 `label_sort` 出排好序的标签。标签 PDF 要给**所有还有待发单的那几天**的；退出码 2 = 缺标签 / 重复，原样交用户，用户确认没有标签才加 `--allow-missing`。
 - 两种表别弄混：**客户发来的**（当天所有新订单）走 `import`；**仓库实际寄出的**走 `ship`，`so` 也用这张。分不清就问用户。
 - `--customer` 每次写一样（看 `output/direct_ship/订单池/` 下已有的文件夹名）；`ship --date` 要和每日 SO 的发货日一致。
-- 交付：终端输出 + 两个路径，只就 ⚠ 说明。`直邮分单_…` 是内部的，`直邮补订确认_…` 由用户转发给客户，Claude 不代发。
+- 交付：终端输出 + 产出路径，只就 ⚠ 说明。`直邮分单_…`、`直邮问题清单_…` 是内部的；`直邮寄出反馈_…`（`ship` 出）、`直邮未发订单_…`、`直邮补订确认_…`、`直邮重复订单确认_…` 由用户转发给客户，Claude 不代发。
+- 重复订单（以前寄过、又用新运单号或新 PZN 发来）先不进待发。客户答复由用户转告：要再寄 → `resend --orders`；不寄 → `cancel --orders`（只关掉重复的那次）。用户没说就不动。
 - 「N 单没能核销」= 缺那几天的发货表，补导后自动对上；退出码 2 = 没写入，原样交用户。
 - 客户确认的补订件数由用户登记到主单，工具不改主单。
+
+## 入库表带客户分货（erp-private#10）
+
+```bash
+python3 -m direct_ship.receipt_split "<stock.picking 导出.xlsx>" [--list "<没有主单的客户的预定表.xlsx>"]
+```
+
+- 只由用户在存着订单池的那台电脑上跑（分货记录存本机）。没有主单的客户缺预定表就问用户要，不要省略。
+- 交付：`Lot_Entry_….xlsx` 路径 + 终端输出原样；「不够分」「出过表、之后改过」的 ⚠ 要单独说。
+- 填好的表由仓库放进 VOTool「入库批次」，会多出 `客户到货_….xlsx`；扫码录入不会出。
+- 退出码 2 原样交用户；`--redo` 只在用户说要重分时用。
 
 ## 给客户的库存表（so 顺带出）
 
