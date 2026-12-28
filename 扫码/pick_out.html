@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>扫码挑包裹</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif;background:#eceff1;color:#1c2429;display:flex;flex-direction:column}
+button{font:inherit;cursor:pointer;border-radius:8px;border:1px solid #90a4ae;background:#fff;padding:8px 16px;color:inherit}
+header{display:flex;gap:12px;padding:12px 16px 0;flex-wrap:wrap}
+.stat{background:#fff;border-radius:10px;padding:8px 18px;border-left:8px solid #90a4ae;flex:1;min-width:190px}
+.stat b{font-size:40px;line-height:1.15;font-variant-numeric:tabular-nums}
+.stat span{display:block;font-size:16px;color:#455a64}
+#sC{border-color:#c62828}#sN{border-color:#2e7d32}#sO{border-color:#f9a825}
+.bar{margin:10px 16px 0;padding:10px 16px;border-radius:10px;font-size:20px;font-weight:bold}
+#allDone{background:#1b5e20;color:#fff;font-size:30px;text-align:center}
+#missed{background:#4a148c;color:#fff}
+#noFocus{background:#263238;color:#fff;cursor:pointer}
+#noSave{background:#b71c1c;color:#fff}
+#noSound{background:#ffe082;cursor:pointer}
+main{flex:1;min-height:0;display:flex;gap:12px;padding:12px 16px}
+#left{flex:1.5;display:flex;flex-direction:column;gap:12px;min-width:0}
+#panel{flex:1;min-height:240px;border-radius:14px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:16px;background:#fff;overflow:auto}
+#panel .big{font-size:clamp(44px,6.5vw,104px);font-weight:900;line-height:1.15}
+#panel .code{font-size:clamp(36px,5vw,76px);font-weight:900;letter-spacing:.06em;font-variant-numeric:tabular-nums}
+#panel .sub{font-size:24px;margin-top:8px;overflow-wrap:anywhere}
+#panel.ok{background:#2e7d32;color:#fff}
+#panel.other{background:#ffca28;color:#000}
+#panel.dup{background:#1565c0;color:#fff}
+#panel.bad{background:#4a148c;color:#fff}
+#panel.flash{animation:fl .25s}
+@keyframes fl{0%{opacity:.15}100%{opacity:1}}
+#inp{width:100%;font-size:26px;padding:12px 16px;border:3px solid #1565c0;border-radius:10px;font-family:Consolas,monospace}
+#btns{display:flex;gap:10px;flex-wrap:wrap}
+#bClear{margin-left:auto;color:#b71c1c;border-color:#b71c1c}
+#right{flex:1;background:#fff;border-radius:14px;padding:12px 14px;overflow:auto;min-width:300px}
+h2{font-size:18px;margin:4px 0 6px}
+table{border-collapse:collapse;width:100%;font-size:14px;margin-bottom:14px}
+td{border-top:1px solid #cfd8dc;padding:5px 4px;vertical-align:top}
+td.t{white-space:nowrap;font-family:Consolas,monospace}
+td.t b{font-size:19px}
+td.q{white-space:nowrap;font-weight:bold;font-size:17px;text-align:right}
+td small{color:#546e7a;display:block}
+tr.got td{color:#2e7d32}
+#red{position:fixed;inset:0;z-index:20;background:#d50000;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:16px;overflow:auto;gap:8px}
+#red .t1{font-size:clamp(56px,10vw,160px);font-weight:900;line-height:1.1}
+#red .t2{font-size:clamp(60px,11vw,170px);font-weight:900;line-height:1.05;letter-spacing:.06em;font-variant-numeric:tabular-nums}
+#red .t3{font-size:clamp(22px,2.6vw,38px);font-weight:bold}
+#red .dup{font-size:26px;background:#fff;color:#b71c1c;padding:4px 18px;border-radius:8px;font-weight:bold}
+#red button{font-size:36px;font-weight:900;padding:16px 60px;color:#b71c1c;border:none;margin-top:8px}
+#red .blk{font-size:28px;font-weight:bold;background:#000;padding:8px 20px;border-radius:8px}
+#ask{position:fixed;inset:0;z-index:10;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center}
+#ask>div{background:#fff;border-radius:14px;padding:26px;font-size:22px;max-width:520px}
+#ask .row{display:flex;gap:12px;margin-top:20px;justify-content:flex-end}
+#bYes{background:#b71c1c;color:#fff;border:none}
+@media(max-width:760px){main{flex-direction:column}body{height:auto}.stat{min-width:140px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="stat" id="sC"><b id="nC"></b><span id="lC"></span></div>
+  <div class="stat" id="sN"><b id="nN"></b><span>正常，已扫</span></div>
+  <div class="stat" id="sO"><b id="nO"></b><span>不在这批里</span></div>
+</header>
+<div class="bar" id="allDone" hidden></div>
+<div class="bar" id="missed" hidden></div>
+<div class="bar" id="noSave" hidden>进度存不住，别关页面，扫完马上导出</div>
+<div class="bar" id="noFocus" hidden>现在扫码收不到，点一下这里再扫</div>
+<div class="bar" id="noSound" hidden>声音没开，点一下这里</div>
+<main>
+  <div id="left">
+    <div id="panel"></div>
+    <input id="inp" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="扫面单，或手动输入后按回车">
+    <div id="btns">
+      <button id="bUndo" tabindex="-1">撤销上一条</button>
+      <button id="bCsv" tabindex="-1">导出 CSV</button>
+      <button id="bSnd" tabindex="-1">试报警音</button>
+      <button id="bClear" tabindex="-1">清空</button>
+    </div>
+  </div>
+  <div id="right"></div>
+</main>
+<div id="red" hidden></div>
+<div id="ask" hidden><div>
+  <div id="askT"></div>
+  <div class="row"><button id="bNo" tabindex="-1">不清空</button><button id="bYes" tabindex="-1">确定清空</button></div>
+</div></div>
+<script>
+"use strict";
+// 模板：数据由 扫码/pick_out.py 填进下面这一行，不要手改生成的网页
+// cancel / maybe / normal 每条：[运单号, PZN, 产品名, 数量]；formats：[字母前缀, 数字位数]
+const DATA = /*__DATA__*/null;
+const KEY = DATA.key, W = DATA.word;
+document.title = "扫码挑包裹 " + DATA.label;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const MAP = new Map();
+for (const kind of ["cancel", "maybe", "normal"])
+  for (const [code, pzn, name, qty] of DATA[kind]) MAP.set(code, {code, kind, pzn, name, qty});
+const info = c => MAP.get(c) || {code: c, kind: "other", pzn: "", name: "", qty: ""};
+const isRed = c => ["cancel", "maybe"].includes(info(c).kind);
+$("lC").textContent = W + "，已拿出";
+const LABEL = {cancel: W, maybe: W + "（不一定在托盘里）", normal: "正常", other: "不在这批里"};
+
+// ---- 声音 ----
+let ac = null;
+function audio() {
+  try {
+    if (!ac) { ac = new (window.AudioContext || window.webkitAudioContext)(); ac.onstatechange = bars; }
+    if (ac.state !== "running") ac.resume().catch(() => {});
+  } catch (e) {}
+}
+// notes: [频率, 开始秒, 时长秒, 波形, 音量]
+function play(notes) {
+  audio();
+  if (!ac) return;
+  const go = () => {
+    const t0 = ac.currentTime + 0.01;
+    for (const [f, at, len, type, vol] of notes) {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type; o.frequency.value = f;
+      g.gain.setValueAtTime(vol, t0 + at);
+      g.gain.setValueAtTime(vol, t0 + at + len * 0.8);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + at + len);
+      o.connect(g).connect(ac.destination);
+      o.start(t0 + at); o.stop(t0 + at + len + 0.02);
+    }
+  };
+  if (ac.state === "running") go(); else ac.resume().then(go).catch(() => {});
+}
+const SND = {
+  ok:    [[1175, 0, .09, "sine", .35]],
+  other: [[600, 0, .16, "triangle", .5], [900, .2, .16, "triangle", .5], [600, .4, .2, "triangle", .5]],
+  dup:   [[520, 0, .09, "sine", .5], [520, .15, .09, "sine", .5]],
+  bad:   [[170, 0, .5, "sawtooth", .4], [178, 0, .5, "square", .2]],
+  red:   [0, .3, .6].flatMap(a => [[960, a, .14, "square", .45], [640, a + .15, .14, "square", .45]]),
+  done:  [[784, 0, .15, "sine", .4], [988, .17, .15, "sine", .4], [1175, .34, .15, "sine", .4], [1568, .51, .4, "sine", .4]],
+};
+
+// ---- 进度：log 每条 {c 运单号, t 扫描时间, out 确认拿出时间}；missed = 红屏时扫了没算的 ----
+let st = {log: [], missed: []}, saveOK = true;
+function load() {
+  if (!saveOK) return;
+  try {
+    const s = JSON.parse(localStorage.getItem(KEY) || "null");
+    st = s && Array.isArray(s.log) ? {log: s.log, missed: s.missed || []} : {log: [], missed: []};
+  } catch (e) {}
+}
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(st)); saveOK = true; } catch (e) { saveOK = false; }
+}
+const seen = kind => new Set(st.log.map(e => e.c).filter(c => info(c).kind === kind));
+const taken = () => new Set(st.log.filter(e => e.out).map(e => e.c));
+// 还没确认「已拿出」的件：红屏一直在，刷新也在
+const alertEv = () => { const e = st.log[st.log.length - 1]; return e && isRed(e.c) && !e.out ? e : null; };
+const hm = t => new Date(t).toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"});
+
+// ---- 识别 ----
+const clean = raw => String(raw).normalize("NFKC").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const swapYZ = s => s.replace(/[YZ]/g, c => c === "Y" ? "Z" : "Y");   // 扫码枪和电脑键盘布局不一致时 Y / Z 会对调
+const DIGITS = new Map();          // 数字部分 → 单号；两单数字一样就不认（null）
+for (const c of MAP.keys()) { const d = c.replace(/^[A-Z]+/, ""); DIGITS.set(d, DIGITS.has(d) ? null : c); }
+function find(s) {
+  const out = new Set();
+  for (const [p, n] of DATA.formats)
+    for (const m of s.matchAll(new RegExp((p || "(?<![A-Z0-9])") + "\\d{" + n + "}(?!\\d)", "g"))) out.add(m[0]);
+  return [...out];
+}
+function parse(raw) {
+  const s = clean(raw);
+  if (/^\d+$/.test(s) && DIGITS.get(s)) return [DIGITS.get(s)];       // 条码不带字母，但正好是表里的单
+  const x = find(s);
+  return x.length ? x : find(swapYZ(s));
+}
+function read(a, b) {              // a=输入框内容，b=按物理键位记下的内容（中文输入法吃掉字母时用）
+  const x = parse(a), y = parse(b);
+  if (x.length === 1 && y.length <= 1 && (!y.length || y[0] === x[0])) return x[0];
+  if (!x.length && y.length === 1) return y[0];
+  if (x.length || y.length) return null;
+  const p = foreign(a), q = foreign(b);
+  if (p && q && p !== q) return q.endsWith(p) ? q : null;
+  return p || q;
+}
+// 别的客户的单号：记成「不在这批里」。这批单号的残缺版不能算，要重扫
+function foreign(raw) {
+  const s = clean(raw), m = /^([A-Z]{2,6})\d{6,20}[A-Z]{0,3}$/.exec(s);
+  if (!m) return null;
+  for (const [p] of DATA.formats)
+    for (const t of [s, swapYZ(s)])
+      if (p && (t.includes(p) || p.includes(t.match(/^[A-Z]+/)[0]))) return null;
+  return s;
+}
+
+// ---- 扫描 ----
+let msg = null, blocked = "";
+function scan(a, b) {
+  if (!a.trim() && !b) return;
+  $("ask").hidden = true;
+  load();
+  const code = read(a, b), al = alertEv();
+  if (al) {                        // 红屏没确认：不记录，提示重扫
+    if (code !== al.c) {
+      if (code && !st.missed.includes(code) && !st.log.some(e => e.c === code)) { st.missed.push(code); save(); }
+      blocked = code || "?";
+    }
+    play(SND.red); render(); return;
+  }
+  if (!code) {
+    msg = {cls: "bad", big: "没认出，重扫", sub: "扫到的是：" + (a.trim() || b).slice(0, 60)};
+    play(SND.bad); render(true); return;
+  }
+  const prev = st.log.filter(e => e.c === code).pop(), i = info(code);
+  st.missed = st.missed.filter(c => c !== code);
+  st.log.push({c: code, t: Date.now(), out: null});
+  save();
+  blocked = "";
+  if (isRed(code)) { msg = null; startAlarm(); }
+  else if (prev) {
+    msg = {cls: "dup", big: "已扫过", code, sub: "上次 " + hm(prev.t) + "：" + (i.kind === "other" ? "不在这批里，先放一边核对" : "正常")};
+    play(SND.dup);
+  } else if (i.kind === "normal") { msg = {cls: "ok", big: "正常", code, sub: i.name + " × " + i.qty}; play(SND.ok); }
+  else { msg = {cls: "other", big: "不在这批里", code, sub: code + "，先放一边核对"}; play(SND.other); }
+  render(true);
+}
+function confirmOut() {
+  load();
+  const al = alertEv();
+  if (!al) { render(); return; }
+  const before = [...taken()].filter(c => info(c).kind === "cancel").length;
+  al.out = Date.now(); save();
+  const now = [...taken()].filter(c => info(c).kind === "cancel").length;
+  if (now === DATA.cancel.length && before < now) {
+    msg = {cls: "ok", big: now + " 个" + (W === "取消" ? "取消的" : W) + "全找到了", sub: "最后一个：" + al.c}; play(SND.done);
+  } else msg = {cls: "", big: "已拿出", code: al.c, sub: "继续扫下一个"};
+  if (blocked) { msg = {cls: "bad", big: "刚才那个没算，重扫", sub: blocked === "?" ? "红屏时扫的没认出" : blocked}; play(SND.bad); }
+  blocked = ""; clearInput(); render(true);
+}
+let alarmT = null;
+function startAlarm() { stopAlarm(); play(SND.red); alarmT = setInterval(() => play(SND.red), 1800); }
+function stopAlarm() { clearInterval(alarmT); alarmT = null; }
+
+// ---- 显示 ----
+const codeHtml = c => esc(c.slice(0, -5)) + "<b>" + esc(c.slice(-5)) + "</b>";
+function rows(list, tk) {
+  return "<table>" + list.map(([c, pzn, name, qty]) =>
+    `<tr class="${tk.has(c) ? "got" : ""}"><td class="t">${codeHtml(c)}</td><td>${esc(name || "产品不明")}<small>${pzn ? "PZN " + esc(pzn) : ""}${tk.has(c) ? " 已拿出" : ""}</small></td><td class="q">${qty ? "× " + qty : ""}</td></tr>`).join("") + "</table>";
+}
+function bars() {
+  $("noSound").hidden = !!(ac && ac.state === "running");
+  $("noFocus").hidden = document.hasFocus();
+  $("noSave").hidden = saveOK;
+}
+function render(flash) {
+  const tk = taken(), left = DATA.cancel.filter(r => !tk.has(r[0])), n = DATA.cancel.length;
+  $("nC").textContent = (n - left.length) + " / " + n;
+  $("nN").textContent = seen("normal").size + " / " + DATA.normal.length;
+  $("nO").textContent = seen("other").size + " 件";
+  $("allDone").hidden = left.length > 0;
+  $("allDone").textContent = "✓ " + n + " 个" + (W === "取消" ? "取消的" : W) + "全找到了";
+  $("missed").hidden = !st.missed.length;
+  $("missed").textContent = "红屏时扫的没算，请重扫：" + st.missed.join("、");
+  $("right").innerHTML = `<h2>${left.length ? "还差 " + left.length + " 个" : "没有还差的"}</h2>` + (left.length ? rows(left, tk) : "") +
+    (DATA.maybe.length ? "<h2>不一定在托盘里，扫到也要拿出</h2>" + rows(DATA.maybe, tk) : "");
+  const p = $("panel"), m = msg || {cls: "", big: "请扫面单", sub: ""};
+  p.className = m.cls;
+  p.innerHTML = `<div class="big">${esc(m.big)}</div>` + (m.code ? `<div class="code">${esc(m.code.slice(-5))}</div>` : "") + `<div class="sub">${esc(m.sub)}</div>`;
+  if (flash) { void p.offsetWidth; p.classList.add("flash"); }
+  $("bUndo").disabled = !st.log.length;
+  const al = alertEv(), red = $("red");
+  if (al) {
+    const i = info(al.c), prev = st.log.slice(0, -1).filter(e => e.c === al.c).pop();
+    red.innerHTML = `<div class="t1">${esc(W)}，拿出来</div><div class="t2">${esc(al.c.slice(-5))}</div>` +
+      `<div class="t3">${esc(al.c)}</div><div class="t3">${esc(i.name || "产品不明")}</div><div class="t3">${i.pzn ? "PZN " + esc(i.pzn) + "　" : ""}${i.qty ? "数量 " + i.qty : "数量不明"}</div>` +
+      (prev ? `<div class="dup">已扫过，上次 ${hm(prev.t)} 已拿出</div>` : "") +
+      (blocked ? `<div class="blk">先确认这个。刚才扫的没算，确认后重扫</div>` : "") +
+      `<button id="bOut" tabindex="-1">已拿出（空格键）</button>`;
+    red.hidden = false;
+    if (!alarmT) startAlarm();
+  } else { red.hidden = true; stopAlarm(); }
+  bars();
+}
+
+// ---- 键盘 ----
+const inp = $("inp");
+let kb = "", lastKey = 0, spaceT = null;
+function clearInput() { inp.value = ""; kb = ""; }
+function ch(e) {
+  const m = /^(?:Key([A-Z])|(?:Digit|Numpad)(\d))$/.exec(e.code || "");
+  return m ? m[1] || m[2] : "";
+}
+document.addEventListener("keydown", e => {
+  const now = performance.now(), gap = now - lastKey, red = !!alertEv();
+  audio();
+  if (/^(Shift|Control|Alt|Meta|AltGraph|CapsLock)/.test(e.key)) return;
+  lastKey = now;
+  clearTimeout(spaceT);            // 空格前后 0.3 秒内有别的键 = 扫码枪在输入，不算确认
+  if (e.ctrlKey || e.metaKey) return;
+  if (/^F\d+$/.test(e.key)) return;
+  const enter = ["Enter", "NumpadEnter", "Tab"].includes(e.code) || e.key === "Enter" || e.key === "Tab";
+  if (red) {
+    e.preventDefault();
+    if (e.code === "Space") { if (!e.repeat && gap > 300) spaceT = setTimeout(confirmOut, 300); return; }
+    if (enter) { const b = kb; clearInput(); if (!e.repeat) scan("", b); return; }
+    kb += ch(e); return;
+  }
+  if (document.activeElement !== inp) inp.focus();
+  if (enter) {
+    e.preventDefault();
+    if (e.repeat) return;
+    const a = inp.value, b = kb, ime = e.isComposing || e.keyCode === 229;
+    if (ime) { inp.blur(); setTimeout(() => { inp.value = ""; inp.focus(); }, 0); }
+    clearInput(); scan(a, b); return;
+  }
+  if (e.key === "Backspace" || e.key === "Delete") { kb = ""; return; }
+  kb += ch(e);
+}, true);
+
+// ---- 按钮：只认鼠标 / 触摸，回车触发的一律不算 ----
+document.addEventListener("mousedown", e => { if (e.target !== inp) e.preventDefault(); });
+function onClick(id, fn) { $(id).addEventListener("click", e => { if (e.detail === 0) return; audio(); fn(); inp.focus(); }); }
+$("red").addEventListener("click", e => { if (e.detail > 0 && e.target.id === "bOut") { confirmOut(); inp.focus(); } });
+onClick("noFocus", () => { window.focus(); bars(); });
+onClick("noSound", () => play(SND.ok));
+onClick("bSnd", () => play(SND.red));
+onClick("bUndo", () => {
+  load();
+  const e = st.log.pop();
+  if (!e) return;
+  save();
+  msg = {cls: "", big: "已撤销", code: e.c, sub: LABEL[info(e.c).kind] + (st.log.some(x => x.c === e.c) ? "（重复扫的那次）" : "，要算的话请重扫")};
+  render(true);
+});
+onClick("bClear", () => { load(); $("askT").textContent = "清空全部 " + st.log.length + " 条扫描记录？清了找不回来，先导出再清。"; $("ask").hidden = false; });
+onClick("bNo", () => { $("ask").hidden = true; });
+onClick("bYes", () => { st = {log: [], missed: []}; save(); msg = null; blocked = ""; $("ask").hidden = true; clearInput(); render(); });
+
+// ---- 导出 ----
+function csv() {
+  load();
+  const tk = taken(), done = new Set(), q = v => /[",;\r\n]/.test(v) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
+  const p2 = n => String(n).padStart(2, "0");
+  const ts = t => { const d = new Date(t); return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`; };
+  const out = [["运单号", "结果", "产品", "数量", "扫描时间", "是否已拿出"]];
+  for (const e of st.log) {
+    if (done.has(e.c)) continue;
+    done.add(e.c);
+    const i = info(e.c);
+    out.push([e.c, LABEL[i.kind], i.name || (isRed(e.c) ? "产品不明" : ""), i.qty, ts(e.t), isRed(e.c) ? (tk.has(e.c) ? "是" : "否") : ""]);
+  }
+  for (const [kind, label] of [["cancel", W + "，没找到"], ["maybe", W + "，没扫到（不一定在托盘里）"]])
+    for (const [c, , name, qty] of DATA[kind]) if (!done.has(c)) out.push([c, label, name || "产品不明", qty, "", "否"]);
+  return "\ufeff" + out.map(r => r.map(q).join(",")).join("\r\n") + "\r\n";
+}
+onClick("bCsv", () => {
+  const d = new Date(), p2 = n => String(n).padStart(2, "0"), a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv()], {type: "text/csv;charset=utf-8"}));
+  a.download = `扫码挑包裹结果_${DATA.label}_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
+
+window.addEventListener("focus", () => { inp.focus(); bars(); });
+window.addEventListener("blur", bars);
+inp.addEventListener("blur", () => setTimeout(() => { if (document.hasFocus()) inp.focus(); }, 0));
+window.addEventListener("storage", e => { if (e.key === KEY) { load(); render(); } });
+load(); render(); inp.focus();
+</script>
+</body>
+</html>
