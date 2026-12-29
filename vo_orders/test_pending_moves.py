@@ -32,6 +32,30 @@ def test_unknown_sku_absent():
     assert to_sku_pending(["X"], {}, {}, {}, {}) == {}
 
 
+def test_outgoing_only_retail_prefixes():
+    # 2026-12-29：B2B 单 S04196 的 4000 件曾被算进天猫的待出库
+    from common.odoo_query import RETAIL_PREFIXES, pull_in_transit
+
+    class FakeOdoo:
+        def __init__(self):
+            self.domains = []
+
+        def read_group_all(self, model, domain, *a, **kw):
+            self.domains.append(domain)
+            return []
+
+    od = FakeOdoo()
+    pull_in_transit(od, [], exclude_origins=["VO_1"], out_prefixes=RETAIL_PREFIXES)
+    inc, out = od.domains
+    assert out[-3:] == ["|", ("origin", "=like", "VO%"), ("origin", "=like", "GW%")]
+    assert ("origin", "not in", ["VO_1"]) in out
+    assert not any(t[0] == "origin" for t in inc if isinstance(t, tuple))   # 在途不受影响
+
+    od = FakeOdoo()
+    pull_in_transit(od, [])                                                 # 其他流水线不传，行为不变
+    assert not any(t[0] == "origin" for t in od.domains[1] if isinstance(t, tuple))
+
+
 def erp():
     return pd.DataFrame({
         s4.ERP_ORDER_REF: ["VO_1", "VO_2", "VO_3"],

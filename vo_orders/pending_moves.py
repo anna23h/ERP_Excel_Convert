@@ -11,6 +11,8 @@ Odoo 的 On Hand 永远滞后于实物。但开工时今天要发的单（拉单
   - 待出库 = 近 N 天（默认 7）创建、还没完成的出库 move，**剔除今日批次**——
     今日批次本身也是未完成出库，已算在「今日需求」里，不剔会重复计算。
     picking 的 origin = SO 名 = ERP 导出的 Order Reference，按它剔。
+    **只认 VO/GW 零售单**，B2B 单（S0…）不算（2026-12-29 用户定：一张 4000 件的 B2B 单
+    曾让天猫只要 3 件的品显示缺 3021）。在途不分零售 / B2B，见 ISSUES [补货预判] B。
   - 在途 = 近 N 天创建、还没完成的入库 move，排除技术性 PO（config 的 ODOO_EXCLUDE_VENDORS）。
   - 窗口是为了压掉老的死单/残单：实测未完成出库最老到 2022 年，未完成入库 88 张里 54 张超过 8 天。
   - 组合装（phantom BoM）的 move 落在组件上，按 BoM 用量折回套件件数
@@ -50,12 +52,13 @@ def to_sku_pending(skus, prod_map, kit_lines, inc, out):
 def pull_pending(skus, today_refs, days=WINDOW_DAYS, timeout=60):
     """→ ({sku: (待出库, 在途)}, 说明文字)。拉不到时抛异常，由调用方降级。"""
     from odoo_api.odoo_client import Odoo, m2o_id
-    from common.odoo_query import resolve_excluded_vendors, pull_in_transit
+    from common.odoo_query import RETAIL_PREFIXES, resolve_excluded_vendors, pull_in_transit
 
     od = Odoo.connect(timeout=timeout, verbose=False)
     since = (date.today() - timedelta(days=days)).isoformat()
     vend = resolve_excluded_vendors(od, list(localconf.get("ODOO_EXCLUDE_VENDORS", []) or []))
-    inc, out = pull_in_transit(od, vend, since=since, exclude_origins=sorted(set(today_refs)))
+    inc, out = pull_in_transit(od, vend, since=since, exclude_origins=sorted(set(today_refs)),
+                               out_prefixes=RETAIL_PREFIXES)
 
     skus = sorted({str(s) for s in skus if str(s).strip()})
     prods = od.search_read_all("product.product", [("default_code", "in", skus)],
@@ -85,7 +88,7 @@ def pull_pending(skus, today_refs, days=WINDOW_DAYS, timeout=60):
                               for l in b["bom_line_ids"] if l in lines]
 
     res = to_sku_pending(skus, prod_map, kit_lines, inc, out)
-    info = (f"近 {days} 天（{since} 起）未完成出库/入库，剔除今日 {len(set(today_refs))} 单；"
+    info = (f"近 {days} 天（{since} 起）未完成出库（只算 VO/GW）/入库，剔除今日 {len(set(today_refs))} 单；"
             f"{len(prod_map)}/{len(skus)} 个 SKU 在 Odoo 找到，其中套件 {len(kit_lines)} 个")
     if dup:
         info += f"；⚠ {dup} 个 Internal Reference 在 Odoo 有重码，取最早建档的"

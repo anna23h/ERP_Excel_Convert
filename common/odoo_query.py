@@ -55,13 +55,15 @@ def resolve_excluded_vendors(od, names):
     return [r["id"] for r in rows]
 
 
-def pull_in_transit(od, exclude_ids, since=None, exclude_origins=()):
+def pull_in_transit(od, exclude_ids, since=None, exclude_origins=(), out_prefixes=()):
     """未完成的进/出库 move → ({pid: 在途入库}, {pid: 待出库})。
 
     since（'YYYY-MM-DD'，选填）：只认该日起创建的 move——老的残单/死单不算（补货预判用，
     2026-10-27 实测未完成入库 88 张里 54 张超过 8 天、未完成出库最老到 2022 年）。
     exclude_origins（选填）：待出库剔除这些 origin（= SO 名）——补货预判的今日批次
     已算在「今日需求」里，不剔会重复计算。周报两者都不传，行为不变。
+    out_prefixes（选填）：待出库只认 origin 以这些前缀开头的单——补货预判传 RETAIL_PREFIXES，
+    把 B2B 单（S0…）排除在外（2026-12-29）。只管待出库，在途不受影响。
 
     ⚠ 必须能排除**不会真的收货的技术性采购单**（某些系统集成会用确认状态的 PO 建映射），
     否则这两列是垃圾：2026-08-23 实测全局 7460 条未完成入库里 **7350 条（98.5%）**
@@ -81,6 +83,8 @@ def pull_in_transit(od, exclude_ids, since=None, exclude_origins=()):
                      ("location_dest_id.usage", "in", ["customer", "transit"])]
     if exclude_origins:
         out.append(("origin", "not in", list(exclude_origins)))
+    if out_prefixes:
+        out += prefix_domain(out_prefixes, field="origin")
     skip = []
     if exclude_ids:
         n_all = od.count("stock.move", inc)
@@ -121,9 +125,9 @@ def pull_in_transit(od, exclude_ids, since=None, exclude_origins=()):
 
 
 
-def prefix_domain(prefixes=RETAIL_PREFIXES):
+def prefix_domain(prefixes=RETAIL_PREFIXES, field="name"):
     """订单号前缀（OR）。`=like` 才是前缀匹配；`like` 会自动包成 %…% 变子串。"""
-    terms = [("name", "=like", f"{p}%") for p in prefixes]
+    terms = [(field, "=like", f"{p}%") for p in prefixes]
     return ["|"] * (len(terms) - 1) + terms
 
 
